@@ -28,6 +28,7 @@ mod depth_stencil;
 mod device;
 mod dgc;
 mod driver_bugs;
+mod driver_guard;
 mod encoder;
 mod error;
 mod event;

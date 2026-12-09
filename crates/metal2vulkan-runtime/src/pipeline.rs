@@ -1846,10 +1846,23 @@ pub(crate) fn created_through_cache(
 ) -> Result<vk::Pipeline, Error> {
     let creation = cache::creation(core);
     let began = host_time();
-    let made = create(creation.handle());
+    // A driver whose compiler faults over the shader (Android's run in this process) fails the
+    // one pipeline, not the process.
+    let handle = creation.handle();
+    let made = crate::driver_guard::guarded(|| create(handle));
     core.counters
         .pipeline_creation(host_time().saturating_sub(began));
     drop(creation);
+    let made = match made {
+        Ok(made) => made,
+        Err(signal) => {
+            eprintln!("metal2vulkan: the driver ended {call} with signal {signal}: the pipeline is not made");
+            return Err(Error::Vulkan {
+                call,
+                result: vk::Result::ERROR_UNKNOWN,
+            });
+        }
+    };
     Ok(made.map_err(|(_, result)| Error::Vulkan { call, result })?[0])
 }
 
