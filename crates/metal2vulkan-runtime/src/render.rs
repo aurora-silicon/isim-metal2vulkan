@@ -430,6 +430,10 @@ pub(crate) struct Draws {
     /// (`crate::pipeline::reads_input_attachments`): the content's pipelines are made with the
     /// device's layout of them, and a draw of it binds its pass's set 3 first.
     pub(crate) inputs: bool,
+    /// Whether this content only compiles with input attachments (e.g. an `RGB10A8_2P_XR10`
+    /// alpha-plane framebuffer fetch on a device without `VK_EXT_attachment_feedback_loop_layout`)
+    /// and therefore has no `bare` no-inputs variant: draws of a no-inputs pass are refused.
+    pub(crate) needs_own_inputs: bool,
     /// Whether a function writes through an address that is not one of its slots.
     pub(crate) writes_unbound: bool,
     /// Whether a function may reach a texture through its storage image through something other
@@ -1954,6 +1958,7 @@ fn draws(
         handle_float_images: translated.handle_float_images,
         planes: reads_second_planes(&pipeline.layout.sets),
         inputs: reads_input_attachments(&pipeline.layout.sets),
+        needs_own_inputs: false,
         writes_unbound: translated.writes_unbound_resources,
         unbound_storage: translated.unbound_storage_textures,
         reaches_unbound: translated.reaches_unbound_handles,
@@ -2367,6 +2372,26 @@ struct Content {
     mesh: Option<MeshThreads>,
 }
 
+/// Whether `error` is the translator refusing a `bare` (no-inputs) lowering because an
+/// `RGB10A8_2P_XR10` alpha-plane framebuffer fetch needs `VK_EXT_attachment_feedback_loop_layout`
+/// without input attachments: the own-inputs lowering already lowered it through set 3's input
+/// attachments, so the content keeps its own-inputs form alone (`Draws::needs_own_inputs`).
+fn is_in_place_plane_fetch_refusal(error: &Error) -> bool {
+    let Error::Translation { error: inner, .. } = error else {
+        return false;
+    };
+    let metal2vulkan::error::Error::Unsupported(u) = inner else {
+        return false;
+    };
+    u.feature == metal2vulkan::error::Feature::FramebufferFetch
+        && u.needs
+            == metal2vulkan::error::Needs::AnyOf(vec![vec![
+                metal2vulkan::error::Capability::Feature(
+                    metal2vulkan::device::VkFeature::AttachmentFeedbackLoopLayout,
+                ),
+            ]])
+}
+
 impl RenderCompiled {
     /// The translation of `lowered`, a descriptor whose `Function` stages are lowered
     /// ([`lower_stages`], [`recorded`]) for `content` ([`content`](Self::content)), its fragment
@@ -2388,13 +2413,16 @@ impl RenderCompiled {
         })
         .map_err(Error::translation)?;
         let bare = match !core.feedback_loop && reads_input_attachments(&pipeline.layout.sets) {
-            true => {
-                let bare = bare()?;
-                let compiled = translating(core, of, || {
-                    translator.compile_render_pipeline(&bare, budget)
-                });
-                Some(compiled.map_err(Error::translation)?)
-            }
+            true => match bare() {
+                Ok(bare) => {
+                    let compiled = translating(core, of, || {
+                        translator.compile_render_pipeline(&bare, budget)
+                    });
+                    Some(compiled.map_err(Error::translation)?)
+                }
+                Err(error) if is_in_place_plane_fetch_refusal(&error) => None,
+                Err(error) => return Err(error),
+            },
             false => None,
         };
         // Metal makes no pipeline of a vertex function that writes `[[point_size]]` under the line
@@ -2496,7 +2524,7 @@ impl RenderCompiled {
             .supports_non_zero_first_instance;
         let window = translator.profile().push_window();
         let window = (nonzero_first_instance, window);
-        let (draws, (numbered, constexprs)) =
+        let (mut draws, (numbered, constexprs)) =
             draws(pipeline, window, content.made_for.0, mesh.is_some())?;
         // Set 2 is in a pipeline's layout only on a device that holds its layout, whose profile
         // makes such a texture.
@@ -2576,20 +2604,35 @@ impl RenderCompiled {
             let pass = passes.compat(core, &fixed.form(), true)?;
             let bare_pass = passes.compat(core, &fixed.form(), false)?;
             let twin = words.is_some();
-            let modules = match (draws.inputs, bare) {
-                (false, _) => None,
-                (true, Some(bare)) => {
-                    Some(Bare::modules(core, bare, &draws, (window, twin), &content)?)
+            let bare = match (draws.inputs, bare) {
+                (true, None) => {
+                    // The fragment stage requires in-place input attachments (no `bare` variant
+                    // exists without `VK_EXT_attachment_feedback_loop_layout`); draws on a
+                    // no-inputs pass are refused at encode time.
+                    draws.needs_own_inputs = true;
+                    None
                 }
-                (true, None) => return Err(draw_input(DrawInputCause::DescriptorSet)),
+                (inputs_used, bare_pipe) => {
+                    let modules = match (inputs_used, bare_pipe) {
+                        (false, _) => None,
+                        (true, Some(bare_pipe)) => Some(Bare::modules(
+                            core,
+                            bare_pipe,
+                            &draws,
+                            (window, twin),
+                            &content,
+                        )?),
+                        (true, None) => unreachable!(),
+                    };
+                    Some(Box::new(Bare {
+                        pass: bare_pass,
+                        modules,
+                        cells: Cells::default(),
+                        word_cells: Cells::default(),
+                    }))
+                }
             };
-            let bare = Bare {
-                pass: bare_pass,
-                modules,
-                cells: Cells::default(),
-                word_cells: Cells::default(),
-            };
-            Ok((Some(pass), Some(Box::new(bare))))
+            Ok((Some(pass), bare))
         })();
         let (pass, bare) = match made {
             Ok(made) => made,

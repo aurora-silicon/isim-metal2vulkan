@@ -114,6 +114,7 @@ fn draws(fields: Vec<(DrawPlace, usize, FieldValue)>) -> Draws {
         handle_float_images: false,
         planes: false,
         inputs: false,
+        needs_own_inputs: false,
         writes_unbound: false,
         unbound_storage: false,
         reaches_unbound: false,

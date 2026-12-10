@@ -413,7 +413,11 @@ fn bgr10_multi_attachment_uses_first_alpha_without_dual_source() {
     assert!(bgr10_uses_first_alpha(0, &three, &p));
 
     for (name, dst_f, want_dst) in [
-        ("source-over", F::OneMinusSourceAlpha, V::ONE_MINUS_SRC_ALPHA),
+        (
+            "source-over",
+            F::OneMinusSourceAlpha,
+            V::ONE_MINUS_SRC_ALPHA,
+        ),
         ("dst-in", F::SourceAlpha, V::SRC_ALPHA),
     ] {
         let mut c = bgr;
@@ -429,7 +433,13 @@ fn bgr10_multi_attachment_uses_first_alpha_without_dual_source() {
                 b.state.dst_alpha,
                 b.state.alpha_op,
             ),
-            (V::ONE, want_dst, V::ONE, V::ONE_MINUS_SRC_ALPHA, vk::BlendOp::ADD),
+            (
+                V::ONE,
+                want_dst,
+                V::ONE,
+                V::ONE_MINUS_SRC_ALPHA,
+                vk::BlendOp::ADD
+            ),
             "{name}"
         );
         assert!(!b.state.reads_second_output(), "{name}");
@@ -437,11 +447,9 @@ fn bgr10_multi_attachment_uses_first_alpha_without_dual_source() {
     }
 
     // Without dual_src_blend, even a single BGR10_XR attachment uses first_alpha and succeeds.
-    let floor = crate::pipeline::testing::profile_without(
-        "runtime-floor",
-        &[VkFeature::DualSrcBlend],
-    )
-    .expect("profile");
+    let floor =
+        crate::pipeline::testing::profile_without("runtime-floor", &[VkFeature::DualSrcBlend])
+            .expect("profile");
     assert!(!floor.fields().fragment.dual_src_blend);
     assert!(bgr10_uses_first_alpha(0, &single, &floor));
     let b = extended_blend_for(&bgr, true, &floor)

@@ -1419,8 +1419,12 @@ impl Pass {
                     if texture.emulation() == FormatEmulation::ExtendedRangeUnorm =>
                 {
                     vk::ClearValue {
-                        color: clear_color(pf, texture.emulation(), ClearColor::new(0.0, 0.0, 0.0, 0.0))
-                            .unwrap_or_default(),
+                        color: clear_color(
+                            pf,
+                            texture.emulation(),
+                            ClearColor::new(0.0, 0.0, 0.0, 0.0),
+                        )
+                        .unwrap_or_default(),
                     }
                 }
                 LoadAction::Load | LoadAction::DontCare => vk::ClearValue::default(),
@@ -1688,6 +1692,12 @@ impl Pass {
         let bound = metal2vulkan::pipeline::IN_PLACE_COLORS as usize;
         for t in self.colors.iter_mut().take(bound).flatten() {
             if crate::render_pass::own_input(t) {
+                t.layout = vk::ImageLayout::GENERAL;
+            }
+        }
+        let metal = self.colors.len();
+        for (j, t) in self.planes.iter_mut().enumerate() {
+            if metal + j < bound && crate::render_pass::own_input(t) {
                 t.layout = vk::ImageLayout::GENERAL;
             }
         }
