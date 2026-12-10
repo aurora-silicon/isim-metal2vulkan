@@ -1415,6 +1415,14 @@ impl Pass {
                             .ok_or_else(|| gap(RenderPassKind::ClearFormat))?,
                     },
                 },
+                LoadAction::DontCare
+                    if texture.emulation() == FormatEmulation::ExtendedRangeUnorm =>
+                {
+                    vk::ClearValue {
+                        color: clear_color(pf, texture.emulation(), ClearColor::new(0.0, 0.0, 0.0, 0.0))
+                            .unwrap_or_default(),
+                    }
+                }
                 LoadAction::Load | LoadAction::DontCare => vk::ClearValue::default(),
             };
             any_resolve |= resolve.is_some();
