@@ -3090,6 +3090,10 @@ impl RenderCommandEncoder {
     ///
     /// Err: as [`pixel_ordered`](Self::pixel_ordered).
     fn in_place_ordered(&mut self) -> Result<(), Error> {
+        // The first draw can read the attachment's load. Begin the rendering before
+        // making that dependency explicit for tiled drivers.
+        self.rendering();
+        self.pixel_owed |= !self.drew;
         self.pixel_ordered(vk::AccessFlags2::INPUT_ATTACHMENT_READ)?;
         self.building().count(Metric::AttachmentInPlaceReads);
         Ok(())
@@ -3152,9 +3156,9 @@ impl RenderCommandEncoder {
         let dependency = vk::DependencyInfo::default()
             .dependency_flags(vk::DependencyFlags::BY_REGION)
             .memory_barriers(&barrier);
-        // SAFETY: the command buffer is inside the pass's rendering: an earlier draw, which a
-        // memory barrier or a colour read followed, began it, and nothing ended it since without
-        // beginning it again. In a render pass object's subpass, its dependency on itself has these
+        // SAFETY: the command buffer is inside the pass's rendering. The first input
+        // attachment read begins it even if no draw preceded it. A later read follows a draw
+        // and nothing ended the rendering since without beginning it again. In a render pass object's subpass, its dependency on itself has these
         // scopes, by region (`VUID-vkCmdPipelineBarrier2-None-07889`). In a dynamic rendering the
         // device enabled `dynamicRenderingLocalRead` (`VUID-vkCmdPipelineBarrier2-None-09553`,
         // `-None-09586`), both stages are framebuffer-space stages (`-srcStageMask-09556`,
