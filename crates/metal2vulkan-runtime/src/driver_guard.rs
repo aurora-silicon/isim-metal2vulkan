@@ -11,8 +11,8 @@
 mod imp {
     use std::cell::UnsafeCell;
     use std::mem::MaybeUninit;
-    use std::sync::Once;
     use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::Once;
 
     /// A thread inside a guarded call: its id (0 free, negative taken and not yet armed), the
     /// signal that ended its call, and where it goes back to.
@@ -84,8 +84,11 @@ mod imp {
             {
                 if before.sa_flags & libc::SA_SIGINFO != 0 {
                     // SAFETY: a handler of this signature, as its flags say.
-                    let handler: extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) =
-                        unsafe { std::mem::transmute(before.sa_sigaction) };
+                    let handler: extern "C" fn(
+                        libc::c_int,
+                        *mut libc::siginfo_t,
+                        *mut libc::c_void,
+                    ) = unsafe { std::mem::transmute(before.sa_sigaction) };
                     handler(signal, info, context);
                 } else {
                     // SAFETY: a handler of this signature, as its flags say.
