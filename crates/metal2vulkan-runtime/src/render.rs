@@ -3192,7 +3192,7 @@ impl RenderCompiled {
             .push_next(&mut linked)
             .layout(self.layout(inputs));
         if let (Some(pass), _) = self.form(inputs) {
-            info = info.render_pass(pass.handle()).subpass(0);
+            info = info.render_pass(pass.handle()).subpass(pass.subpass());
         }
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         lock(&self.handed).push(vk::ShaderStageFlags::empty());
@@ -3409,7 +3409,7 @@ impl RenderCompiled {
                         vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT,
                     );
                 }
-                info.render_pass(pass.handle()).subpass(0)
+                info.render_pass(pass.handle()).subpass(pass.subpass())
             }
             None => info.push_next(&mut rendering),
         };
