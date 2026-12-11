@@ -751,7 +751,8 @@ mod on_device {
     /// writes. The queries split, and the by-region barriers: through the loop, 3 (the first read's
     /// move ends the rendering, the `Counting` mode's second read's barrier splits, and the
     /// `Boolean` mode's second read's) and 3. In place, 3 and 4: the first read's load-to-read
-    /// barrier also splits the query. The remaining case is a read
+    /// barrier also splits the query. With rasterization order that barrier is the only
+    /// one needed in place, so the counts are 1 and 1. The remaining case is a read
     /// through a copy, 3 (each read's copy ends the rendering while a query counts, the `Boolean`
     /// mode's first read's before its query begins) and 0. Neither mode's first read after a mode
     /// set splits a query, as none has begun.
@@ -802,6 +803,7 @@ mod on_device {
             let after = counters.metrics();
             let want = match (looped, in_place) {
                 (true, _) => (3, 3),
+                (false, true) if device.core().raster_order => (1, 1),
                 (false, true) => (3, 4),
                 (false, false) => (3, 0),
             };

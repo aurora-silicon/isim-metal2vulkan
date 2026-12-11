@@ -14,7 +14,7 @@ pub(crate) mod on_device {
     use crate::tests::blit::on_device::settled;
     use crate::tests::command::on_device::{each_device, each_device_with};
     use crate::tests::draw::on_device::{
-        Buffers, SIDE, descriptor, examples, floats, library, read, readable, run, state,
+        descriptor, examples, floats, library, read, readable, run, state, Buffers, SIDE,
     };
     use crate::tests::labels::Label;
     use crate::texture::TextureObject;
@@ -25,7 +25,7 @@ pub(crate) mod on_device {
         RenderPassDescriptor, RenderPipelineDescriptor, StageSource, SurfaceForm, SurfaceSpec,
         Texture, TextureDescriptor, TexturePlace, TextureType, TextureUsage, VisibilityResultMode,
     };
-    use metal2vulkan_devtools::{AssembleError, engine_dir, llvm_assemble_text};
+    use metal2vulkan_devtools::{engine_dir, llvm_assemble_text, AssembleError};
 
     /// The draw counts of the passes, each over a target of its own.
     const DRAWS: [u32; 2] = [1, 4];
@@ -77,7 +77,7 @@ pub(crate) mod on_device {
         /// Through the attachment feedback loop.
         Loop,
         /// In place, through the attachment's input attachment.
-        InPlace,
+        InPlace { ordered: bool },
         /// In place, through coherent `VK_EXT_shader_tile_image` reads.
         TileImage,
         /// Through a copy into the image's shadow.
@@ -88,7 +88,8 @@ pub(crate) mod on_device {
         fn name(self) -> &'static str {
             match self {
                 Form::Loop => "the feedback loop",
-                Form::InPlace => "the input attachment, in place",
+                Form::InPlace { ordered: true } => "the ordered input attachment, in place",
+                Form::InPlace { ordered: false } => "the input attachment, in place",
                 Form::TileImage => "shader tile image, in place",
                 Form::Copy => "copies into the shadow",
             }
@@ -102,7 +103,9 @@ pub(crate) mod on_device {
         match (device.core().tile_image_color_read, looped, inputs) {
             (true, _, true) => Form::TileImage,
             (_, true, _) => Form::Loop,
-            (_, false, true) => Form::InPlace,
+            (_, false, true) => Form::InPlace {
+                ordered: device.core().raster_order,
+            },
             (_, false, false) => Form::Copy,
         }
     }
@@ -231,8 +234,8 @@ pub(crate) mod on_device {
                 },
                 u64::from(draws),
             ),
-            // One in-pass barrier before each fetching draw after the first; every draw in place.
-            Form::InPlace => (
+            // Without rasterization order every draw pays a barrier.
+            Form::InPlace { ordered: false } => (
                 Counted {
                     barriers: later,
                     in_place_reads: later,
@@ -241,8 +244,9 @@ pub(crate) mod on_device {
                 },
                 0,
             ),
-            // Coherent tile-image reads need no barriers; every draw in place.
-            Form::TileImage => (
+            // An ordered input attachment pays only for the load. A coherent tile-image
+            // read needs no barrier. Neither adds a barrier beyond the first draw.
+            Form::InPlace { ordered: true } | Form::TileImage => (
                 Counted {
                     in_place_reads: later,
                     ..none
@@ -553,6 +557,9 @@ define <{ <4 x i32>, <4 x i32> }> @fetch_mixed(<4 x i32> %in_place, <4 x i32> %s
             }
             let draws = DRAWS[1];
             let form = form(&device, looped, reads);
+            if matches!(form, Form::InPlace { .. }) {
+                assert_eq!(counts[0].in_pass_barriers, 1, "{name}: load to first read");
+            }
             let (want, loop_reads) = more(form, draws, 16);
             assert_eq!(
                 less(counts[1], counts[0]),

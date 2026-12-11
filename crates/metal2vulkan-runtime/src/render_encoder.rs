@@ -1069,6 +1069,10 @@ pub struct RenderCommandEncoder {
     /// feedback loop at its fragments' own pixels, records one by-region barrier inside the
     /// rendering first ([`pixel_ordered`](Self::pixel_ordered)).
     pixel_owed: bool,
+    /// True until the first in-place attachment read of the current rendering instance (reset on
+    /// every begin or `interrupt()` restart) so the load-to-first-read barrier is never skipped
+    /// after an ordinary draw or mid-pass restart.
+    in_place_first_pending: bool,
     /// The pass's set 3, the input attachments, written at its first draw that reads in place.
     inputs: Option<vk::DescriptorSet>,
     /// Set 3 is bound in the pass's command buffer, and no bind since may have left it unbound.
@@ -1180,6 +1184,7 @@ impl CommandBuffer {
                     shadow_slots: Vec::new(),
                     in_place: InPlace::default(),
                     pixel_owed: false,
+                    in_place_first_pending: true,
                     inputs: None,
                     inputs_bound: false,
                     facts: Facts::default(),
@@ -3102,11 +3107,12 @@ impl RenderCommandEncoder {
     ///
     /// Err: as [`pixel_ordered`](Self::pixel_ordered).
     fn in_place_ordered(&mut self) -> Result<(), Error> {
-        // The first draw can read the attachment's load. Begin the rendering before
-        // making that dependency explicit for tiled drivers.
-        self.rendering();
-        self.pixel_owed |= !self.drew;
+        // Even after an ordinary draw or a restart make the load visible to the first
+        // input read. Rasterization order covers the later input reads in this subpass.
+        self.pixel_owed =
+            self.in_place_first_pending || (self.pixel_owed && !self.core.raster_order);
         self.pixel_ordered(vk::AccessFlags2::INPUT_ATTACHMENT_READ)?;
+        self.in_place_first_pending = false;
         self.building().count(Metric::AttachmentInPlaceReads);
         Ok(())
     }
@@ -4609,12 +4615,19 @@ impl RenderCommandEncoder {
                 self.overs_after(commands);
             }
         }
+        // The first input-attachment barrier belongs to the subpass, after the load.
+        self.rendering();
+        if self.in_place.reads() {
+            if self.core.tile_image_color_read {
+                // A coherent tile-image read is already ordered after earlier colour writes.
+                self.building().count(Metric::AttachmentInPlaceReads);
+            } else {
+                self.in_place_ordered()?;
+            }
+        }
         if inputs {
             self.inputs_written()?;
         }
-        // The rendering begins at the encoder's first draw, after what that draw records outside
-        // it first.
-        self.rendering();
         // The draw writes the pass's attachments, where it rasterizes: an execution's commands
         // may each set a pipeline of their own.
         if !discards || commands {
@@ -5696,15 +5709,6 @@ impl RenderCommandEncoder {
                         .expect("an encoder holds its command buffer's recording until it ends")
                         .count(Metric::AttachmentLoopReads);
                 }
-                if self.in_place.reads() {
-                    if self.core.tile_image_color_read {
-                        // A tile-image read is coherent: in rasterization order after the colour
-                        // writes of every earlier fragment, so no barrier goes before it.
-                        self.building().count(Metric::AttachmentInPlaceReads);
-                    } else {
-                        self.in_place_ordered()?;
-                    }
-                }
             }
             None => self.clear_attachment_reads(),
         }
@@ -6099,6 +6103,7 @@ impl RenderCommandEncoder {
         // barriers of its own.
         unsafe { self.pass.begin(&core.device, self.command, true) };
         self.wrote = false;
+        self.in_place_first_pending = true;
         recorded
     }
 
