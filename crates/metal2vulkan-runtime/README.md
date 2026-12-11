@@ -821,8 +821,8 @@ until it retires, and where the Shared type is not host-coherent its submissions
 its completion settles none of it. Unlike `use_heap`, it orders no hazard and moves no heap
 texture an alias's write left stale.
 
-Each range is widened to whole multiples of the device's `nonCoherentAtomSize`, inside the
-pool's allocation, which the runtime maps whole. `Metrics::shared_flushes` and
+Each range is widened to whole multiples of the device's `nonCoherentAtomSize`, within its
+mapped pool allocation or host-pointer import. `Metrics::shared_flushes` and
 `shared_invalidates` count the calls, `shared_flushed_bytes` and `shared_invalidated_bytes` their
 bytes, and `shared_coherence_failures` the calls that did not return success; the work goes on
 after one. `shared_reach_flushed_bytes`, `shared_retire_flushed_bytes`,
@@ -836,13 +836,12 @@ measures; Metal has no counterpart. On a device whose Shared type is host-cohere
 0, and no clock is read for them.
 
 On a device whose Shared type is not host-coherent, a range that a command buffer reaches only
-through an address, with no binding or `use_resource` declaration naming its buffer, is neither
-flushed nor invalidated: the consumer declares what its commands reach. The consumer's own host
-reads and writes, through its own mappings (The consumer's mappings) or between those points, are
-its own. Imported blocks (below) take no call: a pointer import is host-coherent memory by its
-type's flag, and such a device imports no dma-buf (`Limit::ImportCoherence`), whose pages the
-consumer writes through its own cached mapping, which no flush reaches. Exported blocks and
-surfaces are Private memory with no host mapping, and take none either.
+through an address needs a binding or a declaration covering its buffer or block. Otherwise
+the runtime has no range to flush or invalidate. The consumer manages its own host accesses.
+A host-coherent pointer import takes no call. A non-coherent pointer import mapped in place
+follows the same rules as a Shared block. Such a device refuses dma-bufs
+(`Limit::ImportCoherence`) because a Vulkan flush cannot reach the consumer's own cached
+mapping. Exported blocks and surfaces are Private memory with no host mapping.
 
 ### Imported blocks
 
@@ -855,9 +854,12 @@ consumer's.
 - `Device::import_host_memory(pointer, len, release)` (unsafe) imports host memory by its address
   (`VK_EXT_external_memory_host`), at a multiple of the device's
   `minImportedHostPointerAlignment`, into the first memory type the pointer's query offers that is
-  host-visible and host-coherent and that the buffer's requirements list. The block's `contents`
-  is the pointer. The pages are pinnable host memory: anonymous memory, or a mapping of a file (a
-  memfd's among them). Pages the consumer maps through a dma-buf's fd go through `import_dma_buf`
+  host-visible and host-coherent and that the buffer's requirements list. If none qualifies,
+  the proprietary ARM driver on aarch64 Android with Shared coherence tracking can use a
+  host-visible type, preferring host-cached memory. The runtime accepts that fallback only
+  when `vkMapMemory` returns the original pointer. The block's `contents` is the pointer.
+  The pages must be pinnable anonymous memory or a file mapping, including a memfd mapping.
+  Pages the consumer maps through a dma-buf's fd go through `import_dma_buf`
   instead. On NVIDIA's Linux driver (620.70.06, an RTX 3090), a pointer into a mapping of a
   udmabuf is refused with `VK_ERROR_OUT_OF_DEVICE_MEMORY` in each type its query offers, and the
   process's later allocations fail too: a device-local one after either refusal, and a host-cached
@@ -948,8 +950,8 @@ consumer writes a dma-buf's pages through its own cached mapping. No Vulkan quer
 driver's GPU mapping of a dma-buf from another driver sees the CPU's caches. So the dma-buf rule's
 coherence condition is a proxy: the Shared type's flag, which tells whether the device's
 host-cached memory is coherent. Where it is not, the rule refuses every dma-buf
-(`Limit::ImportCoherence`), which errs to the safe side: there the pointer import of the same pages
-(`import_host_memory`) is coherent by its type's flag. On one such device, a Meteor Lake GPU under
+(`Limit::ImportCoherence`). A pointer import of the same pages follows the separate rules
+above. On one such device, a Meteor Lake GPU under
 Mesa's Intel driver and the i915 kernel driver (read in the sources of Mesa 26.3.1 and Linux 7.3,
 not run), the fd's query offers a write-combined, host-coherent type first, and the kernel driver
 maps a dma-buf from another driver with no cache coherency, so the GPU can read bytes older than
@@ -962,9 +964,9 @@ as a host write to that memory. rt imports a dma-buf only into a host-visible, h
 memory type, on a device whose Shared type is host-coherent, and refuses otherwise
 (`Limit::ImportCoherence`, `Limit::ImportType`), so no flush or invalidate is owed.
 
-The host-memory rule takes the first host-visible, host-coherent type offered:
-where RADV (Mesa 26.2, an RX 7900 XTX) refused the pages of a shared mapping of a memfd at the
-import, its Shared allocations and a dma-buf import still worked after it. A device that does not
+The host-memory rule prefers a host-visible, host-coherent type. Where RADV (Mesa 26.2, an
+RX 7900 XTX) refused the pages of a shared mapping of a memfd at the import, its Shared
+allocations and a dma-buf import still worked after it. A device that does not
 list a handle's extensions, or whose buffers do not import it, refuses that call with
 `Limit::NoImport`, and an address or length off the device's alignment is `Limit::ImportAlignment`.
 

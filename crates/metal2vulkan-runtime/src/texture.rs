@@ -2789,6 +2789,14 @@ impl Device {
             }
             _ => None,
         };
+        let restore_range = core
+            .coherence
+            .as_ref()
+            .filter(|_| restored)
+            .and_then(|coherence| texture.inner.shared_range(coherence.atom));
+        if let (Some(coherence), Some(range)) = (&core.coherence, restore_range) {
+            coherence.flush(core, Point::Staging, &[range]);
+        }
         if !unmoved {
             core.work.home(core, texture.inner.imaged())?;
             if let Some(plane) = &texture.inner.imaged().plane {
@@ -2809,6 +2817,9 @@ impl Device {
             let completed = core.done.completed();
             let value = core.work.flush();
             core.done.wait(core, value)?;
+            if let (Some(coherence), Some(range)) = (&core.coherence, restore_range) {
+                coherence.settle(core, Point::Retirement, &[range]);
+            }
             let waited = crate::host_time().saturating_sub(began);
             let behind = shared.load(Ordering::Acquire);
             let submissions = value.saturating_sub(completed);
@@ -3390,6 +3401,7 @@ fn check_over(
             Some(Own::Import {
                 handle: ImportHandle::DmaBuf,
                 memory_type,
+                ..
             }),
         ) if core.exports.foreign => Laid::DmaBuf {
             memory_type,
@@ -3400,6 +3412,7 @@ fn check_over(
             Some(Own::Import {
                 handle: ImportHandle::HostMemory,
                 memory_type,
+                ..
             }),
         ) if core.unified_memory() => Laid::HostMemory { memory_type },
         (None, Some(own)) => return Ok(Err(memory_cause(own))),

@@ -614,6 +614,8 @@ labels! {
     ImportManagedDrop = "import_managed_drop",
     ImportOvers = "import_overs",
     ImportOversDraw = "import_overs_draw",
+    CrossProcHostImport = "cross_proc_host_import",
+    ImportUseHeap = "import_use_heap",
     ImportOversLayouts = "import_overs_layouts",
     ImportSharedFile = "import_shared_file",
     ImportTexture = "import_texture",
