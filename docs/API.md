@@ -1162,17 +1162,17 @@ Where Metal's rules differ from Vulkan's, the pipeline gives Metal's answer:
   Metal's alpha equation natively in red, a factor of the source's or the destination's colour
   reading its alpha and the blend colour's its alpha (`CONSTANT_ALPHA`), its byte rounded at every
   draw (`PrecisionNote::ExtendedRangeBlend`). For RGB factors `DestinationColor` and `Zero` with
-  `Add`, the color output carries the complement of the source mask and the code for XR black in
-  its alpha lane. This multiplies the destination by the mask, leaving the alpha plane's equation
-  independent. Vulkan clamps that complement, so the mask, to `[0, 1]`, where Metal clamps the
-  mask to the values of codes 0 and 1022, `[-0.7529, 1.2510]`
-  (`PrecisionNote::ExtendedRangeBlendWindow`).
-  Refused at the attachment: a blend whose color terms read the destination alpha (a factor of it,
-  or the saturated source alpha), the source's colour as a destination factor, the destination
-  colour outside that product, the blend colour, a second output, or a reverse
-  subtraction (`Unsupported{Format}` naming `FormatCause::TwoPlaneBlend`); a pipeline of more than
-  one raster sample (`FormatCause::TwoPlaneSamples`); and a plane past the device's
-  `maxColorAttachments` (`Unsupported{InterfaceComponents}` naming the limit). A write the
+  `Add`, an ordered input attachment lets the fragment shader multiply the decoded destination
+  by an extended-range mask. Without ordered reads, the color output carries the complement of
+  the source mask and the code for XR black in its alpha lane. Vulkan then clamps each mask
+  channel to `[0, 1]` (`PrecisionNote::ExtendedRangeBlendWindow`). Both paths leave the alpha
+  equation independent.
+  Without ordered input attachments, blends whose color terms need the destination alpha,
+  the source's colour as a destination factor, the destination colour outside that product,
+  or reverse subtraction are refused. Unsupported blends, including those that need a blend
+  colour or a second output, report `Unsupported{Format}` naming `FormatCause::TwoPlaneBlend`.
+  All devices refuse more than one raster sample (`FormatCause::TwoPlaneSamples`) and a plane
+  past the device's `maxColorAttachments` (`Unsupported{InterfaceComponents}` naming the limit). A write the
   function would compute over its own read of the attachment, where no Vulkan blend or write mask
   gives Metal's, is not built (`Unsupported{FramebufferFetch}`, not implemented, on every device):
   a padded extended-range attachment's blend, a write of some of the codes one word of an

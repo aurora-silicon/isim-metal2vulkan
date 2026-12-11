@@ -497,17 +497,23 @@ fn the_small_floor_takes_a_device_without_the_layer_output_and_with_workgroups_o
     let named: Vec<String> = below.missing.iter().map(|m| format!("{m:?}")).collect();
     assert_eq!(named.len(), 4, "{named:?}");
     assert!(named[0].contains("shaderOutputLayer"), "{named:?}");
-    assert!(named[1..].iter().all(|m| m.contains("maxComputeWorkGroup")), "{named:?}");
+    assert!(
+        named[1..].iter().all(|m| m.contains("maxComputeWorkGroup")),
+        "{named:?}"
+    );
     let capabilities =
         crate::floor::decide_under(&device, true).unwrap_or_else(|below| panic!("{below}"));
     // Left off, not asked of the device: the translator refuses what would write `Layer`.
-    assert_eq!(capabilities.features.vulkan12.shader_output_layer, vk::FALSE);
+    assert_eq!(
+        capabilities.features.vulkan12.shader_output_layer,
+        vk::FALSE
+    );
 }
 
 #[test]
 fn the_small_floor_enables_the_layer_output_where_reported_and_is_the_floor_otherwise() {
-    let capabilities = crate::floor::decide_under(&at_the_floor(), true)
-        .unwrap_or_else(|below| panic!("{below}"));
+    let capabilities =
+        crate::floor::decide_under(&at_the_floor(), true).unwrap_or_else(|below| panic!("{below}"));
     assert_eq!(capabilities.features.vulkan12.shader_output_layer, vk::TRUE);
     // Workgroups under 512 are under it too, and so is everything else the floor asks for.
     let mut device = under_the_floor_as_a_g78();

@@ -4459,7 +4459,9 @@ impl RenderCommandEncoder {
         // (`pixel_regions`), in place or through the feedback loop, else, through the loop, the
         // global one a memory barrier owes; without the loop it copies again what it reads of
         // what the earlier draws left out of date in the shadow.
-        if !draws.fetched.is_empty() && self.drew {
+        if (!draws.fetched.is_empty() || (self.own_inputs() && !draws.in_place_colors.is_empty()))
+            && self.drew
+        {
             self.pixel_owed = true;
             self.owed |= !self.pixel_regions();
             let fetched: Vec<u32> = (draws.fetched.iter())
@@ -4552,6 +4554,11 @@ impl RenderCommandEncoder {
         // The content's `VkPipeline` of its pass's form (`crate::render_pass`): a pass of the no
         // inputs form binds no set 3, its pipeline reading every attachment by the copy form.
         let own_inputs = self.own_inputs();
+        if !own_inputs && draws.needs_own_inputs {
+            return Err(Error::Unsupported(Gap::Draw {
+                kind: DrawKind::FetchedAttachment,
+            }));
+        }
         let pipeline = compiled.pipeline(topology, self.raster, words, own_inputs)?;
         let discards = compiled.discards();
         let writes_memory = draws.writes_memory;
@@ -4559,6 +4566,7 @@ impl RenderCommandEncoder {
         let strides = draws.strides;
         let planes = draws.planes;
         let inputs = draws.inputs && own_inputs;
+        let in_place_colors = !draws.in_place_colors.is_empty();
         let building = (self.building.as_deref())
             .expect("an encoder holds its command buffer's recording until it ends");
         // An execution's shape and its preprocess region, before anything is recorded.
@@ -4631,7 +4639,7 @@ impl RenderCommandEncoder {
         }
         // The first input-attachment barrier belongs to the subpass, after the load.
         self.rendering();
-        if self.in_place.reads() {
+        if self.in_place.reads() || (inputs && in_place_colors) {
             if self.core.tile_image_color_read {
                 // A coherent tile-image read is already ordered after earlier colour writes.
                 self.building().count(Metric::AttachmentInPlaceReads);

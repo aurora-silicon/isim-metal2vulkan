@@ -104,6 +104,7 @@ fn blend(src: BlendFactor, dst: BlendFactor, op: BlendOperation) -> ExtendedUnor
 /// an uncovered one is a factor or an operation the module refuses.
 #[test]
 fn every_factor_pair_and_operation_is_classified_at_the_corners() {
+    let p = crate::pipeline::testing::profile("moltenvk-m3").expect("unordered profile");
     let factors: Vec<BlendFactor> = BlendFactor::ALL
         .iter()
         .copied()
@@ -125,7 +126,7 @@ fn every_factor_pair_and_operation_is_classified_at_the_corners() {
                 for &op in &operations {
                     let b = blend(src, dst, op);
                     let what = format!("{pf:?} {src:?} {dst:?} {op:?}");
-                    if !covered(pf, &b) {
+                    if !covered(pf, &b, &p) {
                         let refused = op == BlendOperation::ReverseSubtract
                             || (op != BlendOperation::Min
                                 && op != BlendOperation::Max
@@ -170,6 +171,7 @@ fn every_factor_pair_and_operation_is_classified_at_the_corners() {
 /// of the source's color do not; one and zero, added, carries no note.
 #[test]
 fn the_named_blends_hold_the_window_or_not() {
+    let p = crate::pipeline::testing::profile("moltenvk-m3").expect("profile");
     use BlendFactor as F;
     use BlendOperation as O;
     for pf in [PixelFormat::BGR10XR, PixelFormat::BGRA10XR] {
@@ -198,7 +200,7 @@ fn the_named_blends_hold_the_window_or_not() {
             ),
             ("modulate", blend(F::Zero, F::SourceColor, O::Add), false),
         ] {
-            assert!(covered(pf, &b), "{pf:?} {name}");
+            assert!(covered(pf, &b, &p), "{pf:?} {name}");
             assert_eq!(window_holds(pf, &b), holds, "{pf:?} {name}");
             assert_eq!(
                 notes(pf, &b).contains(&PrecisionNote::ExtendedRangeBlendWindow),
@@ -308,7 +310,13 @@ fn two_plane_blends_split_between_the_planes() {
     let mut mask = two_plane(F::DestinationColor, F::Zero, O::Add);
     mask.source_alpha_blend_factor = F::Zero;
     mask.destination_alpha_blend_factor = F::One;
-    let b = extended_blend(&mask, &p).expect("multiply").expect("blend");
+    let unordered = crate::pipeline::testing::profile("moltenvk-m3").expect("unordered profile");
+    let factors = ExtendedUnormBlend::of(&mask);
+    assert!(covered(mask.pixel_format, &factors, &unordered));
+    assert!(!covered(mask.pixel_format, &factors, &p));
+    let b = extended_blend(&mask, &unordered)
+        .expect("multiply")
+        .expect("blend");
     assert_eq!(
         (
             b.state.src_color,
@@ -320,7 +328,9 @@ fn two_plane_blends_split_between_the_planes() {
     );
     assert_eq!(b.state.color_op, vk::BlendOp::ADD);
     assert_eq!(b.lanes, None);
-    let alpha = plane_blend(&mask, &p).expect("keep alpha").expect("blend");
+    let alpha = plane_blend(&mask, &unordered)
+        .expect("keep alpha")
+        .expect("blend");
     assert_eq!((alpha.src_color, alpha.dst_color), (V::ZERO, V::ONE));
     // The alpha plane.
     for (name, c, want) in [
