@@ -276,6 +276,9 @@ pub(crate) struct Core {
     /// requirements allow.
     pub(crate) device_local: u32,
     unified_memory: bool,
+    /// Whether the device needs the Adreno 840 FlexRender two-subpass own-inputs workaround
+    /// (`VK_DRIVER_ID_QUALCOMM_PROPRIETARY`).
+    pub(crate) adreno_two_subpasses: bool,
     pub(crate) counters: Counters,
     /// What the device's timestamps count.
     pub(crate) ticks: Ticks,
@@ -1195,6 +1198,7 @@ impl Device {
             coherence: crate::coherence::Coherence::of(&capabilities.memory, memory_types, atom),
             device_local,
             unified_memory,
+            adreno_two_subpasses: vulkan12.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY,
             counters,
             ticks,
             calibrated,
