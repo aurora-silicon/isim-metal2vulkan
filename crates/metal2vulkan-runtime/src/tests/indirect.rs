@@ -280,7 +280,9 @@ mod on_device {
     use crate::tests::command::on_device::{
         each_device, each_device_with, pass_events, push_window_128, Options,
     };
-    use crate::tests::draw::on_device::{library, pass, read, run, state, target, Buffers};
+    use crate::tests::draw::on_device::{
+        library, pass, read, run, state, storing_state, target, Buffers,
+    };
     use crate::tests::labels::Label;
     use crate::{
         Buffer, ColorAttachmentDescriptor, ComputePipelineDescriptor, ComputePipelineState,
@@ -2232,7 +2234,9 @@ mod on_device {
                 want[2 * v as usize..2 * v as usize + 2].copy_from_slice(&[0xb0 + v, v]);
             }
             for layout in [Some(8), None] {
-                let state = state(name, &device, &descriptor(layout));
+                let Some(state) = storing_state(name, &device, &descriptor(layout)) else {
+                    continue;
+                };
                 assert!(state.support_indirect_command_buffers(), "{name}");
                 let mut buffers = Buffers::new(&device);
                 let attributes = buffers.of(&device, &words(&data));
@@ -2362,7 +2366,9 @@ mod on_device {
             let mut d = RenderPipelineDescriptor::new(function(&tail, "tail_bind"));
             d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA32Uint));
             d.rasterization_enabled = false;
-            let producer = state(name, &device, &d);
+            let Some(producer) = storing_state(name, &device, &d) else {
+                return;
+            };
             let unseen = target(
                 &device,
                 PixelFormat::RGBA32Uint,
@@ -2464,7 +2470,9 @@ mod on_device {
             let mut d = RenderPipelineDescriptor::new(function(&tail, "tail_bind"));
             d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA32Uint));
             d.rasterization_enabled = false;
-            let producer = state(name, &device, &d);
+            let Some(producer) = storing_state(name, &device, &d) else {
+                return;
+            };
             let unseen = target(
                 &device,
                 PixelFormat::RGBA32Uint,
