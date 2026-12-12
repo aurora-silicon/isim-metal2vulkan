@@ -715,11 +715,9 @@ struct Kept {
     owed: Option<u64>,
 }
 
-/// The textures in an image of their own over a buffer in a block no host write reaches
-/// (`crate::memory::Memory::host_unwritten`): a Private block of the pool, which no one maps, or
-/// an exported block ([`crate::Device::new_exported_block`]), Private too. Only the device's
-/// commands, and for an exported block the other API, whose writes
-/// [`crate::Block::external_writes_done`] announces, change such a block's bytes. So such a
+/// Textures over blocks whose writes the runtime sees: Private pool blocks, exported blocks
+/// and mapped blocks whose host writes the consumer announces ([`crate::Block::host_writes_done`]).
+/// Each host write counts as an event just like an external write to exported memory. Such a
 /// texture is copied in once after each event that changes its bytes, by the upload that leads
 /// the next submission that leans on the leading copy for it, and a submission that only reads
 /// it copies nothing. The events: the texture's making; the other API's writes, which

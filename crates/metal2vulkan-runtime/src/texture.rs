@@ -2833,7 +2833,7 @@ impl Device {
             let image = Arc::clone(texture.inner.imaged());
             (buffer.over_entries()).add(texture.inner.id, image, copy, copy.range);
         }
-        // Over a block no host write reaches, the submissions keep what changes its bytes
+        // Over a block whose writes are all known, the submissions keep what changes its bytes
         // (`crate::over::PrivateOvers`).
         if let Some((buffer, copy)) = texture.copied_over().filter(|(_, copy)| copy.on_events) {
             core.work
@@ -7680,6 +7680,14 @@ impl Texture {
             let texel = u64::from(copy.unit.bytes);
             let start = place.offset + y * place.bytes_per_row + x * texel;
             let span = (height - 1) * place.bytes_per_row + width * texel;
+            let (block, _) = named.buffer.held();
+            if block.copies_on_events() {
+                let at = named.buffer.span().start + start;
+                inner
+                    .core
+                    .work
+                    .private_changed(block.memory.id, (at, at + span));
+            }
             return named.buffer.did_modify_range(start, span);
         }
         let core = &inner.core;
@@ -9164,7 +9172,7 @@ pub(crate) trait TextureObject {
             shared: named.buffer.is_shared(),
             class: device_copy.is_none().then_some(block.memory.class),
             imported: device_copy.is_none() && block.memory.imported(),
-            on_events: device_copy.is_none() && block.memory.host_unwritten(),
+            on_events: device_copy.is_none() && block.copies_on_events(),
             kind: OverCopyKind {
                 cause,
                 pixel_format: d.pixel_format,
@@ -10424,7 +10432,7 @@ pub(crate) struct OverCopy {
     /// The bytes shaders reach are in an imported block (`Metrics::over_copies_imported`).
     pub(crate) imported: bool,
     /// The bytes shaders reach are in a block no host write reaches
-    /// (`crate::memory::Memory::host_unwritten`), whose copies in wait for an event that changes
+    /// (`crate::memory::Block::copies_on_events`), whose copies in wait for an event that changes
     /// them (`crate::over::PrivateOvers`).
     pub(crate) on_events: bool,
     /// Why the texture is not in place (the pair of [`Metrics`](crate::Metrics) its copies count

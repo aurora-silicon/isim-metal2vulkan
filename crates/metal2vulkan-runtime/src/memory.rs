@@ -739,6 +739,9 @@ pub(crate) struct Block {
     /// are gone. `None` for every other block.
     #[cfg(unix)]
     pub(crate) dma_buf: Option<std::os::fd::OwnedFd>,
+    /// Of a Shared block whose host writes the consumer announces
+    /// ([`crate::Block::announce_host_writes`]): set once, from then on.
+    pub(crate) announced: AtomicBool,
 }
 
 impl Block {
@@ -755,7 +758,14 @@ impl Block {
             aliases: None,
             #[cfg(unix)]
             dma_buf: None,
+            announced: AtomicBool::new(false),
         }
+    }
+
+    /// A texture over this block needs its copy in only after a write the runtime
+    /// sees. The consumer can opt a mapped block in by announcing its host writes.
+    pub(crate) fn copies_on_events(&self) -> bool {
+        self.memory.host_unwritten() || self.announced.load(Ordering::Acquire)
     }
 
     /// A public call handed out a device address of the block's memory, where a shader may write
@@ -783,6 +793,7 @@ impl Block {
             aliases: None,
             #[cfg(unix)]
             dma_buf: None,
+            announced: AtomicBool::new(false),
         }
     }
 
@@ -808,6 +819,7 @@ impl Block {
             aliases: None,
             #[cfg(unix)]
             dma_buf: None,
+            announced: AtomicBool::new(false),
         }
     }
 }
@@ -4180,6 +4192,7 @@ pub(crate) fn sparse_block(
         aliases: None,
         #[cfg(unix)]
         dma_buf: None,
+        announced: AtomicBool::new(false),
     }
 }
 
