@@ -24,12 +24,10 @@ pub const INSTANCE_EXTENSIONS: &[&CStr] = &[ash::khr::surface::NAME];
 /// them: the listing of portability devices, which the floor then checks as it checks any device.
 pub const OPTIONAL_INSTANCE_EXTENSIONS: &[&CStr] = &[ash::khr::portability_enumeration::NAME];
 
-/// The device extensions the runtime requires and device creation enables: presenting, null
-/// descriptors and image reads out of range answered by the device, and lines drawn
+/// The device extensions the runtime requires and device creation enables: presenting and lines drawn
 /// by Bresenham's rule, Metal's (`VK_EXT_line_rasterization`'s `bresenhamLines`).
 pub const DEVICE_EXTENSIONS: &[&CStr] = &[
     ash::khr::swapchain::NAME,
-    ash::ext::robustness2::NAME,
     ash::ext::line_rasterization::NAME,
 ];
 
@@ -79,6 +77,7 @@ pub(crate) const CALIBRATED_TIMESTAMP_EXTENSIONS: [&CStr; 2] = [
 /// a render pass rasterizes at the sample positions its descriptor sets, where its properties
 /// hold them ([`Device::programmable_sample_positions_supported`](crate::Device::programmable_sample_positions_supported)).
 pub const OPTIONAL_EXTENSIONS: &[&CStr] = &[
+    ash::ext::robustness2::NAME,
     ash::khr::shader_maximal_reconvergence::NAME,
     ash::khr::shader_subgroup_uniform_control_flow::NAME,
     ash::khr::shader_quad_control::NAME,
@@ -560,9 +559,8 @@ pub struct Features {
     /// `VK_KHR_fragment_shader_barycentric`: read where the device lists it, and enabled where it
     /// reports `fragmentShaderBarycentric` ([`BARYCENTRIC_EXTENSIONS`]).
     pub barycentric: vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR<'static>,
-    /// `VkPhysicalDeviceRobustness2FeaturesEXT`, of `VK_EXT_robustness2`: `nullDescriptor` is
-    /// required, `robustImageAccess2` is enabled where reported, never the robust buffer access
-    /// beside them.
+    /// `VkPhysicalDeviceRobustness2FeaturesEXT`, of `VK_EXT_robustness2`: `nullDescriptor` and
+    /// `robustImageAccess2` are enabled independently where reported.
     pub robustness2: vk::PhysicalDeviceRobustness2FeaturesEXT<'static>,
     /// `VkPhysicalDevicePortabilitySubsetFeaturesKHR`, of `VK_KHR_portability_subset`: read and
     /// enabled only where the device lists it, and then only the portability features the floor asks
@@ -790,10 +788,6 @@ pub(crate) const REQUIRED: &[Feature] = &[
     // A gather at an offset the shader computes, as Metal's `gather` takes one. Vulkan 1.4
     // requires it of every device.
     feature!(core.shader_image_gather_extended => ShaderImageGatherExtended),
-    // Every array element no texture owns is a null descriptor: a nil, freed or unowned texture
-    // index reads zeros, answers 0 to its size queries and drops its writes, as Metal's nil
-    // texture does, with no code in the shader.
-    feature!(robustness2.null_descriptor => NullDescriptor),
     // The translator's shaders: 8-, 16- and 64-bit integers, 8- and 16-bit values in buffers,
     // scalar and std430 layout of buffer, uniform and push-constant blocks, and the Vulkan memory
     // model with device scope for atomics and barriers. Threadgroup memory is implicitly laid
@@ -952,6 +946,7 @@ pub(crate) const OPTIONAL: &[Feature] = &[
     // alpha, a fetch past the view's levels included, so a read takes no check in the shader where
     // reported; elsewhere the translator emits an in-shader bounds check.
     feature!(robustness2.robust_image_access2 => RobustImageAccess2),
+    feature!(robustness2.null_descriptor => NullDescriptor),
 ];
 
 /// The features of the attachment feedback loop ([`ATTACHMENT_READ_EXTENSIONS`]): its layout, its
@@ -2312,6 +2307,11 @@ pub(crate) fn flag_names(flags: vk::MemoryPropertyFlags) -> String {
         .join(" | ")
 }
 
+// Binding 7 holds the occupancy bits only on the guarded path.
+fn occupancy_descriptors(device: &Queried) -> u32 {
+    u32::from(device.features.robustness2.null_descriptor != vk::TRUE)
+}
+
 /// Whether `maxPerStageUpdateAfterBindResources` holds the compute stage's descriptors with set 0's
 /// kernel storage buffers (`crate::arrays::buffer_bindings`): set 1's arrays (a uniform texel
 /// buffer counting as a sampled image, a storage one as a storage image), and
@@ -2321,7 +2321,8 @@ pub(crate) fn flag_names(flags: vk::MemoryPropertyFlags) -> String {
 /// [`KERNEL_BUFFER_BINDINGS`], and [`Capabilities::constant_views`] answers it for twice that.
 fn kernel_buffers_fit(device: &Queried, bindings: u32) -> bool {
     let storage = 2 * TEXTURES + LEVEL_ELEMENTS;
-    device.vulkan12.max_per_stage_update_after_bind_resources >= SAMPLED_IMAGES + storage + bindings
+    device.vulkan12.max_per_stage_update_after_bind_resources
+        >= SAMPLED_IMAGES + storage + occupancy_descriptors(device) + bindings
 }
 
 /// Each limit the floor sets: its Vulkan name, the device's value, and the least value the runtime
@@ -2329,6 +2330,7 @@ fn kernel_buffers_fit(device: &Queried, bindings: u32) -> bool {
 pub(crate) fn limits(device: &Queried) -> [(&'static str, u32, u32); 17] {
     let limits = &device.limits;
     let descriptors = &device.vulkan12;
+    let occupancy = occupancy_descriptors(device);
     // A uniform texel buffer counts as a sampled image, and a storage one as a storage image; the
     // storage-texture array holds its level elements past its textures.
     let storage = 2 * TEXTURES + LEVEL_ELEMENTS;
@@ -2372,12 +2374,12 @@ pub(crate) fn limits(device: &Queried) -> [(&'static str, u32, u32); 17] {
         (
             "maxPerStageUpdateAfterBindResources",
             descriptors.max_per_stage_update_after_bind_resources,
-            SAMPLED_IMAGES + storage + limits.max_color_attachments,
+            SAMPLED_IMAGES + storage + occupancy + limits.max_color_attachments,
         ),
         (
             "maxUpdateAfterBindDescriptorsInAllPools",
             descriptors.max_update_after_bind_descriptors_in_all_pools,
-            SAMPLED_IMAGES + storage + SAMPLER_DESCRIPTORS,
+            SAMPLED_IMAGES + storage + occupancy + SAMPLER_DESCRIPTORS,
         ),
         (
             "maxComputeWorkGroupInvocations",

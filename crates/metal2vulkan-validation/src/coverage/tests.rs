@@ -6,7 +6,7 @@ use super::*;
 use crate::case::out_of_bounds::{ContainmentForm, OutOfBoundsResource, OutOfBoundsTarget};
 use crate::case::AuthoredCase;
 use crate::executor_contract::out_of_bounds::tests::Label as _;
-use metal2vulkan::device::DeviceProfile;
+use metal2vulkan::device::{DeviceProfile, VkExtension};
 use std::collections::BTreeMap;
 
 const RADV: HostClass = HostClass(vk::DriverId::MESA_RADV);
@@ -423,6 +423,7 @@ fn an_image_encoding_names_what_its_device_is_left() {
     // stripping image robustness gives shader-checked access.
     let floor_desc = crate::engine::load_description("runtime-floor").unwrap();
     let mut with_r2 = floor_desc.clone();
+    with_r2.extensions.insert(VkExtension::ExtRobustness2);
     assert!(with_r2.features.insert(VkFeature::RobustImageAccess2));
     let derive = |description: DeviceDescription| {
         metal2vulkan::device::Device::from_queries(description)

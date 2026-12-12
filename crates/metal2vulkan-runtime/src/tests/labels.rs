@@ -725,6 +725,7 @@ labels! {
     MinLod = "min_lod",
     Mipmaps = "mipmaps",
     MismatchedVaryings = "mismatched_varyings",
+    MixedLod = "mixed_lod",
     MixedInputs = "mixed_inputs",
     ModifyOverManaged = "modify_over_managed",
     MoltenvkSemaphores = "moltenvk_semaphores",
