@@ -16,8 +16,8 @@
 //!   alpha (destination-over, source-in, source-out, source-atop, xor) is refused
 //!   `NotImplemented(Format)`, and so is one whose `SRC1` factors a device without `dualSrcBlend`
 //!   lacks, naming the feature. The floor does not require `R16G16B16A16_UNORM` as a blended color
-//!   attachment, so on its description a covered blend is refused naming those two usages
-//!   ([`floor_lacks_the_image`]), and is made on the floor's description with them.
+//!   attachment, so a covered single-source blend names both missing usages
+//!   ([`floor_lacks_the_image`]). Dual-source blends first name the missing feature.
 //! - A written blended `BGRA10_XR_sRGB` attachment is refused `NotImplemented(Format)`: Metal's
 //!   tile holds the attachment as `half` through the pass, which the raw codes it holds do not keep
 //!   (`lower::fragment::fetch::codes_round_the_tile`).
@@ -176,8 +176,8 @@ fn with_the_unorm_image(mut desc: DeviceDescription) -> DeviceDescription {
 /// mask of every channel and of none alike, a `BGRA10_XR` one is made where the blend is covered,
 /// with Vulkan's source factors one and the destination factors read as Metal's (`SRC1` where they
 /// read the source), and refused where its factors read the destination's alpha; a
-/// `BGRA10_XR_sRGB` one is refused. On the floor's description a covered blend is refused naming
-/// the image it lacks ([`floor_lacks_the_image`]).
+/// `BGRA10_XR_sRGB` one is refused. On the floor, check which requirement fails first:
+/// dual-source blending when used, otherwise the blended image itself.
 #[test]
 fn wide_gamut_client_pipelines_blend_the_codes_or_are_refused() {
     let Some(library) = library() else {
@@ -262,6 +262,25 @@ fn wide_gamut_client_pipelines_blend_the_codes_or_are_refused() {
                                 };
                                 if stem == "runtime-floor" {
                                     match dev.compile_render_pipeline(&d, &Budget::standard()) {
+                                        Err(Error::Unsupported(u))
+                                            if color == V::SRC1_COLOR
+                                                || alpha == s1
+                                                || alpha == ms1 =>
+                                        {
+                                            use crate::device::requirements::VkFeature;
+                                            use crate::error::Capability;
+                                            let wanted = Unsupported::needs(
+                                                Feature::DualSourceBlending,
+                                                Capability::Feature(VkFeature::DualSrcBlend),
+                                            );
+                                            assert_eq!(u.feature, wanted.feature, "{what}: {u:?}");
+                                            assert_eq!(u.needs, wanted.needs, "{what}: {u:?}");
+                                            assert_eq!(
+                                                u.location.as_ref().and_then(|l| l.attachment()),
+                                                Some(crate::error::Attachment::Color(0)),
+                                                "{what}: {u:?}"
+                                            );
+                                        }
                                         Err(Error::Unsupported(u)) => {
                                             floor_lacks_the_image(&u, &what)
                                         }
@@ -410,11 +429,11 @@ fn unwritten_and_masked_extended_range_attachments_are_made() {
 /// attachment is refused `NotImplemented(Format)`, as on every device: no device would make it.
 /// The floor does not require `R16G16B16A16_UNORM` as a blended color attachment, so a
 /// `BGRA10_XR` one under premultiplied source-over is refused naming it
-/// ([`floor_lacks_the_image`]). On the floor's description with it ([`with_the_unorm_image`]), it
-/// is made, its destination factors read from the second output (`dualSrcBlend`, which the floor
-/// requires); without `dualSrcBlend` too, it is refused naming the feature, and a blend of
-/// constant factors (plus) is still made. The unwritten attachment, which takes no blend, is made
-/// on both.
+/// ([`floor_lacks_the_image`]). On the floor's description with it ([`with_the_unorm_image`]),
+/// `dualSrcBlend` is optional: a device without it refuses the blend naming the feature, and a
+/// device with it and a dual-source attachment limit makes it, its destination factors read from
+/// the second output. A blend of constant factors (plus) is made on both. The unwritten
+/// attachment, which takes no blend, is made on both.
 #[test]
 fn the_floor_blends_bgra10_xr_codes_and_refuses_its_twin() {
     let Some(library) = library() else {
@@ -441,13 +460,15 @@ fn the_floor_blends_bgra10_xr_codes_and_refuses_its_twin() {
         .join(format!("{stem}.json"));
     let text = std::fs::read_to_string(path).expect("profile");
     let floor = DeviceDescription::from_khronos_json(&text, None).expect("description");
+    let mut image_floor = floor.clone();
+    image_floor.features.insert(VkFeature::DualSrcBlend);
+    image_floor.limits.max_fragment_dual_src_attachments = 1;
+    let image_floor = Device::from_queries(image_floor).expect("device");
     let mut desc = with_the_unorm_image(floor);
-    let paired = Device::from_queries(desc.clone()).expect("device");
-    assert!(
-        desc.features.remove(&VkFeature::DualSrcBlend),
-        "the floor's"
-    );
-    let single = Device::from_queries(desc).expect("device");
+    let single = Device::from_queries(desc.clone()).expect("device");
+    desc.features.insert(VkFeature::DualSrcBlend);
+    desc.limits.max_fragment_dual_src_attachments = 1;
+    let paired = Device::from_queries(desc).expect("device");
     let compile = |dev: &Device, pf: PixelFormat, factors: [F; 4], fill: Option<&str>| {
         let mut d = RenderPipelineDescriptor::new(function("rt6_fill_vertex"));
         d.fragment = fill.map(function);
@@ -456,7 +477,7 @@ fn the_floor_blends_bgra10_xr_codes_and_refuses_its_twin() {
     };
     for fill in ["rt6_fill_rgba16float", "rt6_fill_rgba32float"] {
         let what = format!("{stem} {fill}");
-        match compile(&device(stem), PixelFormat::BGRA10XR, over, Some(fill)) {
+        match compile(&image_floor, PixelFormat::BGRA10XR, over, Some(fill)) {
             Err(Error::Unsupported(u)) => floor_lacks_the_image(&u, &what),
             other => panic!("{what}: {:?}", other.map(|_| ())),
         }
