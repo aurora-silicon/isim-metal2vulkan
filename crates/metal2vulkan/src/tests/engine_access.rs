@@ -1162,7 +1162,7 @@ fn narrow_views_are_declared_where_the_profile_accesses_the_unit() {
         VkFeature::StorageBuffer16BitAccess,
         VkFeature::StorageBuffer8BitAccess,
     ];
-    let cases: [NarrowCase; 14] = [
+    let cases: [NarrowCase; 15] = [
         ("moltenvk-m3", &[], "store_half", 2, 0, false),
         ("moltenvk-m3", &[], "store_i8", 2, 0, false),
         ("moltenvk-m3", &[], "store_uchar3", 3, 0, false),
@@ -1175,12 +1175,13 @@ fn narrow_views_are_declared_where_the_profile_accesses_the_unit() {
         ("moltenvk-m3", NO16, "store_half", 1, 0, true),
         ("moltenvk-m3", NO8, "store_half", 2, 0, false),
         ("moltenvk-m3", NO8, "store_i8", 1, 0, true),
-        // Without narrow storage access (below the runtime's floor, which requires both widths)
-        // every sub-word store joins its word; with 8-bit access alone a byte store does not.
+        // With 8-bit access alone a byte store does not join its word. The runtime floor
+        // requires only 16-bit access, so removing that leaves no narrow storage access.
+        ("moltenvk-m3", NO16, "store_i8", 2, 0, false),
         ("runtime-floor", NO_NARROW, "store_half", 1, 0, true),
         ("runtime-floor", NO_NARROW, "store_i8", 1, 0, true),
         ("runtime-floor", NO16, "store_half", 1, 0, true),
-        ("runtime-floor", NO16, "store_i8", 2, 0, false),
+        ("runtime-floor", NO16, "store_i8", 1, 0, true),
     ];
     let kernels = leaf_kernels();
     for (stem, removed, name, data_views, out_views, atomics) in cases {
