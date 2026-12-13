@@ -7694,7 +7694,11 @@ below, of the instance and of every device. `PhysicalDevice::check` decides for 
 device, with no unsafe call: it returns what the device offers above the floor
 (`floor::Capabilities`), or `floor::BelowFloor`, a typed refusal that names every item the device
 lacks (`floor::Missing`: the version, an extension, a feature, a limit, the queue family, a
-memory type or a set layout). `Device::new` makes the last choice, of memory
+memory type or a set layout). A Vulkan 1.2 device is read on past its version: its Vulkan 1.3
+features through the extensions Vulkan 1.3 promoted (`floor::PROMOTED`), which it reports where it
+lists them, so its refusal names the version and every other item it lacks, the list a driver
+below 1.3 (such as Mesa's Dozen) needs to know how far it is from the floor. A device below 1.2 is
+named by its version alone. `Device::new` makes the last choice, of memory
 types, on the created device, and asks the last item there: that the device supports both of the
 runtime's descriptor set layouts, the empty set 0 and set 1 of the arrays
 (`vkGetDescriptorSetLayoutSupport`, which Vulkan answers only for a created device; the limits
