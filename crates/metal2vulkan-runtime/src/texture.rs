@@ -89,11 +89,9 @@ pub enum StorageMode {
     Private,
     /// `MTLStorageModeMemoryless`: a device image as a Private texture's, in device memory of its
     /// own, where Metal's on an Apple GPU has none (the crate's README, the known gaps of
-    /// textures). As an attachment it loads as its pass's load action says and is stored at every
-    /// end of a rendering, as a `DontCare` store is, so its contents last the whole render encoder
-    /// across the renderings the encoder ends and begins again inside it, as Metal keeps a
-    /// memoryless attachment's contents for its encoder; a `Load` reads what the texture last
-    /// held, where Metal's contents are undefined. A heap's is an image of its own as well
+    /// textures). Its contents last the whole encoder. Interruptions store the image and
+    /// resume by loading it. A final `DontCare` store may discard its contents. A later
+    /// encoder's `Load` of a memoryless texture is undefined. A heap's is an image of its own as well
     /// ([`Device::new_heap_texture`]). Metal fails a command buffer that blits it, that draws or
     /// dispatches a function using a texture slot it is bound at, whose encoder uses it as a
     /// resource, or whose pass resolves into it

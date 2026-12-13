@@ -10,6 +10,10 @@
 //! encoder that owes none and draws nothing records no rendering: its loads keep the texels and
 //! its stores store them, which no rendering changes (`Metrics::renderings_not_begun`).
 //!
+//! Render command encoders record inline except for colour passes that may omit scratch
+//! stores. Their first drawing subpass goes into a secondary, so the primary can begin the
+//! compatible render pass with the right stores once the draws are known.
+//!
 //! The pass orders itself as a blit's copy does. Its first barrier runs it after every earlier
 //! command, makes their writes visible to it, and moves each attachment whose home is
 //! shader-read-only to the attachment layout; an attachment whose home is general or the
@@ -947,8 +951,9 @@ pub struct RenderCommandEncoder {
     building: Option<Box<Building>>,
     /// The checked pass, for its second barrier and to begin its rendering again.
     pass: Pass,
-    /// The command buffer the pass records into.
+    /// The command buffer the pass records into, initially a secondary for optional stores.
     command: vk::CommandBuffer,
+    deferred: Option<Deferred>,
     /// The vertex function's argument tables, then the fragment function's, then a mesh state's
     /// object function's and mesh function's ([`crate::render::OBJECT`], [`crate::render::MESH`]).
     tables: [Tables; TABLES],
@@ -1119,8 +1124,14 @@ impl CommandBuffer {
         // nothing uses the borrow after that, and a refused descriptor drops it with no use.
         let core = unsafe { Uncounted::of(building.device.core()) };
         match begin(&mut building, &core, descriptor) {
-            Ok((pass, command, visibility)) => {
+            Ok(Recording {
+                pass,
+                command,
+                deferred,
+                visibility,
+            }) => {
                 let [width, height] = pass.area;
+                let begun = deferred.is_some();
                 let raster = Raster {
                     positions: pass.positions.is_some(),
                     ..Raster::default()
@@ -1130,6 +1141,7 @@ impl CommandBuffer {
                     core,
                     building: Some(building),
                     command,
+                    deferred,
                     tables: std::array::from_fn(|_| Tables::new()),
                     memoryless: false,
                     pipeline: None,
@@ -1176,7 +1188,7 @@ impl CommandBuffer {
                     wrote: false,
                     drew: false,
                     pass_drew: false,
-                    begun: false,
+                    begun,
                     took_back: false,
                     owed: false,
                     moved: Vec::new(),
@@ -1204,6 +1216,19 @@ impl CommandBuffer {
     }
 }
 
+/// The primary stays on the segment while the secondary records its first drawing subpass.
+enum Deferred {
+    MayDiscard,
+    Store,
+}
+
+struct Recording {
+    pass: Pass,
+    command: vk::CommandBuffer,
+    deferred: Option<Deferred>,
+    visibility: Option<Lent<Buffer>>,
+}
+
 /// How the begin of a pass of Vulkan render area `reach` reaches its attachment `t`
 /// (`crate::over`): whole where the pass's load writes it whole before anything reads it,
 /// `Clear` or `DontCare` over its level, where one in an image of its own over a buffer takes no
@@ -1223,7 +1248,7 @@ fn begin(
     building: &mut Building,
     core: &Arc<Core>,
     descriptor: &RenderPassDescriptor,
-) -> Result<(Pass, vk::CommandBuffer, Option<Lent<Buffer>>), Error> {
+) -> Result<Recording, Error> {
     let mut pass = Pass::check(core, descriptor)?;
     // Make the image of floats, pipelines and parameter blocks before recording commands.
     // A pass may mix 4:4:4 and 4:2:0. Each load reads the planes through their index and
@@ -1283,7 +1308,7 @@ fn begin(
     }
     // Without the loop, the pass renders through render pass objects (`crate::render_pass`).
     if !core.feedback_loop {
-        pass.objects = Some(crate::render_pass::begun(core, &pass)?);
+        pass.objects = Some(crate::render_pass::begun(core, &pass, descriptor)?);
     }
     // The attachments, and where the pass resolves the resolve textures, which the pass writes:
     // a pass that resolves nothing walks no resolve.
@@ -1525,7 +1550,25 @@ fn begin(
     if let Some(trace) = building.pass_trace() {
         trace.render(device, command, &pass, descriptor);
     }
-    Ok((pass, command, visibility))
+    if let Some(secondary) = pass
+        .objects
+        .as_ref()
+        .and_then(|objects| objects.inheritance())
+        .and_then(|inheritance| building.secondary(&inheritance))
+    {
+        return Ok(Recording {
+            pass,
+            command: secondary,
+            deferred: Some(Deferred::MayDiscard),
+            visibility,
+        });
+    }
+    Ok(Recording {
+        pass,
+        command,
+        deferred: None,
+        visibility,
+    })
 }
 
 /// Before the end of a rendering the encoder began: the attachment feedback loop's enable set to
@@ -2975,7 +3018,7 @@ impl RenderCommandEncoder {
     }
 
     /// `setColorStoreAction:atIndex:`: the store action of the colour attachment at `index`, which
-    /// its pass left `Unknown`. The pass stores every attachment
+    /// its pass left `Unknown`. The pass keeps attachments with late stores
     /// ([`StoreAction::Unknown`]), so a `Store` or a `DontCare` changes nothing the device does:
     /// the texels are kept, one of the outcomes Metal allows a `DontCare`. An attachment with a
     /// resolve texture began resolving into it, so an action that resolves changes nothing
@@ -2991,7 +3034,12 @@ impl RenderCommandEncoder {
         action: StoreAction,
         index: usize,
     ) -> Result<(), Error> {
-        later_store(action, self.pass.colors.get(index).and_then(Option::as_ref))
+        later_store(action, self.pass.colors.get(index).and_then(Option::as_ref))?;
+        // Even a late override of a known action keeps the conservative store.
+        if let Some(deferred) = &mut self.deferred {
+            *deferred = Deferred::Store;
+        }
+        Ok(())
     }
 
     /// `setDepthStoreAction:`: the store action of the depth attachment, as
@@ -5840,8 +5888,8 @@ impl RenderCommandEncoder {
             return Ok(());
         }
         self.shadows_written();
-        let command = self.command;
         self.interrupt(false, |building, core| {
+            let command = building.current_command()?;
             // SAFETY: the rendering ended, and the command buffer keeps each texture it uses
             // until it retires.
             unsafe {
@@ -6061,6 +6109,56 @@ impl RenderCommandEncoder {
         images.any(|image| pass.clears(image) || resolves(image))
     }
 
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fn stores_deferred(&self) -> bool {
+        matches!(self.deferred, Some(Deferred::MayDiscard))
+    }
+
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fn interrupt_for_test(&mut self) -> Result<(), Error> {
+        self.ordered()
+    }
+
+    /// Pick stores only once we know why the first rendering ended. An interruption needs
+    /// every attachment in memory. The resumed renderings then stay inline as usual.
+    fn execute_deferred(&mut self, finished: bool) {
+        let Some(deferred) = self.deferred.take() else {
+            return;
+        };
+        let building = self.building.as_mut().expect("open encoder");
+        let secondary = self.command;
+        let (primary, ready) = building.end_secondary(secondary);
+        self.command = primary;
+        let device = &self.core.device;
+        if ready {
+            let objects = self.pass.objects.as_ref().expect("a deferred render pass");
+            // SAFETY: the primary is still outside rendering after the moves at begin.
+            // The secondary inherits the drawing subpass and framebuffer of a compatible
+            // pass and is executed only here. Building holds all of them until retirement.
+            let mask = unsafe {
+                let mask = objects.begin_secondary(
+                    device,
+                    primary,
+                    &self.pass,
+                    finished && matches!(deferred, Deferred::MayDiscard),
+                );
+                device.cmd_execute_commands(primary, &[secondary]);
+                mask
+            };
+            if let Some(trace) = building.pass_trace() {
+                trace.discard(mask);
+            }
+        } else {
+            // SAFETY: same as begin. Keep subsequent recording valid. Commit will fail.
+            unsafe { self.pass.begin(device, primary, false) }
+        }
+        self.inputs_bound = false;
+        self.dirty = ALL;
+        self.topology = None;
+        self.recorded = None;
+        self.push_filled = false;
+    }
+
     /// Ends the pass's rendering, has `record` record into the command buffer, and begins the
     /// rendering again, loading what it stored; the rendering's draws since it began are
     /// unwritten again. Counted in
@@ -6095,6 +6193,7 @@ impl RenderCommandEncoder {
         if !self.begun {
             self.rendering();
         }
+        self.execute_deferred(false);
         let building = (self.building.as_deref_mut())
             .expect("an encoder holds its command buffer's recording until it ends");
         let core = &*self.core;
@@ -6156,6 +6255,7 @@ impl RenderCommandEncoder {
         if self.pass.resolving {
             self.written_again();
         }
+        self.execute_deferred(true);
         let Some(mut building) = self.building.take() else {
             return;
         };

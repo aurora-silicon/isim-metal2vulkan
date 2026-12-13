@@ -718,6 +718,7 @@ labels! {
     MemorylessGpuRun = "memoryless_gpu_run",
     MemorylessHeap = "memoryless_heap",
     MemorylessRefusals = "memoryless_refusals",
+    MemorylessStores = "memoryless_stores",
     MemorylessUses = "memoryless_uses",
     MeshCosts = "mesh_costs",
     MeshDepthRange = "mesh_depth_range",
