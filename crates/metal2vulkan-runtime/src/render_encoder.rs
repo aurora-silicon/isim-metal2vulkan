@@ -1522,6 +1522,9 @@ fn begin(
             building.count(Metric::OtherBarriers);
         }
     }
+    if let Some(trace) = building.pass_trace() {
+        trace.render(device, command, &pass, descriptor);
+    }
     Ok((pass, command, visibility))
 }
 
@@ -6109,6 +6112,9 @@ impl RenderCommandEncoder {
             loop_ends(core, building, self.command);
             self.pass.end(&core.device, self.command);
         }
+        if let Some(trace) = building.pass_trace() {
+            trace.interrupt();
+        }
         building.count(Metric::RenderingInterrupts);
         // The rendering's end resolved each resolve of the pass, as the encoder's end does again.
         if self.pass.resolving {
@@ -6201,6 +6207,9 @@ impl RenderCommandEncoder {
                 loop_ends(core, &mut building, self.command);
                 self.pass.end(device, self.command);
             }
+        }
+        if let Some(trace) = building.pass_trace() {
+            trace.end(device, self.command);
         }
         self.copy_results(&mut building);
         if self.pass.resolving {

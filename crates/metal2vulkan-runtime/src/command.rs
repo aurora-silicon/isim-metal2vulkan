@@ -439,6 +439,7 @@ impl Pushed {
 
 /// What the GPU uses: the recorder, the segments, and the blocks kept until retirement.
 pub(crate) struct Gpu {
+    trace: Option<Box<crate::pass_trace::Trace>>,
     pub(crate) recorder: Option<Recorder>,
     pub(crate) segments: Vec<Segment>,
     /// Each heap's block the commands use (`useHeap:`), once: a block released meanwhile is
@@ -653,6 +654,7 @@ impl CommandBuffer {
                         reads_unbound: false,
                         writes_unbound: false,
                         gpu: Gpu {
+                            trace: None,
                             recorder: None,
                             segments: vec![Segment::default()],
                             blocks: Vec::new(),
@@ -1043,13 +1045,16 @@ impl CommandBuffer {
         (building.device.core().counters).add(&mut building.tally);
         let Building {
             device,
-            gpu,
+            mut gpu,
             handlers,
             stamps,
             presents,
             ..
         } = *building;
         state.times.kernel_start = times::host_time();
+        if let Some(trace) = &mut gpu.trace {
+            trace.committed = state.times.kernel_start;
+        }
         state.stamps = stamps;
         // Its drawables are presented: the presentation engine's once it has run.
         for (drawable, _) in &presents {
@@ -1484,6 +1489,10 @@ impl Building {
         self.gpu.is_empty() && self.presents.is_empty()
     }
 
+    pub(crate) fn pass_trace(&mut self) -> Option<&mut crate::pass_trace::Trace> {
+        self.gpu.trace.as_deref_mut()
+    }
+
     /// Begins the last segment's command buffer. The command buffer's first takes its pair of
     /// timestamp queries from the device's pools and begins with the start timestamp, or, where
     /// it gets none, counts it untimed.
@@ -1512,6 +1521,7 @@ impl Building {
         let command = recorder.next(&core.device)?;
         if !self.started {
             self.started = true;
+            self.gpu.trace = crate::pass_trace::Trace::sample(&core.device);
             self.stamps = core.stamps.take(&core.device, &core.counters);
             match self.stamps {
                 Some(pair) => times::write_start(&core.device, command, pair.pool, pair.first),
@@ -2821,7 +2831,7 @@ pub(crate) fn retire(
     }
     // What was released while it was in flight may go (`crate::memory::Wait`).
     core.pool.ended(gpu.unbound.is_some());
-    let (stamps, stages) = {
+    let (stamps, stages, trace_scheduled) = {
         let mut state = lock(&inner.state);
         // One whose timestamps were read has the times they place, as Metal reports the run of a
         // command buffer that ended with an error after the GPU ran it as well as one that
@@ -2851,6 +2861,9 @@ pub(crate) fn retire(
         // not for a GPU end of its own.
         let stages = (gpu_times.filter(|_| !gpu.copy_in_only))
             .map(|(start, end)| (state.times.kernel_end, start, end));
+        // The trace reads its own queries only on success, even without clock calibration.
+        let trace_scheduled =
+            (error.is_none() && !gpu.copy_in_only).then_some(state.times.kernel_end);
         state.status = match error {
             Some(_) => CommandBufferStatus::Error,
             None => CommandBufferStatus::Completed,
@@ -2858,9 +2871,10 @@ pub(crate) fn retire(
         state.error = error;
         inner.queue.recent.retired(state.recent, error);
         inner.changed.notify_all();
-        (state.stamps.take(), stages)
+        (state.stamps.take(), stages, trace_scheduled)
     };
     let Gpu {
+        trace,
         recorder,
         segments,
         blocks,
@@ -2880,6 +2894,9 @@ pub(crate) fn retire(
         invalid_resource: _,
         unbound: _,
     } = gpu;
+    if let Some(trace) = trace {
+        trace.retire(core, trace_scheduled, gpu_times, retiring);
+    }
     drop((
         segments,
         blocks,
@@ -2981,6 +2998,7 @@ impl Drop for CbInner {
             }
             let core = device.core();
             let Gpu {
+                trace,
                 recorder,
                 segments,
                 mut kept,
@@ -2993,6 +3011,9 @@ impl Drop for CbInner {
             unpend(&segments);
             if let Some(recorder) = recorder {
                 core.recorders.give_back(core, recorder);
+            }
+            if let Some(trace) = trace {
+                trace.retire(core, None, None, 0);
             }
             ring.give_back(core);
             if let Some(pair) = stamps {

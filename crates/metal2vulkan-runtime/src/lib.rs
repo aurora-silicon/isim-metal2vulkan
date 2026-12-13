@@ -53,6 +53,7 @@ mod mesh_draw;
 mod over;
 mod own;
 mod pass;
+mod pass_trace;
 mod pipeline;
 mod pixel_format_info;
 mod places;
