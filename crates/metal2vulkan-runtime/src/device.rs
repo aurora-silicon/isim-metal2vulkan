@@ -1019,6 +1019,7 @@ impl Device {
         // structures.
         unsafe { vk_instance.get_physical_device_properties2(raw, &mut properties) };
         answer(&mut properties.properties.limits);
+        let driver_version = properties.properties.driver_version;
         let max_allocations = properties.properties.limits.max_memory_allocation_count;
         let granularity = properties.properties.limits.buffer_image_granularity;
         let atom = properties.properties.limits.non_coherent_atom_size;
@@ -1173,6 +1174,19 @@ impl Device {
             max_framebuffer: [limits.max_framebuffer_width, limits.max_framebuffer_height],
             max_vertex_stride: limits.max_vertex_input_binding_stride,
         };
+        let adreno_two_subpasses = vulkan12.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY;
+        let driver_id = vulkan12.driver_id.as_raw();
+        if std::env::var_os("M2V_DUMP_SPIRV").is_some() {
+            eprintln!(
+                "metal2vulkan: device: driver_id={} driver_version=0x{:08x} feedback_loop={} tile_image_color_read={} raster_order={} adreno_two_subpasses={}",
+                driver_id,
+                driver_version,
+                capabilities.feedback_loop,
+                capabilities.tile_image_color_read,
+                capabilities.raster_order,
+                adreno_two_subpasses
+            );
+        }
         // On aarch64 Android with ARM's proprietary Mali driver, data caches are architecturally
         // PIPT (ARMv8-A/v9-A DDI 0487, D4.4) so cache maintenance to Point of Coherency covers
         // all virtual aliases of the same physical page (including cross-process memfd mappings),
@@ -1219,7 +1233,7 @@ impl Device {
             coherence,
             device_local,
             unified_memory,
-            adreno_two_subpasses: vulkan12.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY,
+            adreno_two_subpasses,
             counters,
             ticks,
             calibrated,
