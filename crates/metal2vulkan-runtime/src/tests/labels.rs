@@ -648,6 +648,8 @@ labels! {
     LaterCellsLines = "later_cells_lines",
     LaterCellsPoints = "later_cells_points",
     Layered = "layered",
+    RenderAreaHintDepthStencil = "render_area_hint_depth_stencil",
+    RenderAreaHintAndClearUndefined = "render_area_hint_and_clear_undefined",
     Layouts = "layouts",
     LineFirstDraw = "line_first_draw",
     LineWidth = "line_width",
