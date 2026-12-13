@@ -1857,11 +1857,12 @@ pub(crate) mod on_device {
         });
     }
 
-    /// Declaring a non-coherent host-pointer import solely via `use_heap` (the path used for
-    /// escaped GPU-address-only buffers) flushes it before submission and settles (flushes +
-    /// invalidates) it on completion with zero coherence failures.
+    /// Declaring a host-pointer import solely via `use_heap` (the path used for escaped
+    /// GPU-address-only buffers), in a command buffer whose one command, a Private fill, reaches no
+    /// memory through an address, keeps the block and neither flushes nor settles it, non-coherent
+    /// or not. What a command that does reach a declared block so takes is in `tests::coherence`.
     #[test]
-    fn every_device_flushes_and_settles_a_non_coherent_host_import_named_by_use_heap() {
+    fn every_device_leaves_a_declared_host_import_no_command_reaches_by_address() {
         each_device(Label::ImportUseHeap, |name, _, device| {
             let Some(&(_, alignment)) = device.core().imports.host.as_ref() else {
                 println!("import_use_heap: {name}: imports no host memory; skipped");
@@ -1914,22 +1915,11 @@ pub(crate) mod on_device {
             let invalidated = after.shared_invalidated_bytes - before.shared_invalidated_bytes;
             let failures = after.shared_coherence_failures - before.shared_coherence_failures;
             assert_eq!(failures, 0, "{name}: zero coherence failures");
-            if non_coherent {
-                assert!(
-                    reach_flushed >= len,
-                    "{name}: type {memory_type}: expected submission reach flush >= {len}, got {reach_flushed}"
-                );
-                assert!(
-                    retire_flushed >= len && invalidated >= len,
-                    "{name}: type {memory_type}: expected retirement settle flush/invalidate >= {len}, got flush={retire_flushed}, invalidate={invalidated}"
-                );
-            } else {
-                assert_eq!(
-                    (reach_flushed, retire_flushed, invalidated),
-                    (0, 0, 0),
-                    "{name}: coherent import needs no flush/invalidate"
-                );
-            }
+            assert_eq!(
+                (reach_flushed, retire_flushed, invalidated),
+                (0, 0, 0),
+                "{name}: type {memory_type}: an import that nothing reaches takes no call"
+            );
             println!(
                 "import_use_heap: {name}: type {memory_type} (non_coherent={non_coherent}): \
                  reach_flushed {reach_flushed}, retire_flushed {retire_flushed}, invalidated {invalidated}"

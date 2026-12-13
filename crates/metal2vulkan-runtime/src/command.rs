@@ -977,12 +977,11 @@ impl CommandBuffer {
     /// through no binding or declaration that names its bytes, and write none of it. The command
     /// buffer keeps the block until it retires, as `use_heap` keeps a heap's. On a device whose
     /// Shared memory is not host-coherent, each submission that carries the command buffer flushes
-    /// the whole block first, where it is Shared memory of the device's own (not an import), and
-    /// its completion flushes and invalidates none of it (the crate's README, Shared memory's
-    /// coherence); on any other device it only keeps the block. Unlike `use_heap`, which counts
-    /// its block as written, it orders no hazard and moves no heap texture an alias's write left
-    /// stale, and it is the command buffer's, made outside any encoder; unlike `use_resource` with
-    /// a read, it names a block, not a resource.
+    /// the whole block first if it belongs to the Shared pool or is a non-coherent host-pointer
+    /// import mapped by the runtime. Completion settles none of it. On a coherent device the
+    /// declaration only keeps the block. A read declaration leaves [`wrote_block`](Self::wrote_block)
+    /// unchanged, orders no hazard and moves no heap texture an alias's write left stale. It
+    /// names a block and is made outside any encoder.
     ///
     /// Err: [`Refusal::Committed`]; [`Refusal::EncoderOpen`]; [`Error::NoSuchBlock`].
     pub fn declare_read_block(&self, heap: BlockId) -> Result<(), Error> {
@@ -1455,16 +1454,16 @@ impl Building {
     /// is not host-coherent; no command is recorded after it but its end's (`crate::coherence`).
     fn reach(&mut self) {
         let core = self.device.core();
-        let writes_unbound = self.writes_unbound;
+        let (reads_unbound, writes_unbound) = (self.reads_unbound, self.writes_unbound);
         let gpu = &mut self.gpu;
         if let Some(held) = &mut gpu.coherence {
             let reach = Ranges::of(
                 &gpu.kept,
                 &gpu.blocks,
                 &gpu.read_blocks,
-                &held.writes,
+                held,
+                reads_unbound,
                 writes_unbound,
-                held.atom,
             );
             held.reach = reach.map(Arc::new);
             if let (Some(reach), Some(coherence)) = (&held.reach, &core.coherence) {
@@ -1945,6 +1944,15 @@ impl Building {
     /// and no range is named.
     pub(crate) fn coherence(&mut self) -> Option<&mut coherence::Recorded> {
         self.gpu.coherence.as_deref_mut()
+    }
+
+    /// `heap` is declared (`useHeap:`): kept as [`keep_block`](Self::keep_block) does, and reached
+    /// through addresses alone (`crate::coherence`).
+    pub(crate) fn declare_heap(&mut self, heap: &Arc<Block>) {
+        self.keep_block(heap);
+        if let Some(held) = self.coherence() {
+            held.heap(heap.memory.id);
+        }
     }
 
     /// A dispatch wrote: an indirect dispatch after it needs a barrier that reaches its

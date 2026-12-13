@@ -12,14 +12,12 @@
 //! ranges commands reach, as below.
 //!
 //! - **Before each submission**, the Shared memory its command buffers reach is flushed: each
-//!   buffer, texture over a buffer, texture placed in a Shared heap's block, heap, and block
-//!   declared read (`CommandBuffer::declare_read_block`) a command buffer with a segment in it
-//!   keeps, as its commit found them ([`Ranges::of`]), so the host's writes up to that submission
-//!   reach the GPU, those made after a commit and before the host value its segment waits for
-//!   among them; and
-//!   the ranges each Managed copy-in it carries reads (`crate::capture`). A Managed buffer with a
-//!   device copy counts for none of its bytes: its commands reach the copy, and the block of its
-//!   bytes only its copy-ins read and its synchronize writes, each naming its own bytes there.
+//!   buffer, texture over a buffer, texture placed in a Shared heap's block, heap reached as
+//!   below and block declared read (`CommandBuffer::declare_read_block`), as the commit found
+//!   them ([`Ranges::of`]). This covers host writes made after commit and before the host value
+//!   a segment waits for. The flush also covers the ranges each Managed copy-in reads
+//!   (`crate::capture`). Commands on a Managed buffer with a device copy reach that copy.
+//!   Only its copy-ins read its host bytes and its synchronize writes them.
 //! - **Before the host can see the GPU's progress**, the Shared memory a command buffer may write
 //!   is flushed, then invalidated ([`Coherence::settle`]): as it retires, before its status reads
 //!   completed, a wait for it returns or its completed handlers run; and, for every command buffer
@@ -30,20 +28,29 @@
 //!   a staging span are flushed before the copy is recorded; those a copy into a span wrote are
 //!   invalidated before `get_bytes` reads them; and the zero source is flushed once, at its make.
 //!
-//! What a command buffer may write ([`Writes`]): each Shared buffer a command writes, or a texture
-//! over one or placed in a Shared heap's block, as the command names it (a blit's destination, a
-//! binding its function's interface writes, a `use_resource` with a write, a render pass's
-//! attachment, a visibility result buffer, a synchronize's target); each heap's block it uses;
-//! and, where a command may write through something other than its bound slots
-//! (`CommandBuffer::writes_unbound`), each texture over a Shared buffer in an image of its own
-//! that it keeps. A texture over a Shared buffer counts as the whole buffer it lies over
-//! (`TextureObject::shared_range`), not only its own bytes in it; one placed in a heap's block, as
-//! its image's bytes there. A texture in an image of its own needs no rule of its own: the copy
-//! back that brings its image to its buffer is owed only by a command of the command buffer that
-//! wrote it, which names the texture, and is recorded in that command's segment, before the next
-//! command that reaches the buffer or at the segment's end (`crate::over`). A range a command
-//! reaches only through an address, with no binding or declaration naming it, is neither flushed
-//! nor invalidated.
+//! What a command buffer may write ([`Writes`]): each Shared buffer a command writes, or a
+//! texture over one or placed in a Shared heap's block, as the command names it (a blit's
+//! destination, a binding its function's interface writes, a `use_resource` with a write, a
+//! render pass's attachment, a visibility result buffer, a synchronize's target); each heap's
+//! block it keeps other than by a declaration; and, where a command may write through something
+//! other than its bound slots (`CommandBuffer::writes_unbound`), each heap's block it declares
+//! (`use_heap`) and each texture over a Shared buffer in an image of its own that it keeps. A
+//! texture over a Shared buffer counts as the whole buffer it lies over
+//! (`TextureObject::shared_range`), not only its own bytes in it; one placed in a heap's block,
+//! as its image's bytes there. A texture in an image of its own needs no rule of its own: the
+//! copy back that brings its image to its buffer is owed only by a command of the command
+//! buffer that wrote it, which names the texture, and is recorded in that command's segment,
+//! before the next command that reaches the buffer or at the segment's end (`crate::over`). A
+//! range a command reaches only through an address, with no binding or declaration naming it,
+//! is neither flushed nor invalidated.
+//!
+//! A heap's block that is declared alone is reached through addresses alone: its buffers bound
+//! to slots, and its textures over them, name their own bytes as any buffer does. So it is
+//! flushed before a submission only where a command of the command buffer may read or write
+//! through an address outside its slots (`CommandBuffer::reads_unbound`, `writes_unbound`: the
+//! translator proves which functions never do), and settled only where one may write so.
+//! A command buffer can thus declare a heap covering guest pages and bind a buffer in it
+//! without paying for cache maintenance on the rest of the heap.
 //!
 //! Ranges are of the pool's Shared allocations, the runtime's own, and any non-coherent
 //! host-pointer imports (`Own::Import { vk_mapped: true }`), which the runtime maps whole,
@@ -182,6 +189,8 @@ pub(crate) struct Recorded {
     pub(crate) atom: u64,
     /// What its commands may write, as they name it.
     pub(crate) writes: Writes,
+    /// The heaps' blocks it declares with `use_heap`, each once.
+    pub(crate) heaps: Vec<crate::memory::BlockId>,
     /// What its commands reach, as its commit found it: each submission that carries a segment of
     /// it flushes it all first, and its retirement settles what they may write. `None` before its
     /// commit and where it reaches none.
@@ -192,6 +201,13 @@ impl Recorded {
     /// A command may write `range`; nothing for `None`.
     pub(crate) fn wrote(&mut self, range: Option<Range>) {
         self.writes.add(range);
+    }
+
+    /// The command buffer declares the heap whose memory is block `heap`.
+    pub(crate) fn heap(&mut self, heap: crate::memory::BlockId) {
+        if !self.heaps.contains(&heap) {
+            self.heaps.push(heap);
+        }
     }
 }
 
@@ -205,29 +221,38 @@ pub(crate) struct Ranges {
 }
 
 impl Ranges {
-    /// Of a recording: each buffer and texture it keeps (`kept`), each heap's block it keeps
-    /// (`blocks`: written, where Shared), each block declared read (`read_blocks`: reached, not
-    /// written), and what its commands may write (`writes`); where a command may write through
-    /// something other than its bound slots (`writes_unbound`), every texture over a Shared
-    /// buffer in an image of its own it keeps counts as written. `None` where it reaches no
-    /// Shared memory.
+    /// Of a recording (`recorded`): each buffer and texture it keeps (`kept`), each heap's block it
+    /// keeps (`blocks`, where Shared: written, but for a block it declares with `use_heap` alone),
+    /// each block declared read (`read_blocks`: reached, not written), and what its commands may
+    /// write. A block declared with `use_heap` alone is reached only through addresses: written
+    /// where a command may write through something other than its bound slots (`writes_unbound`),
+    /// reached where one may read so (`reads_unbound`), and left out where none does either. Where
+    /// a command may write so, every texture over a Shared buffer in an image of its own it keeps
+    /// counts as written too. `None` where it reaches no Shared memory.
     pub(crate) fn of(
         kept: &crate::kept::ByKind,
         blocks: &[Arc<crate::memory::Block>],
         read_blocks: &[Arc<crate::memory::Block>],
-        writes: &Writes,
+        recorded: &Recorded,
+        reads_unbound: bool,
         writes_unbound: bool,
-        atom: u64,
     ) -> Option<Ranges> {
         use crate::buffer::BufferObject;
         use crate::texture::TextureObject;
-        let mut written = writes.ranges.clone();
-        let heaps = (blocks.iter())
-            .filter_map(|block| Range::of_block(&block.memory, 0, block.memory.len, atom));
-        written.extend(heaps);
+        let atom = recorded.atom;
+        let mut written = recorded.writes.ranges.clone();
         let mut reached: Vec<Range> = (kept.buffers.iter())
             .filter_map(|buffer| buffer.shared_range(atom))
             .collect();
+        for block in blocks {
+            let declared = recorded.heaps.contains(&block.memory.id);
+            let range = || Range::of_block(&block.memory, 0, block.memory.len, atom);
+            if !declared || writes_unbound {
+                written.extend(range());
+            } else if reads_unbound {
+                reached.extend(range());
+            }
+        }
         let read_heaps = (read_blocks.iter())
             .filter_map(|block| Range::of_block(&block.memory, 0, block.memory.len, atom));
         reached.extend(read_heaps);
@@ -281,6 +306,7 @@ impl Coherence {
         Box::new(Recorded {
             atom: self.atom,
             writes: Writes::default(),
+            heaps: Vec::new(),
             reach: None,
         })
     }

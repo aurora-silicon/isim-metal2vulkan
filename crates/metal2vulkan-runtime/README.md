@@ -782,11 +782,10 @@ at these points:
 - Before each submission, it flushes the Shared memory the submission's command buffers reach, as
   each commit found it: every buffer the command buffer keeps (bound, declared with
   `use_resource`, a blit's or a pass's), the buffer under every texture over a Shared buffer it
-  keeps, the image's bytes of every texture placed in a Shared heap's block it keeps, every heap
-  it uses, every block declared with `CommandBuffer::declare_read_block`, and the bytes each
-  Managed copy-in it carries reads. A Managed buffer with a device copy is not among them: its
-  commands reach the copy, and only its copy-ins (which flush the bytes they read) and its
-  synchronize (a write, below) touch the block of its bytes.
+  keeps, the image's bytes of every texture placed in a Shared heap's block it keeps, each heap
+  it reaches as described below, every block declared with `CommandBuffer::declare_read_block`,
+  and the bytes each Managed copy-in reads. Commands on a Managed buffer with a device copy
+  reach that copy. Only its copy-ins and its synchronize (a write, below) touch its host bytes.
 - Before the host can see the GPU's progress, it flushes the Shared memory a command buffer may
   write, then invalidates it. That happens as the command buffer completes, before its status reads
   completed, a wait for it returns or its completed handlers run. It also happens before a shared
@@ -795,10 +794,10 @@ at these points:
   not yet completed. A command buffer may write: a blit's destination, a binding its function's
   interface writes, a resource it declares with `use_resource` for writing, a render pass's
   attachments and resolve targets, a visibility result buffer, a synchronize's buffer, and the
-  whole Shared memory of every heap it uses; where a command may write through something other
-  than its bound slots (`CommandBuffer::writes_unbound`), also every texture over a Shared buffer
-  in an image of its own that it keeps. A texture over a Shared buffer among these counts as the
-  whole buffer it lies over, not only its own bytes in it, and one placed in a Shared heap's block
+  whole Shared memory of a heap it keeps other than by declaration. Where a command may write
+  outside its bound slots (`CommandBuffer::writes_unbound`), it may also write each declared
+  heap and every texture it keeps over a Shared buffer in an image of its own. A texture over a
+  Shared buffer counts as the whole buffer. A texture placed in a Shared heap's block counts
   as its image's bytes there. A texture over a Shared buffer in an image of its own goes back to
   its buffer by a copy that the command buffer which wrote it records, so that command buffer is
   the one that may write the buffer. A block declared with `CommandBuffer::declare_read_block` is
@@ -808,18 +807,22 @@ at these points:
   their copy; the bytes a copy stages for `Texture::get_bytes` are flushed and
   invalidated before it reads them; the zero source of fills is flushed once, when it is made.
 
-Four calls of a command buffer, none with a Metal counterpart, answer what its commands reach,
-on every device, whether or not its Shared memory is host-coherent. Before its commit,
-`CommandBuffer::reads_unbound` and `writes_unbound` say whether a command recorded may read or
-write through something other than its bound slots (an argument buffer, an address, a resource
-ID, an indirect command buffer); `CommandBuffer::wrote_block` says whether one may write a block,
-by the rules above (a heap's block named by `use_heap` counts whatever its class, and every block
-counts where a command may write past its bound slots); each answers true once the command
-buffer is committed, or while an encoder is open. `CommandBuffer::declare_read_block` declares a
-block the commands may read through no binding and write none of: the command buffer keeps it
-until it retires, and where the Shared type is not host-coherent its submissions flush it and
-its completion settles none of it. Unlike `use_heap`, it orders no hazard and moves no heap
-texture an alias's write left stale.
+A heap declared with `use_heap` needs a whole-block flush only if a command may read or write
+through an address outside its bindings. A possible write through such an address also requires
+invalidation. Buffers bound directly and textures over them still name their own ranges.
+
+Before commit, `CommandBuffer::reads_unbound` and `writes_unbound` report whether a command
+may read or write outside its bound slots through an argument buffer, an address, a resource
+ID or an indirect command buffer. `CommandBuffer::wrote_block` reports possible writes to a
+block. It conservatively counts a heap named by `use_heap` even when no command reaches it by
+address. Every block counts if a command may write outside its bound slots. All three queries
+return true once the command buffer is committed or while an encoder is open.
+
+`CommandBuffer::declare_read_block` declares a block the commands may read through an address
+but never write. The command buffer keeps it until it retires. On a non-coherent Shared type,
+each submission flushes the block and completion leaves it alone. The declaration orders no
+hazard and moves no heap texture an alias's write left stale. These four calls have no Metal
+counterpart.
 
 Each range is widened to whole multiples of the device's `nonCoherentAtomSize`, within its
 mapped pool allocation or host-pointer import. `Metrics::shared_flushes` and

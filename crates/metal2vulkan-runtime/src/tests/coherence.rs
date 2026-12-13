@@ -41,7 +41,9 @@
 //! - a Shared buffer a kernel reaches only through an address, declared with `use_resource`:
 //!   flushed before the submission, and settled at the completion where the declaration writes;
 //! - a Shared heap's block, whose buffer a kernel reaches only through an address, declared with
-//!   `use_heap`: flushed whole before the submission and settled whole at the completion;
+//!   `use_heap`: flushed whole before the submission, and settled whole at the completion only
+//!   where a kernel may write through an address; declared to a command buffer whose commands
+//!   reach no memory through an address, the block takes no call;
 //! - a Shared block whose buffer a kernel reaches only through an address, declared with
 //!   `CommandBuffer::declare_read_block`: flushed whole before the submission, and none of it
 //!   settled;
@@ -808,10 +810,10 @@ mod on_device {
     /// Under the view: a buffer in a Shared heap's block that `ab_address` reaches only through
     /// an address the host wrote into the constant buffer at buffer 0, the block declared with
     /// `use_heap`. The dispatch's submission flushes the whole block with the two bound buffers;
-    /// its completion flushes and invalidates the whole block and the bound buffer the kernel
-    /// writes. The kernel reads the words the host wrote in the heap.
+    /// its completion flushes and invalidates the bound buffer the kernel writes alone, as the
+    /// kernel writes through no address. The kernel reads the words the host wrote in the heap.
     #[test]
-    fn every_device_opened_under_the_view_flushes_and_settles_a_shared_heap_named_by_use_heap() {
+    fn every_device_opened_under_the_view_flushes_a_shared_heap_named_by_use_heap() {
         let _recording = Recording::start();
         let Some(library) = library("ab_pointers") else {
             return;
@@ -846,11 +848,132 @@ mod on_device {
             );
             assert_eq!(
                 made,
-                one_submission(both + whole, into + whole),
+                one_submission(both + whole, into),
                 "{name}: the submission flushes the heap's block with the bound buffers; the \
-                 completion settles the block and the buffer the kernel writes"
+                 completion settles the buffer the kernel writes"
             );
             assert_eq!(bytes_of(&out), host, "{name}: the words read");
+        });
+    }
+
+    /// Under the view, declaring a heap with `use_heap` and filling a Shared buffer elsewhere
+    /// takes no call for the heap. A fill inside the heap names only the buffer's own bytes.
+    #[test]
+    fn every_device_opened_under_the_view_leaves_a_declared_heap_no_command_reaches_by_address() {
+        let _recording = Recording::start();
+        const LEN: u64 = 1000;
+        each_device_under_the_view(Label::CoherenceIdleHeap, |name, _, device, _| {
+            let atom = atom(name, &device);
+            let counters = Seen {
+                name,
+                device: &device,
+            };
+            let queue = device.new_command_queue(4).expect("a queue");
+            let block = (device.take_block(MemoryClass::Shared, 1)).expect("a block");
+            let buffer = (device.new_buffer(block.id, 256, LEN, None)).expect("a buffer");
+            let heap = (device.take_block(MemoryClass::Shared, 1)).expect("a heap's block");
+            let inside = (device.new_buffer(heap.id, 4096, LEN, None)).expect("a buffer");
+            let filled = |target: &Buffer, value: u8| {
+                let before = counters.metrics();
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                let mut fill = command_buffer.blit_command_encoder().expect("an encoder");
+                (fill.fill_buffer(target, 0..LEN, value))
+                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+                fill.end_encoding();
+                let mut declare = (command_buffer.compute_command_encoder(DispatchType::Serial))
+                    .expect("an encoder");
+                (declare.use_heap(heap.id)).unwrap_or_else(|error| panic!("{name}: {error}"));
+                declare.end_encoding();
+                run(name, &command_buffer);
+                let made = calls(&before, &counters.metrics());
+                assert_eq!(
+                    bytes_of(target),
+                    vec![value; LEN as usize],
+                    "{name}: the fill"
+                );
+                made
+            };
+            // The first fills take the first uses; the others are counted.
+            filled(&buffer, 1);
+            filled(&inside, 2);
+            let own = atoms(block.offset + 256, LEN, atom);
+            assert_eq!(
+                filled(&buffer, 3),
+                one_submission(own, own),
+                "{name}: elsewhere"
+            );
+            let own = atoms(heap.offset + 4096, LEN, atom);
+            assert_eq!(
+                filled(&inside, 4),
+                one_submission(own, own),
+                "{name}: in the heap"
+            );
+        });
+    }
+
+    /// Under the view: a buffer in a Shared heap's block that `store_through` writes only through
+    /// an address the host wrote into the constant buffer at buffer 0, the block declared with
+    /// `use_heap`: the submission flushes the whole block with the bound buffer, and the
+    /// completion settles the whole block, so the host reads the words the kernel wrote.
+    #[test]
+    fn every_device_opened_under_the_view_settles_a_heap_a_kernel_writes_through_an_address() {
+        let _recording = Recording::start();
+        let text = crate::tests::exported_overs::on_device::STORE_THROUGH;
+        let library = match metal2vulkan_devtools::llvm_assemble_text(text) {
+            Ok(bitcode) => Library::from_air(&bitcode).expect("the library"),
+            Err(AssembleError::Missing(why)) => {
+                eprintln!("SKIPPED: {why}");
+                return;
+            }
+            Err(error) => panic!("store_through: {error:?}"),
+        };
+        each_device_under_the_view(Label::CoherenceHeapWritten, |name, _, device, _| {
+            let atom = atom(name, &device);
+            let counters = Seen {
+                name,
+                device: &device,
+            };
+            let function = library.function("store_through").expect("the kernel");
+            let descriptor = ComputePipelineDescriptor::new(StageSource::Function(
+                FunctionDescriptor::new(function),
+            ));
+            let state = (device
+                .new_compute_pipeline_state(&descriptor, crate::tests::no_constexpr_samplers))
+            .unwrap_or_else(|error| panic!("{name}: store_through: {error}"));
+            let queue = device.new_command_queue(4).expect("a queue");
+            let bound = (device.take_block(MemoryClass::Shared, 1)).expect("a block");
+            let held = (device.new_buffer(bound.id, 0, 8, Some(0))).expect("a buffer");
+            let heap = (device.take_block(MemoryClass::Shared, 1)).expect("a heap's block");
+            let inside = (device.new_buffer(heap.id, 4096, WORDS, None)).expect("a buffer");
+            write(&held, &inside.gpu_address().to_le_bytes());
+            let dispatch = || {
+                write(&inside, &pattern(WORDS, 7));
+                let before = counters.metrics();
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                let mut encoder = (command_buffer.compute_command_encoder(DispatchType::Serial))
+                    .expect("an encoder");
+                encoder.set_compute_pipeline_state(&state).expect("a state");
+                encoder.set_buffer(Some(&held), 0, 0).expect("held");
+                (encoder.use_heap(heap.id)).unwrap_or_else(|error| panic!("{name}: {error}"));
+                (encoder.dispatch_threadgroups([2, 1, 1], [THREADS / 2, 1, 1]))
+                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+                encoder.end_encoding();
+                run(name, &command_buffer);
+                calls(&before, &counters.metrics())
+            };
+            // The first dispatch takes the first uses; the second is counted.
+            dispatch();
+            let made = dispatch();
+            let whole = atoms(heap.offset, heap.len, atom);
+            let own = atoms(bound.offset, 8, atom);
+            assert_eq!(
+                made,
+                one_submission(own + whole, whole),
+                "{name}: the submission flushes the heap's block with the bound buffer, and the \
+                 completion settles the block"
+            );
+            let words: Vec<u8> = (0..THREADS).flat_map(u32::to_le_bytes).collect();
+            assert_eq!(bytes_of(&inside), words, "{name}: the words written");
         });
     }
 

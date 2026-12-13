@@ -180,6 +180,8 @@ labels! {
     CoherenceEvent = "coherence_event",
     CoherenceFunctionTable = "coherence_function_table",
     CoherenceHeapTarget = "coherence_heap_target",
+    CoherenceHeapWritten = "coherence_heap_written",
+    CoherenceIdleHeap = "coherence_idle_heap",
     CoherenceKernelOver = "coherence_kernel_over",
     CoherenceOver = "coherence_over",
     CoherencePoints = "coherence_points",

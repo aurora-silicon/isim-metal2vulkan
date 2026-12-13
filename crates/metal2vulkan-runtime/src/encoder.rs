@@ -1121,7 +1121,7 @@ impl ComputeCommandEncoder {
     pub fn use_heap(&mut self, heap: BlockId) -> Result<(), Error> {
         let building = self.building();
         let block = building.device.block(heap)?;
-        building.keep_block(&block);
+        building.declare_heap(&block);
         let unmoved = crate::alias::unmoved(building.device.core(), heap);
         if !unmoved.is_empty() {
             building.places(unmoved.iter().map(|place| (Some(place), Access::Read)))?;
