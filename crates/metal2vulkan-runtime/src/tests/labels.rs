@@ -977,6 +977,7 @@ labels! {
     StorageLevelsDraw = "storage_levels_draw",
     StorageLevelsDropped = "storage_levels_dropped",
     StorageLevelsFull = "storage_levels_full",
+    StorageLevelsLargeGroups = "storage_levels_large_groups",
     StorageLevelsRebind = "storage_levels_rebind",
     StoredSlotPointers = "stored_slot_pointers",
     SubmitBarriers = "submit_barriers",
