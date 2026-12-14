@@ -6,14 +6,14 @@
 
 use crate::floor::{
     choose, decide, flag_names, limits, vulkan_name, BelowFloor, Features, IndirectCommandLimits,
-    MemoryTypes, Missing, Queried, ALPHA_TO_ONE, ATTACHMENT_READS, ATTACHMENT_READ_EXTENSIONS,
-    BARYCENTRICS, BARYCENTRIC_EXTENSIONS, BORDER_SWIZZLE, BORDER_SWIZZLE_EXTENSIONS,
-    CALIBRATED_TIMESTAMP_EXTENSIONS, DEVICE_EXTENSIONS, EXTENDED_DYNAMIC_STATE, FAULT_REPORTS,
-    FILL_MODES, INDIRECT_COMMANDS, INSTANCE_EXTENSIONS, LINEAR_ATTACHMENTS, LOCAL_READ_EXTENSIONS,
-    MEMORY_FLAG_NAMES, MIN_LOD_CLAMPS, OPTIONAL, OPTIONAL_EXTENSIONS, OPTIONAL_INSTANCE_EXTENSIONS,
-    PIPELINE_ROBUSTNESS, PIXEL_INTERLOCK, PORTABILITY, PORTABILITY_STATED, PRIVATE_MEMORY,
-    QUAD_CONTROL, REQUIRED, RING_MEMORY, SHARED_MEMORY, STEP_RATES, TILE_IMAGE_EXTENSIONS,
-    TIMESTAMP_BITS, TIME_DOMAINS, VERSION,
+    MemoryTypes, Missing, Promoted, Queried, ALPHA_TO_ONE, ATTACHMENT_READS,
+    ATTACHMENT_READ_EXTENSIONS, BARYCENTRICS, BARYCENTRIC_EXTENSIONS, BORDER_SWIZZLE,
+    BORDER_SWIZZLE_EXTENSIONS, CALIBRATED_TIMESTAMP_EXTENSIONS, DEVICE_EXTENSIONS,
+    EXTENDED_DYNAMIC_STATE, FAULT_REPORTS, FILL_MODES, INDIRECT_COMMANDS, INSTANCE_EXTENSIONS,
+    LINEAR_ATTACHMENTS, LOCAL_READ_EXTENSIONS, MEMORY_FLAG_NAMES, MIN_LOD_CLAMPS, OPTIONAL,
+    OPTIONAL_EXTENSIONS, OPTIONAL_INSTANCE_EXTENSIONS, PIPELINE_ROBUSTNESS, PIXEL_INTERLOCK,
+    PORTABILITY, PORTABILITY_STATED, PRIVATE_MEMORY, PROMOTED, QUAD_CONTROL, REQUIRED, RING_MEMORY,
+    SHARED_MEMORY, STEP_RATES, TILE_IMAGE_EXTENSIONS, TIMESTAMP_BITS, TIME_DOMAINS, VERSION,
 };
 use ash::vk;
 use std::collections::BTreeSet;
@@ -1285,16 +1285,76 @@ fn memory_flags_are_named_as_vulkan_names_them() {
 }
 
 #[test]
-fn a_device_below_vulkan_1_3_is_named_by_its_version() {
+fn a_device_below_vulkan_1_2_is_named_by_its_version() {
+    let mut device = at_the_floor();
+    device.version = vk::make_api_version(0, 1, 1, 130);
+    device.features = Features::default();
+    let missing = only_missing(&device);
+    assert_eq!(
+        missing,
+        Missing::Version(vk::make_api_version(0, 1, 1, 130))
+    );
+    assert_eq!(missing.to_string(), "Vulkan 1.1.130, below 1.3");
+}
+
+#[test]
+fn a_vulkan_1_2_device_is_named_by_its_version_and_everything_else_it_lacks() {
     let mut device = at_the_floor();
     device.version = vk::make_api_version(0, 1, 2, 198);
-    device.features = Features::default();
     let missing = only_missing(&device);
     assert_eq!(
         missing,
         Missing::Version(vk::make_api_version(0, 1, 2, 198))
     );
     assert_eq!(missing.to_string(), "Vulkan 1.2.198, below 1.3");
+
+    device.features.vulkan13.dynamic_rendering = vk::FALSE;
+    device.features.core.logic_op = vk::FALSE;
+    device
+        .extensions
+        .retain(|name| name.as_c_str() != ash::ext::robustness2::NAME);
+    let Err(below) = decide(&device) else {
+        panic!("the device is above the floor");
+    };
+    assert_eq!(
+        below.missing,
+        [
+            Missing::Version(vk::make_api_version(0, 1, 2, 198)),
+            Missing::Extension(ash::ext::robustness2::NAME),
+            feature("VkPhysicalDeviceFeatures", "logicOp"),
+            feature("VkPhysicalDeviceVulkan13Features", "dynamicRendering"),
+        ]
+    );
+}
+
+#[test]
+fn the_promoted_extensions_report_every_vulkan_1_3_feature_the_floor_reads() {
+    let mut promoted = Promoted::default();
+    promoted.subgroup_size_control.subgroup_size_control = vk::TRUE;
+    promoted.subgroup_size_control.compute_full_subgroups = vk::TRUE;
+    promoted.image_robustness.robust_image_access = vk::TRUE;
+    promoted.demote.shader_demote_to_helper_invocation = vk::TRUE;
+    promoted.terminate.shader_terminate_invocation = vk::TRUE;
+    promoted
+        .zero_initialize
+        .shader_zero_initialize_workgroup_memory = vk::TRUE;
+    promoted.synchronization2.synchronization2 = vk::TRUE;
+    promoted.maintenance4.maintenance4 = vk::TRUE;
+    promoted.dynamic_rendering.dynamic_rendering = vk::TRUE;
+    promoted.cache_control.pipeline_creation_cache_control = vk::TRUE;
+    let mut features = Features::default();
+    promoted.vulkan13(&mut features.vulkan13);
+    for feature in REQUIRED.iter().chain(OPTIONAL) {
+        if feature.structure == "VkPhysicalDeviceVulkan13Features" {
+            assert_eq!(
+                *(feature.field)(&mut features),
+                vk::TRUE,
+                "{} is not read through a promoted extension",
+                feature.member
+            );
+        }
+    }
+    assert_eq!(PROMOTED.len(), 9);
 }
 
 #[test]

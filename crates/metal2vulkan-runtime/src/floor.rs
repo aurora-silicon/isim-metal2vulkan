@@ -1201,8 +1201,10 @@ pub(crate) struct Queried {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Missing {
-    /// The device's Vulkan version (`apiVersion`) is below 1.3. The other items are read from
-    /// structures Vulkan 1.3 defines, so such a device is named by its version alone.
+    /// The device's Vulkan version (`apiVersion`) is below 1.3. A Vulkan 1.2 device is read on:
+    /// its Vulkan 1.3 features through the extensions Vulkan 1.3 promoted ([`PROMOTED`]), so the
+    /// items after this one name the rest of what it lacks. A device below 1.2 is named by its
+    /// version alone.
     Version(u32),
     /// A device extension.
     Extension(&'static CStr),
@@ -1475,7 +1477,62 @@ pub(crate) unsafe fn check(
     decide(&unsafe { query(entry, instance, physical) })
 }
 
-/// Reads what [`decide`] needs. A device below Vulkan 1.3 gets its version read alone.
+/// The least device version [`query`] reads past the version: Vulkan 1.2, the first with
+/// `VkPhysicalDeviceVulkan11Features` and `VkPhysicalDeviceVulkan12Features`.
+const READABLE: u32 = vk::API_VERSION_1_2;
+
+/// No Metal counterpart: the extensions Vulkan 1.3 promoted whose features the floor reads. A
+/// Vulkan 1.2 device cannot report `VkPhysicalDeviceVulkan13Features`, so the floor's check reads
+/// each of these that it lists and takes its features from there; one it does not list leaves
+/// them false.
+pub const PROMOTED: &[&CStr] = &[
+    ash::ext::subgroup_size_control::NAME,
+    ash::ext::image_robustness::NAME,
+    ash::ext::shader_demote_to_helper_invocation::NAME,
+    ash::khr::shader_terminate_invocation::NAME,
+    ash::khr::zero_initialize_workgroup_memory::NAME,
+    ash::khr::synchronization2::NAME,
+    ash::khr::maintenance4::NAME,
+    ash::khr::dynamic_rendering::NAME,
+    ash::ext::pipeline_creation_cache_control::NAME,
+];
+
+/// The feature structures of [`PROMOTED`], in its order, read from a Vulkan 1.2 device.
+#[derive(Default)]
+pub(crate) struct Promoted {
+    pub(crate) subgroup_size_control: vk::PhysicalDeviceSubgroupSizeControlFeatures<'static>,
+    pub(crate) image_robustness: vk::PhysicalDeviceImageRobustnessFeatures<'static>,
+    pub(crate) demote: vk::PhysicalDeviceShaderDemoteToHelperInvocationFeatures<'static>,
+    pub(crate) terminate: vk::PhysicalDeviceShaderTerminateInvocationFeatures<'static>,
+    pub(crate) zero_initialize: vk::PhysicalDeviceZeroInitializeWorkgroupMemoryFeatures<'static>,
+    pub(crate) synchronization2: vk::PhysicalDeviceSynchronization2Features<'static>,
+    pub(crate) maintenance4: vk::PhysicalDeviceMaintenance4Features<'static>,
+    pub(crate) dynamic_rendering: vk::PhysicalDeviceDynamicRenderingFeatures<'static>,
+    pub(crate) cache_control: vk::PhysicalDevicePipelineCreationCacheControlFeatures<'static>,
+}
+
+impl Promoted {
+    /// The Vulkan 1.3 features these report, as `VkPhysicalDeviceVulkan13Features` holds them.
+    pub(crate) fn vulkan13(&self, vulkan13: &mut vk::PhysicalDeviceVulkan13Features<'static>) {
+        vulkan13.subgroup_size_control = self.subgroup_size_control.subgroup_size_control;
+        vulkan13.compute_full_subgroups = self.subgroup_size_control.compute_full_subgroups;
+        vulkan13.robust_image_access = self.image_robustness.robust_image_access;
+        vulkan13.shader_demote_to_helper_invocation =
+            self.demote.shader_demote_to_helper_invocation;
+        vulkan13.shader_terminate_invocation = self.terminate.shader_terminate_invocation;
+        vulkan13.shader_zero_initialize_workgroup_memory =
+            self.zero_initialize.shader_zero_initialize_workgroup_memory;
+        vulkan13.synchronization2 = self.synchronization2.synchronization2;
+        vulkan13.maintenance4 = self.maintenance4.maintenance4;
+        vulkan13.dynamic_rendering = self.dynamic_rendering.dynamic_rendering;
+        vulkan13.pipeline_creation_cache_control =
+            self.cache_control.pipeline_creation_cache_control;
+    }
+}
+
+/// Reads what [`decide`] needs. A device below Vulkan 1.2 gets its version read alone; a Vulkan
+/// 1.2 device gets its Vulkan 1.3 features read through [`PROMOTED`], so [`decide`] names every
+/// item it lacks besides the version.
 ///
 /// # Safety
 ///
@@ -1485,8 +1542,9 @@ unsafe fn query(
     instance: &ash::Instance,
     physical: vk::PhysicalDevice,
 ) -> Queried {
-    // SAFETY: the caller's contract; each structure below is one Vulkan 1.3 defines, read only
-    // from a device of Vulkan 1.3 or later, or one of an extension the device lists.
+    // SAFETY: the caller's contract; each structure below is one Vulkan 1.2 defines, read only
+    // from a device of Vulkan 1.2 or later, one Vulkan 1.3 defines, read only from a device of
+    // Vulkan 1.3 or later, or one of an extension the device lists.
     unsafe {
         let version = instance
             .get_physical_device_properties(physical)
@@ -1504,9 +1562,10 @@ unsafe fn query(
             tile_image: vk::PhysicalDeviceShaderTileImagePropertiesEXT::default(),
             local_read_multisampled: false,
         };
-        if version < VERSION {
+        if version < READABLE {
             return queried;
         }
+        let below = version < VERSION;
         // A device whose extensions cannot be listed offers none the floor can rely on.
         queried.extensions = instance
             .enumerate_device_extension_properties(physical)
@@ -1596,10 +1655,53 @@ unsafe fn query(
             tile_image,
             local_read,
         } = &mut queried.features;
+        let mut promoted = Promoted::default();
         let mut features = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut *vulkan11)
-            .push_next(&mut *vulkan12)
-            .push_next(&mut *vulkan13);
+            .push_next(&mut *vulkan12);
+        if !below {
+            features = features.push_next(&mut *vulkan13);
+        } else {
+            // A Vulkan 1.2 device: its Vulkan 1.3 features through the promoted extensions it lists.
+            let Promoted {
+                subgroup_size_control,
+                image_robustness,
+                demote,
+                terminate,
+                zero_initialize,
+                synchronization2,
+                maintenance4,
+                dynamic_rendering,
+                cache_control,
+            } = &mut promoted;
+            if listed(ash::ext::subgroup_size_control::NAME) {
+                features = features.push_next(subgroup_size_control);
+            }
+            if listed(ash::ext::image_robustness::NAME) {
+                features = features.push_next(image_robustness);
+            }
+            if listed(ash::ext::shader_demote_to_helper_invocation::NAME) {
+                features = features.push_next(demote);
+            }
+            if listed(ash::khr::shader_terminate_invocation::NAME) {
+                features = features.push_next(terminate);
+            }
+            if listed(ash::khr::zero_initialize_workgroup_memory::NAME) {
+                features = features.push_next(zero_initialize);
+            }
+            if listed(ash::khr::synchronization2::NAME) {
+                features = features.push_next(synchronization2);
+            }
+            if listed(ash::khr::maintenance4::NAME) {
+                features = features.push_next(maintenance4);
+            }
+            if listed(ash::khr::dynamic_rendering::NAME) {
+                features = features.push_next(dynamic_rendering);
+            }
+            if listed(ash::ext::pipeline_creation_cache_control::NAME) {
+                features = features.push_next(cache_control);
+            }
+        }
         if maximal_reconvergence_listed {
             features = features.push_next(&mut *maximal_reconvergence);
         }
@@ -1665,6 +1767,9 @@ unsafe fn query(
         }
         instance.get_physical_device_features2(physical, &mut features);
         *core = features.features;
+        if below {
+            promoted.vulkan13(vulkan13);
+        }
         vulkan11.p_next = std::ptr::null_mut();
         vulkan12.p_next = std::ptr::null_mut();
         vulkan13.p_next = std::ptr::null_mut();
@@ -1713,12 +1818,15 @@ unsafe fn query(
 
 /// Decides from what [`query`] read.
 pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
-    if device.version < VERSION {
+    if device.version < READABLE {
         return Err(BelowFloor {
             missing: vec![Missing::Version(device.version)],
         });
     }
     let mut missing = Vec::new();
+    if device.version < VERSION {
+        missing.push(Missing::Version(device.version));
+    }
     for &extension in DEVICE_EXTENSIONS {
         if !device
             .extensions
