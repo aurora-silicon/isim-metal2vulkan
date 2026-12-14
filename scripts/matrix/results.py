@@ -97,6 +97,30 @@ SUM_SITES = ("; five submit-thread sites group their barriers by submission, whi
 TIME_OUTLIER = 1.25
 #: ...of at least this many GPUs.
 TIME_MIN_GPUS = 3
+#: Harness rows whose time a card records and nothing judges, by card (card_of), then row, then why:
+#: the row's two time records on that card, its time (the steady, `harness-new/<row>`) and its GPU
+#: p50 (`harness-gpu-new/<row>`, parked on every card), take no part in the cross-GPU outlier judge,
+#: neither as an outlier nor in the median the other cards' are judged against, and the leg shows
+#: its GPU p10, p50, p90 and steady from the harness's line (record_only_lines). Its counts and
+#: gauges stay judged as every row's, and the row stays timed on every other card. Each pair is a
+#: hole in the matrix (docs/VALIDATION.md, "What the matrix does not judge yet"), joined by the
+#: planner's ruling, and its why names the evidence, the job and what removes it.
+RECORD_ONLY_REMOVED = "; removed by a later round on a newer driver that shows one level in 3 processes"
+RECORD_ONLY_TIMES = {
+    "10de:2c19": {
+        "row_tail_49": ("per-run GPU times from 7.5 to 21.6 ms in one process of 200 timed runs (job "
+                        "m3-max-97800), and no band or floor stable to 5% across seven processes (steady 8.0 "
+                        "to 13.4 ms, p10 8.1 to 10.5 ms)" + RECORD_ONLY_REMOVED),
+        "row_tail_27729": ("the same word stores as row_tail_49's, whose per-run GPU times job m3-max-97800 "
+                           "read; across six processes of 200 timed runs (rounds 9d92813f53, 83d11b129c, "
+                           "5607136977) steady 1.89 to 2.23 ms, p10 1.89 to 2.11 ms, p50 2.09 to 3.41 ms"
+                           + RECORD_ONLY_REMOVED),
+        "row_tail_27730": ("the same word stores as row_tail_49's, whose per-run GPU times job m3-max-97800 "
+                           "read; across six processes of 200 timed runs (rounds 9d92813f53, 83d11b129c, "
+                           "5607136977) steady 1.45 to 1.68 ms, p10 1.44 to 2.39 ms, p50 2.42 to 2.45 ms"
+                           + RECORD_ONLY_REMOVED),
+    },
+}
 
 #: A second harness process's records on the same card at the same commit,
 #: `harness-again-<runtime>/...` and `harness-again-gpu-<runtime>/...`: the round's second harness
@@ -117,7 +141,7 @@ FIRST_READING = "harness-first/"
 #: row's time (`harness-new/returns_to_fixed/took`), recorded and bounded by nothing; a harness
 #: set's first-use times (FIRST_USE_TIMES); a re-timed row's first reading (FIRST_READING); and the
 #: two-queue row's gaps with a run of the other queue's in them and its counts of gaps
-#: (TWO_QUEUE_GAPS).
+#: (TWO_QUEUE_GAPS), its crossed gaps' among them (TWO_QUEUE_CROSSED).
 #: Beside a row's own instructions per timed run (`harness-<runtime>/<row>/own_per_run`, the p50,
 #: which the instructions gate holds), the same runs' 25th and 75th percentiles and their mean
 #: (`instructions harness-p25-`, `harness-p75-`, `harness-mean-<runtime>/<row>/own_per_run`), and
@@ -140,7 +164,15 @@ FIRST_USE_TIMES = ("harness-new/authored/first_use_wait_", "harness-new/describe
 #: decides. Recorded and shown, judged by nothing. The gaps without a run of B's in them
 #: (`a_gap_no_b_p50` and its kin) are judged as any harness row's time.
 TWO_QUEUE_GAPS = tuple(f"harness-new/two_queues/{part}a_gap_{kind}"
-                       for part in ("", "wait_") for kind in ("with_b", "no_b_count"))
+                       for part in ("", "wait_") for kind in ("with_b", "no_b_count", "crossed_count"))
+#: The two-queue row's counts, per part, of its backlog's gaps whose placed GPU times cross, the
+#: next start before the last end (`harness-new/two_queues/a_gap_crossed_count`, and in its
+#: signalled part `wait_a_gap_crossed_count`), which the harness times in neither kind: how often
+#: the runtime's pairing of the GPU's clock with the host's moved or was read again between two
+#: placements on one queue, which follows the card's clock reads, not the runtime's work. Record
+#: only, as a driver's threads' instruction counts are (`.../others_per_run`): parked
+#: (TWO_QUEUE_GAPS), never gated, and shown on the leg's line (verdict_line).
+TWO_QUEUE_CROSSED = tuple(f"harness-new/two_queues/{part}a_gap_crossed_count" for part in ("", "wait_"))
 PARKED_RECORDS = ("harness-gpu-", "harness-p50-", *OWN_SPREAD, HARNESS_AGAIN,
                   "harness-new/returns_to_fixed/took", *FIRST_USE_TIMES, FIRST_READING, *TWO_QUEUE_GAPS)
 #: The return row's most Private bytes (RETURN_MOST): at most RETURN_BOUND on every card, the
@@ -184,6 +216,9 @@ LIBTEST_RESULT = re.compile(r"^test result: \w+\. (\d+) passed; (\d+) failed")
 LIBTEST_FAILED = re.compile(r"^test (.+) \.\.\. FAILED\s*$")
 # The harness command's line for a workload that failed on one runtime.
 HARNESS_FAILED = re.compile(r"^\s*M2V-FAILED (\S+)\s*$")
+# The harness command's line of a row on the runtime: the row, `new`, its dispatches, its warmup
+# runs (`~` before a count the time did not settle in), then its GPU p10, p50, p90 and steady.
+HARNESS_ROW = re.compile(r"^(\S+)\s+new\s+\d+\s+~?\d+\s+(\d+\.\d+)\s+(\d+\.\d+)\s+(\d+\.\d+)\s+(\d+\.\d+)(?:\s|$)")
 
 #: The output options of a nextest run whose records a leg keeps: every test's captured output,
 #: a passing test's as well, printed after the run's summary line, where KEEP reads it.
@@ -209,8 +244,10 @@ def parse_suite(lines):
     the problems of the records themselves (a line that opens as a record and is not one, an
     unknown kind, a key that is not `<test>/<name>`, a value that is not a count, a key recorded
     twice, a gauge key without its point). A key recorded twice keeps its first value and is
-    listed, by kind, in `duplicated`."""
+    listed, by kind, in `duplicated`. `rows`: the harness's row lines (HARNESS_ROW), {row: (GPU
+    p10, p50, p90, steady)}, the first of a row's kept."""
     run = passed = 0
+    rows = {}
     failed, problems = [], []
     records = empty_records()
     duplicated = set()
@@ -264,8 +301,12 @@ def parse_suite(lines):
             continue
         if RECORD_LINE.match(line):
             problems.append(f"record line {line.strip()!r}: not M2V-MATRIX <kind> <test>/<name> <value>")
+            continue
+        m = HARNESS_ROW.match(line)
+        if m:
+            rows.setdefault(m.group(1), tuple(float(v) for v in m.groups()[1:]))
     return dict(run=run, passed=passed, failed=failed, records=records, problems=problems,
-                golden=golden, duplicated=duplicated, uncounted=uncounted)
+                golden=golden, duplicated=duplicated, uncounted=uncounted, rows=rows)
 
 
 def parse_job(text):
@@ -412,6 +453,21 @@ def card_of(leg_id):
     """The card LEG_ID runs on, by its PCI vendor:device: the leg's name, or an extra leg's
     (extra_leg_id) before its `@`."""
     return leg_id.split("@", 1)[0]
+
+
+def time_row(key):
+    """The harness row whose time record KEY is: its time (`harness-new/<row>`) or its GPU p50
+    (`harness-gpu-new/<row>`); else None."""
+    for prefix in (HARNESS_NEW, f"{HARNESS_GPU}new/"):
+        if key.startswith(prefix):
+            return key[len(prefix):]
+    return None
+
+
+def record_only(leg_id, key):
+    """Whether KEY is a harness row's time record that LEG_ID's card records and nothing judges
+    (RECORD_ONLY_TIMES)."""
+    return time_row(key) in RECORD_ONLY_TIMES.get(card_of(leg_id), {})
 
 
 def extra_leg_id(card, node):
@@ -636,14 +692,16 @@ def outlier_keys(times, bases):
     whose slowdown (now over base) is more than TIME_OUTLIER times the legs' median slowdown.
     Returns {leg: {key: (slowdown, median, legs)}}, PARKED_RECORDS keys among them. A re-timed row's
     alternated pair (HARNESS_ALONE, HARNESS_ALONE_BASE) is its verdict, judged with its own key, never
-    on its own, and a stored re-timed row's first reading (FIRST_READING) is its mark, never judged."""
+    on its own, and a stored re-timed row's first reading (FIRST_READING) is its mark, never judged. A
+    row's time its leg's card records and nothing judges (record_only) is left out of its key's
+    ratios."""
     out = {}
     keys = {key for values in times.values() for key in values
             if not key.startswith((HARNESS_ALONE, HARNESS_ALONE_BASE, FIRST_READING))}
     for key in sorted(keys):
         ratios = {leg: values[key] / bases[leg][key]
                   for leg, values in times.items()
-                  if key in values and bases.get(leg, {}).get(key)}
+                  if key in values and bases.get(leg, {}).get(key) and not record_only(leg, key)}
         if len(ratios) < TIME_MIN_GPUS:
             continue
         median = statistics.median(ratios.values())
@@ -1059,7 +1117,7 @@ def harness_budget(leg_id, leg):
     (instruction_gate). Returns (problems, parked): a gated row's problems and named lines, and a
     row whose time was recorded more than once (twice by a suite, or by two suites), which has no
     one time to show, is a problem. A row's time is judged only as a cross-GPU outlier
-    (time_outliers)."""
+    (time_outliers); one the card records and nothing judges is named (record_only_lines)."""
     problems, parked = [], []
     suites = leg["suites"].values()
     records = leg_records(leg)[0]
@@ -1077,7 +1135,24 @@ def harness_budget(leg_id, leg):
         gated, named = instruction_gate(leg_id, row, records)
         problems += gated
         parked += named
-    return problems, parked
+    return problems, parked + record_only_lines(leg_id, leg)
+
+
+def record_only_lines(leg_id, leg):
+    """LEG's lines of the harness rows whose time LEG_ID's card records and nothing judges
+    (RECORD_ONLY_TIMES), one per row and harness suite that printed the row's line: its GPU p10,
+    p50, p90 and steady (parse_suite's `rows`). Judged by nothing."""
+    lines = []
+    rows = sorted({time_row(key) for suite in leg["suites"].values() for key in suite["records"]["time"]
+                   if record_only(leg_id, key)})
+    for row in rows:
+        for name, suite in leg["suites"].items():
+            shown = suite.get("rows", {}).get(row)
+            if shown:
+                p10, p50, p90, steady = shown
+                lines.append(f"time {HARNESS_NEW}{row} ({name}): recorded, no time bar on {card_of(leg_id)}: "
+                             f"GPU p10 {p10:.1f}, p50 {p50:.1f}, p90 {p90:.1f}, steady {steady:.1f} us")
+    return lines
 
 
 def harness_rows(records):
@@ -1103,7 +1178,8 @@ def harness_rows(records):
 def verdict_line(leg_id, leg):
     """A judged leg's one line: its verdict, device, node, suites, records, base (its suites' bases,
     `{suite: sha}`: one sha where they share it, each with its suite where not, `no base` where it
-    has none), jobs, its first problems, the records it did not count and its parked lines."""
+    has none), jobs, the two-queue row's crossed-gap counts where it recorded them
+    (TWO_QUEUE_CROSSED), its first problems, the records it did not count and its parked lines."""
     tests = ", ".join(f"{name} {s['passed']}/{s['run']}" if s["run"] else f"{name} exit {s['exit']}"
                       for name, s in leg.get("suites", {}).items())
     counted = sum(len(values) for values in leg.get("records", {}).values())
@@ -1114,6 +1190,10 @@ def verdict_line(leg_id, leg):
     base = ("no base" if not shas else f"base {next(iter(shas.values()))[:10]}" if len(set(shas.values())) == 1
             else "base " + ", ".join(f"{sha[:10]} ({name})" for name, sha in shas.items()))
     tail = f"{tests or 'no suite ran'}; {counted} records; {base}; jobs {' '.join(leg.get('jobs', [])) or '-'}"
+    metrics = leg.get("records", {}).get("metric", {})
+    crossed = [f"{key.rpartition('/')[2]} {metrics[key]}" for key in TWO_QUEUE_CROSSED if key in metrics]
+    if crossed:
+        tail += "; two_queues crossed gaps: " + ", ".join(crossed)
     if leg["problems"]:
         tail += " | " + " | ".join(leg["problems"][:4]) + (" ..." if len(leg["problems"]) > 4 else "")
     if leg.get("uncounted"):

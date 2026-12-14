@@ -128,7 +128,9 @@ impl Content {
 
 /// The device's map of compiled contents.
 pub(crate) struct KernelMap {
-    map: Mutex<Lru<KernelKey, Content>>,
+    /// Each entry stamped with the host time of its last lookup or keep, which
+    /// [`forget_idle`](Self::forget_idle) reads.
+    map: Mutex<Lru<KernelKey, Content, Instant>>,
 }
 
 impl KernelMap {
@@ -141,7 +143,7 @@ impl KernelMap {
 
     /// The compiled kernel of `key`, where the map holds it.
     pub(crate) fn find(&self, key: &KernelKey) -> Option<Arc<Compiled>> {
-        match lock(&self.map).get(key)? {
+        match lock(&self.map).get(key, Instant::now())? {
             Content::Kernel(compiled) => Some(compiled),
             Content::Render(_) => None,
         }
@@ -149,7 +151,7 @@ impl KernelMap {
 
     /// The compiled render pipeline of `key`, where the map holds it.
     pub(crate) fn find_render(&self, key: &KernelKey) -> Option<Arc<RenderCompiled>> {
-        match lock(&self.map).get(key)? {
+        match lock(&self.map).get(key, Instant::now())? {
             Content::Render(compiled) => Some(compiled),
             Content::Kernel(_) => None,
         }
@@ -187,7 +189,7 @@ impl KernelMap {
         // What the map lets go is dropped after its lock, as a content's end gives the reaper
         // work.
         let ours = content.at();
-        let (kept, gone) = lock(&self.map).keep(key, content);
+        let (kept, gone) = lock(&self.map).keep(key, content, Instant::now());
         if kept.at() != ours {
             counters.count(Metric::KernelMakesDropped);
         }
@@ -209,23 +211,25 @@ impl KernelMap {
         drop(held);
     }
 
-    /// x86Sim: forgets every entry no state creation looked up or kept for `idle` and no state
+    /// Forgets every entry whose last lookup or keep is at least `idle` old and that nothing else
     /// holds, for a long-lived consumer's trim: it goes now, and a later state of its content
-    /// compiles it again from the cache directory. An entry a live state holds stays, so a later
-    /// state of its content shares it rather than compiling a second. Answers the entries
+    /// compiles it again from the cache directory. An entry a live state holds stays, so a
+    /// later state of its content shares it rather than compiling a second. Answers the entries
     /// forgotten. The map otherwise keeps its last [`KERNEL_ENTRIES`] contents, with their
     /// `VkPipeline`s and shader modules, for as long as the device lives, though every state of
     /// them is gone (a phone's apps that ended).
     pub(crate) fn forget_idle(&self, idle: Duration, counters: &Counters) -> usize {
-        let Some(before) = Instant::now().checked_sub(idle) else {
+        let Some(since) = Instant::now().checked_sub(idle) else {
             return 0;
         };
-        // The map's own reference is the only one: no state holds the content.
+        // The map's own count is the only one: no state, encoder or command buffer holds the
+        // content. A lookup clones its content under the map's lock, which the trim holds while it
+        // reads the counts, so a creation that found it holds a second count until it lets go.
         let unheld = |content: &Content| match content {
             Content::Kernel(compiled) => Arc::strong_count(compiled) == 1,
             Content::Render(compiled) => Arc::strong_count(compiled) == 1,
         };
-        let gone = lock(&self.map).forget_unused_since(before, unheld);
+        let gone = lock(&self.map).forget_unused_since(since, unheld);
         for _ in &gone {
             counters.fall(Gauge::KernelEntries);
         }
@@ -241,17 +245,20 @@ impl KernelMap {
     }
 }
 
-/// A map of at most `cap` entries, the least recently used forgotten first.
-pub(crate) struct Lru<K, V> {
+/// A map of at most `cap` entries, the least recently used forgotten first. Each entry keeps the
+/// stamp `S` its caller gave its last use, which [`forget_unused_since`](Self::forget_unused_since)
+/// compares: the host time for the device's map of contents, `()` for a map that forgets only by
+/// its cap.
+pub(crate) struct Lru<K, V, S = ()> {
     cap: usize,
     clock: u64,
-    /// Each entry with its last use: on the map's clock, and the host's (x86Sim: the idle trim).
-    entries: HashMap<K, (V, u64, Instant)>,
+    /// Each entry with its last use: on the map's clock, and its caller's stamp.
+    entries: HashMap<K, (V, u64, S)>,
 }
 
-impl<K: Eq + Hash + Clone, V: Clone> Lru<K, V> {
+impl<K: Eq + Hash + Clone, V: Clone, S: Copy + Ord> Lru<K, V, S> {
     /// An empty map of at most `cap` entries.
-    pub(crate) fn new(cap: usize) -> Lru<K, V> {
+    pub(crate) fn new(cap: usize) -> Lru<K, V, S> {
         Lru {
             cap,
             clock: 0,
@@ -259,25 +266,23 @@ impl<K: Eq + Hash + Clone, V: Clone> Lru<K, V> {
         }
     }
 
-    /// The value of `key`, now the most recently used.
-    pub(crate) fn get(&mut self, key: &K) -> Option<V> {
+    /// The value of `key`, now the most recently used, its use stamped `at`.
+    pub(crate) fn get(&mut self, key: &K, at: S) -> Option<V> {
         self.clock += 1;
         let clock = self.clock;
-        let (value, used, at) = self.entries.get_mut(key)?;
-        *used = clock;
-        *at = Instant::now();
+        let (value, used, stamp) = self.entries.get_mut(key)?;
+        (*used, *stamp) = (clock, at);
         Some(value.clone())
     }
 
-    /// The value held under `key`, now the most recently used: the one held already, or `value`,
-    /// kept now; and what that let go: `value` where `key` held one already, the least recently
-    /// used entry's where keeping `value` passed the cap, else nothing.
-    pub(crate) fn keep(&mut self, key: K, value: V) -> (V, Option<V>) {
+    /// The value held under `key`, now the most recently used, its use stamped `at`: the one held
+    /// already, or `value`, kept now; and what that let go: `value` where `key` held one already,
+    /// the least recently used entry's where keeping `value` passed the cap, else nothing.
+    pub(crate) fn keep(&mut self, key: K, value: V, at: S) -> (V, Option<V>) {
         self.clock += 1;
         let clock = self.clock;
-        if let Some((held, used, at)) = self.entries.get_mut(&key) {
-            *used = clock;
-            *at = Instant::now();
+        if let Some((held, used, stamp)) = self.entries.get_mut(&key) {
+            (*used, *stamp) = (clock, at);
             return (held.clone(), Some(value));
         }
         let mut forgotten = None;
@@ -289,8 +294,7 @@ impl<K: Eq + Hash + Clone, V: Clone> Lru<K, V> {
                 forgotten = Some(value);
             }
         }
-        self.entries
-            .insert(key, (value.clone(), clock, Instant::now()));
+        self.entries.insert(key, (value.clone(), clock, at));
         (value, forgotten)
     }
 
@@ -302,14 +306,11 @@ impl<K: Eq + Hash + Clone, V: Clone> Lru<K, V> {
             .collect()
     }
 
-    /// x86Sim: every value last used before `before` that `forget` takes, forgotten.
-    pub(crate) fn forget_unused_since(
-        &mut self,
-        before: Instant,
-        forget: impl Fn(&V) -> bool,
-    ) -> Vec<V> {
+    /// Every value unused since `since`, its last use stamped at or before it, that `forget`
+    /// takes, forgotten.
+    pub(crate) fn forget_unused_since(&mut self, since: S, forget: impl Fn(&V) -> bool) -> Vec<V> {
         let old: Vec<K> = (self.entries.iter())
-            .filter(|(_, (value, _, at))| *at < before && forget(value))
+            .filter(|(_, (value, _, at))| *at <= since && forget(value))
             .map(|(key, _)| key.clone())
             .collect();
         old.iter()

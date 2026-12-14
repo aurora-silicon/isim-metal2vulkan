@@ -624,6 +624,23 @@ class RuleTests(unittest.TestCase):
         self.assertEqual(self.problems(recs(metric={key: 40 for key in counts}), recs(metric={key: 9 for key in counts})),
                          [])
 
+    def test_two_queues_crossed_gaps_are_recorded_shown_on_the_leg_s_line_and_fail_nothing(self):
+        # A gap of the two-queue row's backlog whose placed GPU times cross (its next start before
+        # its last end) is counted apart in each part: recorded, shown on the leg's line, judged by
+        # nothing. A count of 1 over a base's 0 passes.
+        row = results.HARNESS_NEW + "two_queues/"
+        crossed = {f"{row}a_gap_crossed_count": 0, f"{row}wait_a_gap_crossed_count": 1}
+        for key in crossed:
+            self.assertTrue(key.startswith(results.PARKED_RECORDS), key)
+        self.assertEqual(self.problems(recs(metric=crossed), recs(metric={key: 0 for key in crossed})), [])
+        leg = dict(verdict="pass", device="Intel(R) Iris(R) Xe Graphics (RPL-P)", driver="Mesa", node="n",
+                   suites={"harness": dict(exit=0, run=0, passed=0)}, records=recs(metric=crossed),
+                   base={"harness": "0123456789abc"}, jobs=["m3-max-1"], problems=[], parked=[])
+        self.assertEqual(results.verdict_line("8086:a7a0", leg),
+                         "PASS 8086:a7a0  Intel(R) Iris(R) Xe Graphics (RPL-P) Mesa on n: "
+                         "harness exit 0; 2 records; base 0123456789; jobs m3-max-1; two_queues crossed gaps: "
+                         "a_gap_crossed_count 0, wait_a_gap_crossed_count 1")
+
     def test_two_queues_gaps_without_a_b_fail_as_any_harness_row_s_time(self):
         row = results.HARNESS_NEW + "two_queues/"
         for key in (f"{row}a_gap_no_b_p50", f"{row}a_gap_no_b_p90", f"{row}wait_a_gap_no_b_p50",
@@ -1220,6 +1237,78 @@ class HarnessBudgetTests(unittest.TestCase):
         self.assertIn("; base aaaaaaaaaa; ", results.verdict_line("1002:744c", leg))
         leg.update(base={"rt": "bbbbbbbbbbbb", "harness": "aaaaaaaaaaaa"})
         self.assertIn("; base bbbbbbbbbb (rt), aaaaaaaaaa (harness); ", results.verdict_line("1002:744c", leg))
+
+
+
+class RecordOnlyTests(unittest.TestCase):
+    CARD = "10de:2c19"
+    ROWS = ("row_tail_49", "row_tail_27729", "row_tail_27730")
+    LEGS = ("10de:2204", "10de:1e87", "1002:744c", "10de:2c19")
+
+    def times(self, slow):
+        keys = [results.HARNESS_NEW + row for row in self.ROWS]
+        return {leg: {key: 2000.0 if leg == slow else 1000.0 for key in keys} for leg in self.LEGS}
+
+    def test_a_5080_record_only_row_passes_on_time_and_still_fails_on_a_changed_count(self):
+        # The RTX 5080 Laptop GPU's row_tail_49, row_tail_27729 and row_tail_27730 take no time
+        # bar there: twice their base's time is no outlier, retimes nothing, and takes no part in
+        # the median the other cards are judged against.
+        bases = self.times(None)
+        self.assertEqual(results.time_outliers(self.times(self.CARD), bases), ({}, {}))
+        self.assertEqual(results.outliers_to_retime(results.outlier_keys(self.times(self.CARD), bases)), {})
+        # The same rows stay timed on the RTX 3090.
+        failing = results.time_outliers(self.times("10de:2204"), bases)[0]
+        self.assertEqual(list(failing), ["10de:2204"])
+        self.assertEqual(len(failing["10de:2204"]), len(self.ROWS))
+        # Their counts stay judged on the 5080.
+        counts = {f"harness-new/{row}/{name}": 1 for row in self.ROWS
+                  for name in ("passes_per_run", "barriers_per_run", "bound_dispatches_per_run")}
+        base = recs(metric=dict(counts), time=bases[self.CARD])
+        changed = dict(counts, **{"harness-new/row_tail_49/passes_per_run": 2})
+        leg = leg_of(recs(metric=changed, time=self.times(self.CARD)[self.CARD]))
+        self.assertEqual(results.record_problems(leg, results.leg_records(leg)[0], base),
+                         ["metric harness-new/row_tail_49/passes_per_run: 1 -> 2"])
+
+    def test_a_record_only_row_shows_its_gpu_percentiles_and_steady(self):
+        # The harness's line of the row: dispatches, warmup, GPU p10, p50, p90 and steady.
+        line = ("row_tail_49       new               1          60      8541.0     13580.0     19868.7"
+                "     10023.7              38651          318512           1")
+        text = job((self.CARD, "harness", 0, line + "\n    M2V-MATRIX time harness-new/row_tail_49 9996.475"))
+        leg = results.parse_job(text)[self.CARD]
+        self.assertEqual(results.harness_budget(self.CARD, leg),
+                         ([], ["time harness-new/row_tail_49 (harness): recorded, no time bar on 10de:2c19: "
+                               "GPU p10 8541.0, p50 13580.0, p90 19868.7, steady 10023.7 us"]))
+        # row_tail_27730's line, its p50 shown with the rest.
+        line_30 = line.replace("row_tail_49 ", "row_tail_27730")
+        text = job((self.CARD, "harness", 0, line_30 + "\n    M2V-MATRIX time harness-new/row_tail_27730 1500.0"))
+        self.assertEqual(results.harness_budget(self.CARD, results.parse_job(text)[self.CARD])[1],
+                         ["time harness-new/row_tail_27730 (harness): recorded, no time bar on 10de:2c19: "
+                          "GPU p10 8541.0, p50 13580.0, p90 19868.7, steady 10023.7 us"])
+        # On another card the row is timed as any other and shows no such line.
+        text = job(("10de:2204", "harness", 0, line + "\n    M2V-MATRIX time harness-new/row_tail_49 9996.475"))
+        self.assertEqual(results.harness_budget("10de:2204", results.parse_job(text)["10de:2204"]), ([], []))
+        # Each entry names its evidence, its job and what removes it.
+        for row in self.ROWS:
+            why = results.RECORD_ONLY_TIMES[self.CARD][row]
+            self.assertIn("m3-max-97800", why)
+            self.assertIn("one level in 3 processes", why)
+
+    def test_the_5080_s_row_tail_27730_records_its_steady_and_p50_as_the_other_two_do(self):
+        steady, p50 = results.HARNESS_NEW + "row_tail_27730", results.HARNESS_GPU + "new/row_tail_27730"
+        bases = {leg: {steady: 1500.0, p50: 2440.0} for leg in self.LEGS}
+        # Its steady at twice the base's: no outlier, nothing parked.
+        times = dict(bases, **{self.CARD: {steady: 3000.0, p50: 2440.0}})
+        self.assertEqual(results.time_outliers(times, bases), ({}, {}))
+        # Its p50 at twice the base's on the 5080: no outlier either.
+        times = dict(bases, **{self.CARD: {steady: 1500.0, p50: 4880.0}})
+        self.assertEqual(results.time_outliers(times, bases), ({}, {}))
+        # The same p50 on the RTX 3090 stays parked, and row_tail_49's p50 on the 5080 fails nothing.
+        times = dict(bases, **{"10de:2204": {steady: 1500.0, p50: 4880.0}})
+        self.assertEqual(results.time_outliers(times, bases)[0], {})
+        p50_49 = results.HARNESS_GPU + "new/row_tail_49"
+        bases = {leg: {p50_49: 19400.0} for leg in self.LEGS}
+        times = dict(bases, **{self.CARD: {p50_49: 38800.0}})
+        self.assertEqual(results.time_outliers(times, bases)[0], {})
 
 
 if __name__ == "__main__":

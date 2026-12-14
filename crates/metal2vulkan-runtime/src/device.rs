@@ -286,6 +286,12 @@ pub(crate) struct Core {
     /// pipeline of a state whose functions can read a texture, which takes the loop's colour flag
     /// at the state's make (`crate::render::Draws::reads_textures`).
     pub(crate) feedback_loop: bool,
+    /// Device creation enabled the tile image's colour read (`floor::Capabilities::
+    /// tile_image_color_read`): every render content is lowered under
+    /// `VariantKey::tile_image_attachments`, and a draw reads a colour attachment its fragment
+    /// function fetches in place through its tile image where the attachment allows it
+    /// (`crate::render_encoder`'s attachment reads), with no barrier.
+    pub(crate) tile_image_color_read: bool,
     /// Without the loop, every pass renders through a render pass object (`crate::render_pass`):
     /// the render pass objects the device keeps.
     pub(crate) render_passes: crate::render_pass::RenderPasses,
@@ -377,7 +383,8 @@ pub(crate) struct Core {
     /// For the device tests: the linear image query of a texture over a buffer refuses the image
     /// extended for its views' storage (`texture::Plan`'s `extended`), as a device whose linear
     /// tiling or external image query makes the plain image alone does. It exists in device test
-    /// builds alone, and so does its read (`texture::linear_extent`).
+    /// builds alone, and so do its reads (`texture::linear_extent`; x86Sim: and
+    /// `texture::modifier_extent`, DRM_FORMAT_MOD_LINEAR over a dma-buf).
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) extended_linear_refused: AtomicBool,
     /// For the device tests: the image format query refuses an image of extended usage with the
@@ -783,6 +790,7 @@ impl Device {
             mut pipeline_robustness,
             mut extended_dynamic_state,
             mut mesh,
+            mut tile_image,
         } = enabled_features;
         // `sparseBinding` for imports over several dma-bufs (`Device::import_dma_bufs`), only where
         // the device's queries offer that import: it changes no other path, as only that import
@@ -829,6 +837,9 @@ impl Device {
         }
         if capabilities.feedback_loop {
             features = features.push_next(&mut feedback_loop);
+        }
+        if capabilities.tile_image_color_read {
+            features = features.push_next(&mut tile_image);
         }
         if enabled(ash::khr::vertex_attribute_divisor::NAME)
             || enabled(ash::ext::vertex_attribute_divisor::NAME)
@@ -1092,6 +1103,7 @@ impl Device {
             ticks,
             calibrated,
             feedback_loop: capabilities.feedback_loop,
+            tile_image_color_read: capabilities.tile_image_color_read,
             render_passes,
             fault,
             mesh,
@@ -1407,12 +1419,13 @@ impl Device {
         self.shared.core.counters.clone()
     }
 
-    /// No Metal counterpart (x86Sim): forgets the compiled contents, compute and render, that no
-    /// pipeline state holds and no state's creation looked up for `idle`, from the device's map
-    /// of the last 1,024 contents used. Each goes at once, with its `VkPipeline`s and shader
-    /// modules; a later state of its content compiles it again, from the cache directory where it
-    /// holds the lowerings. A content a live state holds stays in the map, so a later state of it
-    /// shares it rather than compiling a second. For a long-lived consumer whose programs come and go (a simulator's
+    /// No Metal counterpart (x86Sim): forgets the compiled contents, compute and render, of the
+    /// device's map of the last 1,024 contents used that nothing else holds (no pipeline state,
+    /// and no command buffer that has not retired) and whose last lookup or keep is at least
+    /// `idle` old. Each goes at once, with its `VkPipeline`s and shader modules; a later state of
+    /// its content compiles it again, from the cache directory where it holds the lowerings. A
+    /// content a live state holds stays in the map, so a later state of it shares it rather than
+    /// compiling a second. For a long-lived consumer whose programs come and go (a simulator's
     /// apps), whose map otherwise keeps every content its ended programs made, up to the cap, for
     /// the device's life. Answers the entries forgotten (`Gauges::kernel_entries` falls by as
     /// many).

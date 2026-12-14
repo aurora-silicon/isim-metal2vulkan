@@ -472,6 +472,15 @@ impl Unsupported {
         }
     }
 
+    /// The arith family's refusal of the structure `cause` names
+    /// (`Feature::Lowering(LowerFamily::Arith)`, not implemented).
+    pub(crate) fn arith(cause: ArithCause) -> Unsupported {
+        Unsupported {
+            cause: Some(Cause::Arith(cause)),
+            ..Unsupported::not_implemented(Feature::Lowering(LowerFamily::Arith))
+        }
+    }
+
     /// Tessellation's refusal of the structure `cause` names (`Feature::Tessellation`, not
     /// implemented).
     pub(crate) fn tessellation(cause: TessellationCause) -> Unsupported {
@@ -1121,6 +1130,9 @@ pub enum LowerFamily {
 pub enum Cause {
     /// The access family's refusal (`Feature::Lowering(LowerFamily::Access)`).
     Access(AccessCause),
+    /// The arith family's refusal (`Feature::Lowering(LowerFamily::Arith)`): of an aggregate that
+    /// holds a pointer, or of a value past the family's bounds on an aggregate.
+    Arith(ArithCause),
     /// Tessellation's refusal (`Feature::Tessellation`, [`Needs::NotImplemented`]).
     Tessellation(TessellationCause),
     /// The imageblocks' refusal (`Feature::Imageblocks`, [`Needs::NotImplemented`]).
@@ -1148,6 +1160,7 @@ impl fmt::Display for Cause {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Cause::Access(cause) => write!(f, "{cause:?}"),
+            Cause::Arith(cause) => write!(f, "{cause:?}"),
             Cause::Tessellation(cause) => write!(f, "{cause:?}"),
             Cause::Imageblocks(cause) => write!(f, "{cause:?}"),
             Cause::Identity(cause) => write!(f, "{cause:?}"),
@@ -1185,7 +1198,7 @@ pub enum ArgumentBufferCause {
     MixedAccess,
     /// A texture loaded from an argument buffer and then made or merged by an instruction the
     /// heap groups do not follow: an integer that is no member's resource ID made a texture, or
-    /// a value read out of an aggregate whose insert is not known.
+    /// a value read out of an aggregate member that a load of an aggregate may supply.
     HandleDefinition,
     /// A handle loaded from an argument buffer by a load the handle domain does not take: an
     /// atomic load.
@@ -1257,6 +1270,38 @@ pub enum IdentityCause {
     /// texture or sampler beyond its resource ID that the function reads (an extended-range or
     /// sRGB-twin form, a bound format's class, a view's parent's base-level size).
     TextureState,
+}
+
+/// The structure the arith family refuses a value for (`Feature::Lowering(LowerFamily::Arith)`,
+/// [`Needs::NotImplemented`]): an aggregate past its size bounds, or, for an aggregate that holds
+/// a pointer, the instruction that supplies it or a member it has no model for. An aggregate that
+/// holds a pointer is never a SPIR-V value: the arith family follows its members through `insertvalue` and
+/// `extractvalue` chains, constants and member-wise `phi`s alone (a `phi` of such aggregates is
+/// one SPIR-V composite of its members), and refuses the instruction that makes one any other way,
+/// or a member read out of one, wherever it meets it first. Refusals that meet the same supplier
+/// name the same cause, wherever the translator meets it.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ArithCause {
+    /// A struct, array or vector value (an insertion chain's, a `phi`'s, a `select`'s) nested
+    /// more than 8 levels deep, or of more than 256 scalar leaves (each vector lane counted as
+    /// one): past the bounds of the one composite that holds it. A `phi` of aggregates that hold
+    /// a pointer is held so too.
+    AggregateSize,
+    /// A load of an aggregate that holds a pointer (`load { ptr addrspace(1), float }`), or a
+    /// member read out of one.
+    PointerAggregateLoad,
+    /// An aggregate that holds a pointer that an instruction other than a `select` or a load makes
+    /// (a `freeze`, a call's result), or a member read out of one; or a member of one the arith
+    /// family has no model for: a pointer constant other than null or undefined (a constant
+    /// global's address), a null pointer of no representation (a threadgroup or private one), a
+    /// member of an aggregate holding no pointer read past that aggregate's own value, or a member
+    /// read whole that insertions supply member by member.
+    PointerAggregateOther,
+    /// A member read out of a parameter that is an aggregate holding a pointer.
+    PointerAggregateParameter,
+    /// A `select` of two aggregates that hold a pointer, or a member read out of one.
+    PointerAggregateSelect,
 }
 
 /// The structure an access the translator does not lower yet met
@@ -1365,7 +1410,9 @@ pub enum AccessCause {
     PointerInteger,
     /// A `select` or phi of pointers whose sides the lowering cannot hold in one form: pointers
     /// into different memories or of different shapes, constant data beside a buffer, or a wide
-    /// (64-bit address) pointer beside a static one.
+    /// (64-bit address) pointer beside a static one; and the pointer member of a `phi` of
+    /// aggregates (a struct holding a pointer, merged from two branches) that such pointers reach,
+    /// or only null and undefined ones.
     PointerJoin,
     /// A pointer into a typed private or threadgroup object whose shape walk meets a cycle,
     /// passes its bound, or gathers more strides than it holds.

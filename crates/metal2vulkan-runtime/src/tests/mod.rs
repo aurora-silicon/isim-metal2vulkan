@@ -69,6 +69,8 @@ mod first_use_sites;
 mod flat_center;
 mod float_depth;
 mod floor;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod free_windows;
 mod function_tables;
 mod gpu_span;
 mod half_simd_reductions;
@@ -236,6 +238,7 @@ mod wg_lattice;
 mod whole_copy_in;
 mod word_targets;
 mod ycbcr_planes;
+mod ycbcr_render;
 
 /// This crate's directory: the test process's `CARGO_MANIFEST_DIR` where it holds the crate's
 /// sources (cargo and nextest set it for each test, and an archive run elsewhere remaps it to the

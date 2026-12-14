@@ -93,7 +93,7 @@ the 2 GiB and 15 bytes the query needs there (the harness on lavapipe: `bound_di
 
 **The instruction budgets** are optimised-build figures. The runtime's device tests that hold a
 count of CPU instructions to a bar (the twelve-slot dispatch, the dispatch after its own
-`setBytes`, the stage-in region, the patch draw, the stream-shaped draw, the two
+`setBytes`, the stage-in region, the patch draw, the stream-shaped draw, the three
 texture-over-buffer tests and the three lock-budget tests; `scripts/instruction-budgets` lists
 them) measure only where `debug_assertions` is off, decided when the test compiles
 (`crates/metal2vulkan-runtime/src/tests/budget.rs`). An unoptimised build counts other code: on
@@ -386,6 +386,16 @@ What the matrix does not judge yet:
   - GeForce RTX 5080 Laptop GPU `10de:2c19`: `burst_160` 3.56%, `burst_160_shared` 3.07%;
   - Iris Xe Graphics (Raptor Lake-P) `8086:a7a0`: `frame` 5.54%;
   - Radeon RX 550 `1002:699f`: none;
+- the time of a harness row that a card records and nothing judges (`RECORD_ONLY_TIMES`): its
+  time (the steady) and its GPU p50 on that card take no part in the cross-GPU outlier judge, the
+  leg shows its GPU p10, p50, p90 and steady (`record_only_lines`), and the row's counts and gauges
+  stay judged, as do its times on every other card. On the GeForce RTX 5080 Laptop GPU `10de:2c19`,
+  every time field of `row_tail_49`, `row_tail_27729` and `row_tail_27730`, whose word stores into
+  Shared memory vary in time from run to run: in one process of 200 timed runs `row_tail_49`
+  took 7.5 to 21.6 ms of GPU time a run, and across seven processes no band or floor of it held
+  to 5% (steady 8.0 to 13.4 ms, p10 8.1 to 10.5 ms). The three leave the list once a
+  round on a newer driver shows one level in 3 processes. They joined it by the planner's ruling,
+  under the shrink-only rule below;
 - the return row's time (`harness-new/returns_to_fixed/took`): how soon an idle device is back at
   no Private memory, held by the row's check to a minute, the minute being the check's guard
   against a device that never comes back, no bound on how soon;
@@ -409,7 +419,12 @@ of the commits: a gap that a run of the other queue's falls in, at least in part
 two levels, so its percentiles (`harness-new/two_queues/a_gap_with_b_p50` and `_p90`,
 `wait_a_gap_with_b_p50` and `_p90`) move between processes on unchanged code, and each part's
 counts of gaps with such a run and without (`..._count`) follow timing; a gap with none
-(`a_gap_no_b_p50` and its kin) is a time judged as any harness row's. A
+(`a_gap_no_b_p50` and its kin) is a time judged as any harness row's. Each part also counts the
+gaps whose placed GPU times cross, the next start before the last end, which it times in neither
+kind (`a_gap_crossed_count`, `wait_a_gap_crossed_count`): the count follows how the card's clock
+reads move the runtime's pairing of its GPU clock with the host's, so it is recorded only, as a
+driver's threads' instruction counts are, and each leg's line in the round shows it
+(`TWO_QUEUE_CROSSED`). A
 parked gauge's change between `@100` and `@200`, a parked count's change against the base, or a
 parked time's cross-GPU outlier, is named on the leg's line and fails no leg, and a parked time's
 outlier is never timed once more; a parked gauge's `@drop` still fails.
@@ -588,7 +603,7 @@ worker under the 20-second and 500-MiB ceilings, resumable in bounded batches (`
 | `translation --profile P...` | Each row translated for each committed profile, recorded as a typed outcome class under the current product fingerprint (`--current-fingerprint`, `--retry-failures`, `--hash-file PATH` select rows). It fails when a row breaks a ceiling |
 | `budgets --profile P...` | The budget gates from recorded rows: no row above 20 s or 500 MiB, no stopped worker, and each row's ledger peak at least 0.7 of its allocator peak |
 | `specialization --profile P...` | Rows translated under planned function-constant value sets and the pipeline inputs their AIR states, not only with none |
-| `authored-compile [--bless \| --bless-additions \| --case ID]` | Every committed authored case compiled, with the requests its executor builds, as the runtime compiles them (a kernel for its dispatch's threadgroup size under its stage-input descriptor, as the module the runtime runs for the case's own dispatch: where it does not observe its threadgroup partition, its partial-threadgroups variant, the one module the runtime makes and runs for it; where it does, its plain module for a whole grid and that variant for a `dispatchThreads` grid that is not a whole number of threadgroups; under the inputs the runtime's state lowers it under: its constant-space arguments through uniform buffers on a profile that binds them so, its stage-input descriptor narrowed to the attributes it reads, and none of the inputs a dispatch's bindings add; a draw with no variant), on each profile of `corpus/authored-compile.tsv`; each kernel case also compiles its partial-threadgroups variant, which the runtime makes with every kernel's state (for a kernel that observes its partition, on emulated simdgroups where the case's threadgroup ends in a partial simdgroup of the variant; for one that does not, or a case whose own grid is ragged, its case row's module compiled again), recorded on a row of its own (`<case_id>/partial_threadgroups`). It fails on any changed cell. The table is re-blessed on `development` |
+| `authored-compile [--bless \| --bless-additions \| --case ID]` | Every committed authored case compiled, with the requests its executor builds, as the runtime compiles them (a kernel for its dispatch's threadgroup size under its stage-input descriptor, as the module the runtime runs for the case's own dispatch: where it does not observe its threadgroup partition, its partial-threadgroups variant, the one module the runtime makes and runs for it; where it does, its plain module for a whole grid and that variant for a `dispatchThreads` grid that is not a whole number of threadgroups; under the inputs the runtime's state lowers it under: its constant-space arguments through uniform buffers on a profile that binds them so, its stage-input descriptor narrowed to the attributes it reads, and none of the inputs a dispatch's bindings add; a draw with no variant), on each profile of `corpus/authored-compile.tsv`; each kernel case also compiles its partial-threadgroups variant, which the runtime makes with every kernel's state (for a kernel that observes its partition, on emulated simdgroups where the case's threadgroup ends in a partial simdgroup of the variant; for one that does not, or a case whose own grid is ragged, its case row's module compiled again), recorded on a row of its own (`<case_id>/partial_threadgroups`). It fails on any changed cell. It also checks the case checker's layoutless trace against the translator: a case whose entry reads a handle out of a buffer that binds no argument buffer, which the checker did not raise for `layoutless_buffer_handle`, fails as an under-raise (`class=under_raise`, its key the cause) where the translator refuses a row of it as a pointer cell or for an argument-buffer cause other than `HeapFeatures`; a case the checker refuses for that requirement alone keeps the refusal as its cell, and its own row is probed on each profile in order up to the first refusal: one that compiles on every profile is reported as an over-raise (`authored-compile-over-raise`, `over_raises`), never failing the run. The check sees only the committed authored cases: a corpus row no case authors is never compiled here, so neither direction is checked for it. The table is re-blessed on `development` |
 | `bitcode-reader` | The bitcode reader's decode compared with `llvm-dis`, and the intrinsic census |
 | focused audits (`rasterization-rate-maps`, `sample-rate`, `ulong-textures`, `layoutless-buffer-handles`, `fragment-varyings`, `linked-functions`, `tile-functions`, `mesh-draws`, `barriers`) | One structural family, selected by current facts, translated in batches |
 
