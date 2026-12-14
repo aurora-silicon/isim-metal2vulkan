@@ -79,7 +79,9 @@ pub use arrays::{IndexClass, IndexGrant, ResourceId};
 pub use blit::{BlitCommandEncoder, BlitOption, BufferLayout, TexturePlace};
 pub use block::Block;
 pub use buffer::{Buffer, MAX_BUFFER_LENGTH};
-pub use command::{CommandBuffer, CommandBufferError, CommandBufferStatus, DeviceLoss, RetainedSharedRanges};
+pub use command::{
+    CommandBuffer, CommandBufferError, CommandBufferStatus, DeviceLoss, RetainedSharedRanges,
+};
 pub use counters::{
     Counters, Gauges, IdleFrees, LenMakes, Metrics, OverCause, OverCopyKind, SiteAllocations,
     Timed, VariantMake, VariantStart,

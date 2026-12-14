@@ -2024,7 +2024,9 @@ fn lower_stages(
 /// [`RenderPipelineState::folded`]); where `inputs`, on a device without the feedback loop, the
 /// fragment function reading its colours in place through the input attachments of a render pass
 /// object of the own inputs form (`VariantKey::input_attachments`, `crate::render_pass`), and
-/// else not, for the no inputs form ([`Bare`]).
+/// else not, for the no inputs form ([`Bare`]); on a device with coherent tile-image reads
+/// (`Core::tile_image_color_read`), every content's fragment function reading the colours it
+/// fetches in place through their tile images (`VariantKey::tile_image_attachments`).
 fn lowered_content(
     core: &Core,
     descriptor: &RenderPipelineDescriptor,
@@ -2036,6 +2038,7 @@ fn lowered_content(
     let mut variant = VariantKey::new();
     variant.depth_range_fold = fold;
     variant.input_attachments = inputs && !core.feedback_loop;
+    variant.tile_image_attachments = core.tile_image_color_read;
     let mut keys = translating(core, || {
         (core.translator).render_variant_key(descriptor, &variant, budget, entries)
     })

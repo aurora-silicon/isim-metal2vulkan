@@ -12,8 +12,8 @@ use crate::floor::{
     FILL_MODES, INDIRECT_COMMANDS, INSTANCE_EXTENSIONS, LINEAR_ATTACHMENTS, MEMORY_FLAG_NAMES,
     MIN_LOD_CLAMPS, OPTIONAL, OPTIONAL_EXTENSIONS, OPTIONAL_INSTANCE_EXTENSIONS,
     PIPELINE_ROBUSTNESS, PIXEL_INTERLOCK, PORTABILITY, PORTABILITY_STATED, PRIVATE_MEMORY,
-    QUAD_CONTROL, REQUIRED, RING_MEMORY, SHARED_MEMORY, STEP_RATES, TIMESTAMP_BITS, TIME_DOMAINS,
-    VERSION,
+    QUAD_CONTROL, REQUIRED, RING_MEMORY, SHARED_MEMORY, STEP_RATES, TILE_IMAGE_EXTENSIONS,
+    TIMESTAMP_BITS, TIME_DOMAINS, VERSION,
 };
 use ash::vk;
 use std::collections::BTreeSet;
@@ -163,6 +163,7 @@ pub(super) fn at_the_floor() -> Queried {
         memory: memory(&[DEVICE_LOCAL, SHARED_MEMORY, RING_MEMORY]),
         time_domains: Default::default(),
         generated_commands: crate::dgc::DgcProperties::default(),
+        tile_image: vk::PhysicalDeviceShaderTileImagePropertiesEXT::default(),
     }
 }
 
@@ -2189,8 +2190,27 @@ fn the_readme_states_the_floor() {
                 .iter()
                 .map(|name| (name, "device, with the mesh stages")),
         )
+        .chain(TILE_IMAGE_EXTENSIONS.iter().map(|name| {
+            (
+                name,
+                "device, with the feedback loop, where listed with its colour read and coherent \
+                 reads accelerated",
+            )
+        }))
         .map(|(name, place)| (name.to_string_lossy().into_owned(), place.to_string()))
         .collect();
+    let created: BTreeSet<String> = crate::floor::creation_extensions()
+        .chain(CALIBRATED_TIMESTAMP_EXTENSIONS)
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect();
+    let placed: BTreeSet<String> = (code.iter())
+        .filter(|(_, place)| place.starts_with("device"))
+        .map(|(name, _)| name.clone())
+        .collect();
+    assert_eq!(
+        placed, created,
+        "every extension device creation may enable has its place"
+    );
     assert_eq!(stated, code, "the README's extensions");
 
     for (header, features) in [
@@ -2438,6 +2458,7 @@ fn every_device_the_loader_lists_is_above_the_floor() {
             mut pipeline_robustness,
             mut extended_dynamic_state,
             mut mesh,
+            mut tile_image,
         } = capabilities.features;
         let mut features = vk::PhysicalDeviceFeatures2::default()
             .features(core)
@@ -2467,6 +2488,9 @@ fn every_device_the_loader_lists_is_above_the_floor() {
         }
         if capabilities.feedback_loop {
             features = features.push_next(&mut feedback_loop);
+        }
+        if capabilities.tile_image_color_read {
+            features = features.push_next(&mut tile_image);
         }
         if enabled(ash::khr::vertex_attribute_divisor::NAME)
             || enabled(ash::ext::vertex_attribute_divisor::NAME)
@@ -2697,4 +2721,48 @@ fn clock_calibration_takes_the_khr_then_the_ext_whose_query_reports_both_domains
     assert_eq!(chosen(&device), [ext]);
     device.time_domains[1].clear();
     assert!(chosen(&device).is_empty());
+}
+
+#[test]
+fn shader_tile_image_color_read_requires_feedback_loop_and_coherent_acceleration() {
+    let mut device = at_the_floor();
+    device
+        .extensions
+        .push(ash::ext::attachment_feedback_loop_layout::NAME.to_owned());
+    device
+        .features
+        .feedback_loop
+        .attachment_feedback_loop_layout = vk::TRUE;
+    device
+        .extensions
+        .push(ash::ext::shader_tile_image::NAME.to_owned());
+    device
+        .features
+        .tile_image
+        .shader_tile_image_color_read_access = vk::TRUE;
+    device
+        .tile_image
+        .shader_tile_image_coherent_read_accelerated = vk::TRUE;
+    let caps = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+    assert!(caps.tile_image_color_read);
+    assert!(caps.extensions.contains(&ash::ext::shader_tile_image::NAME));
+
+    device
+        .tile_image
+        .shader_tile_image_coherent_read_accelerated = vk::FALSE;
+    let unaccel = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+    assert!(!unaccel.tile_image_color_read);
+    assert!(!unaccel
+        .extensions
+        .contains(&ash::ext::shader_tile_image::NAME));
+
+    device
+        .tile_image
+        .shader_tile_image_coherent_read_accelerated = vk::TRUE;
+    device
+        .features
+        .feedback_loop
+        .attachment_feedback_loop_layout = vk::FALSE;
+    let no_loop = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+    assert!(!no_loop.tile_image_color_read);
 }

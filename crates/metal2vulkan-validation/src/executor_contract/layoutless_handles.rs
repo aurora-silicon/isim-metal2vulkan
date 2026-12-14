@@ -25,7 +25,9 @@
 //!   a plain buffer to that alloca (a load through an address into the buffer; the buffer's own
 //!   address stored there is none), or copies such a buffer's bytes there (`llvm.memcpy`,
 //!   `llvm.memmove`), or writes either through an address the trace does not tie to one alloca
-//!   while that alloca's address leaves its sight: the handle may be one the copy holds;
+//!   while that alloca's address leaves its sight: the handle may be one the copy holds. A value
+//!   loaded from an alloca that may hold such a value, and a copy of such an alloca's bytes, count
+//!   as such a value and such bytes, through any number of allocas;
 //! - a handle made from a plain buffer's bytes by anything the trace does not follow (integer
 //!   arithmetic on a loaded resource ID, the result of a call of a function the module does not
 //!   define, a value past the trace's bound);
@@ -45,9 +47,12 @@
 //! `sampler`). The trace reads the module's text, as classification does, so classification and
 //! the checker decide from the same input. It takes an operand's value by its place in LLVM's
 //! grammar: the local name after the operand's type, outside any group, so a named type and a
-//! constant expression's contents (types and globals) are no local value. It reads a handle out of
-//! an aggregate member by member where no member it reaches may hold a value read out of a plain
-//! buffer, and the whole aggregate otherwise. It errs toward raising,
+//! constant expression's contents (types and globals) are no local value. It reads a handle, and
+//! the address a handle is loaded through, out of an aggregate member by member, through
+//! insertions, extractions, `phi`s, a defined callee's `ret`s and a parameter's call sites, as the
+//! translator resolves a pointer read out of one; a member of an aggregate made by a `select`, a
+//! `freeze` or a load, which the translator's arith family refuses to read, is untraced
+//! (`aggregate:select`, `aggregate:freeze`, `aggregate:load`). It errs toward raising,
 //! and stops at 4096 steps per question (`TRACE_STEPS`), after which the value may be anything.
 //! Each raise names its reason ([`Unplaced`]), which the focused audit counts.
 
@@ -227,6 +232,9 @@ enum GaveUp<'a> {
     UnreadText,
     CallResult(&'static str),
     Opcode(&'a str),
+    /// A member asked of an aggregate the member walk has no model for: a `select`, `freeze` or
+    /// load of one ([`Text::member_sources`]).
+    Aggregate(&'a str),
 }
 
 impl GaveUp<'_> {
@@ -237,6 +245,7 @@ impl GaveUp<'_> {
             Self::UnreadText => "unread_text".into(),
             Self::CallResult(callee) => format!("call_result:{callee}"),
             Self::Opcode(opcode) => format!("opcode:{opcode}"),
+            Self::Aggregate(opcode) => format!("aggregate:{opcode}"),
         }
     }
 }
@@ -566,25 +575,14 @@ impl<'a> Text<'a> {
             family: self.reaches_plain(func, operand),
             reasons: 0,
         };
-        // Member by member, unless a member may hold a value read out of a plain buffer: the
-        // translator follows such a handle out of an aggregate along some routes and refuses it
-        // along others (`memory::handles::HeapGroups`, through `lower::arith::aggregate::source`),
-        // which member structure alone does not tell apart, so it keeps the whole aggregate's.
-        let (own, own_steps) = self.traced(|| {
-            let members = self.member_sources(func, operand);
-            if members
-                .iter()
-                .any(|source| self.out_of_plain_memory(*source))
-            {
-                self.sources(func, operand, false)
-            } else {
-                members
-            }
-        });
+        // Member by member, the handle and the address it is loaded through alike: the
+        // translator resolves a pointer read out of an aggregate along its member's path
+        // (`memory::provenance`), where the arith family has a model for each aggregate on it.
+        let (own, own_steps) = self.traced(|| self.member_sources(func, operand));
         for source in own {
             match source {
                 Source::Load { func, address } => {
-                    let (bases, base_steps) = self.traced(|| self.sources(func, address, false));
+                    let (bases, base_steps) = self.traced(|| self.member_sources(func, address));
                     for base in bases {
                         match base {
                             // The bound buffer's own bytes, placed at a constant offset; or
@@ -650,18 +648,21 @@ impl<'a> Text<'a> {
 
     /// Whether the address `operand` in function `func` is a constant displacement of what it is
     /// derived from: every `getelementptr` on the way back through casts, `freeze`, `select`s,
-    /// `phi`s and the direct calls' parameters indexes by constants alone.
+    /// `phi`s, the direct calls' parameters and a defined callee's `ret`s indexes by constants
+    /// alone. An address read out of an aggregate is followed along its member's path, as
+    /// [`Text::member_sources`] follows it.
     fn constant_offset(&self, func: &'a str, operand: &'a str) -> bool {
         let mut visited = HashSet::new();
-        let mut pending = vec![(func, operand)];
-        while let Some((func, operand)) = pending.pop() {
+        // Each value asked for, with the member of it asked for (empty: the whole value).
+        let mut pending: Vec<(&'a str, &'a str, Vec<u32>)> = vec![(func, operand, Vec::new())];
+        while let Some((func, operand, member)) = pending.pop() {
             if visited.len() >= TRACE_STEPS {
                 return false;
             }
             let Some(name) = operand_locals(operand).last() else {
                 continue;
             };
-            if !visited.insert((func, name)) {
+            if !visited.insert((func, name, member.clone())) {
                 continue;
             }
             let Some(function) = self.functions.get(func) else {
@@ -676,7 +677,7 @@ impl<'a> Text<'a> {
                     let sites = self.sites.get(func).map(Vec::as_slice).unwrap_or_default();
                     for (caller, args) in sites {
                         match args.get(index) {
-                            Some(arg) => pending.push((caller, arg)),
+                            Some(arg) => pending.push((caller, arg, member.clone())),
                             None => return false,
                         }
                     }
@@ -688,9 +689,10 @@ impl<'a> Text<'a> {
             };
             let (opcode, rest) = text.split_once(' ').unwrap_or((text, ""));
             match opcode {
-                "bitcast" | "addrspacecast" | "freeze" => {
-                    pending.push((func, rest.split(" to ").next().unwrap_or(rest)));
+                "bitcast" | "addrspacecast" => {
+                    pending.push((func, rest.split(" to ").next().unwrap_or(rest), Vec::new()));
                 }
+                "freeze" => pending.push((func, rest, member.clone())),
                 "getelementptr" => {
                     let operands = split_top_level(rest);
                     if (operands.iter().skip(2)).any(|index| operand_locals(index).next().is_some())
@@ -698,25 +700,43 @@ impl<'a> Text<'a> {
                         return false;
                     }
                     match operands.get(1) {
-                        Some(base) => pending.push((func, base)),
+                        Some(base) => pending.push((func, base, Vec::new())),
                         None => return false,
                     }
                 }
                 "select" => {
                     for value in split_top_level(rest).into_iter().skip(1) {
-                        pending.push((func, value));
+                        pending.push((func, value, member.clone()));
                     }
                 }
                 "phi" => {
                     for value in phi_incoming(rest) {
-                        pending.push((func, value));
+                        pending.push((func, value, member.clone()));
                     }
                 }
+                "extractvalue" => {
+                    let operands = split_top_level(rest);
+                    match (
+                        operands.first(),
+                        member_indices(operands.get(1..).unwrap_or(&[])),
+                    ) {
+                        (Some(aggregate), Some(indices)) => {
+                            pending.push((func, aggregate, [indices, member].concat()));
+                        }
+                        _ => return false,
+                    }
+                }
+                "insertvalue" => match inserted(&split_top_level(rest), &member) {
+                    Some(asked) => {
+                        pending.extend(asked.into_iter().map(|(value, of)| (func, value, of)));
+                    }
+                    None => return false,
+                },
                 // A call of a function the module defines: the addresses its `ret`s hand back.
                 "call" | "tail" | "musttail" | "notail" => {
                     if let Some((callee, values)) = self.returned(text) {
                         for value in values {
-                            pending.push((callee, value));
+                            pending.push((callee, value, member.clone()));
                         }
                     }
                 }
@@ -776,12 +796,19 @@ impl<'a> Text<'a> {
     /// ([`Text::read_out_of_plain`]: never the buffer's own address), or a copy of a
     /// plain buffer's bytes (`llvm.memcpy`, `llvm.memmove`), to thread memory (address space 0,
     /// the one an `alloca` gives); a store or copy into a buffer's memory puts nothing a load from
-    /// thread memory reads. An alloca's address leaves the trace's sight where it is stored as a
+    /// thread memory reads. A copy within thread memory writes too: a store of a word loaded from
+    /// an alloca that may hold such a value ([`ThreadWrites::hold_plain`]), or a copy of such an
+    /// alloca's bytes, through any number of allocas (the writes are taken to a fixed point). An
+    /// alloca's address leaves the trace's sight where it is stored as a
     /// value, turned into an integer, handed to a function the module does not define (other than
     /// an `air.*` or `llvm.*` intrinsic) or through an indirect call, or returned.
     fn thread_writes<'w>(&self, writes: &'w mut Option<ThreadWrites<'a>>) -> &'w ThreadWrites<'a> {
         writes.get_or_insert_with(|| {
             let mut out = ThreadWrites::default();
+            // The stores and copies to thread memory of no plain buffer's value or bytes by
+            // themselves: each one's function, address, and the allocas its value is loaded from
+            // or its bytes copied from.
+            let mut copies = Vec::new();
             for (&func, function) in &self.functions {
                 for &text in &function.body {
                     let (opcode, rest) = text.split_once(' ').unwrap_or((text, ""));
@@ -793,8 +820,24 @@ impl<'a> Text<'a> {
                             self.escape(func, value, &mut out);
                         }
                         let word = value.starts_with("ptr") || value.starts_with("i64 ");
-                        if word && thread_pointer(to) && self.read_out_of_plain(func, value) {
-                            self.written(func, to, &mut out);
+                        if word && thread_pointer(to) {
+                            if self.read_out_of_plain(func, value) {
+                                self.written(func, to, &mut out);
+                            } else {
+                                let from = self
+                                    .sources(func, value, false)
+                                    .into_iter()
+                                    .flat_map(|source| match source {
+                                        Source::Load { func, address } => {
+                                            self.allocas(func, address)
+                                        }
+                                        _ => Vec::new(),
+                                    })
+                                    .collect::<Vec<_>>();
+                                if !from.is_empty() {
+                                    copies.push((func, to, from));
+                                }
+                            }
                         }
                     } else if opcode == "ptrtoint" {
                         self.escape(func, rest.split(" to ").next().unwrap_or(rest), &mut out);
@@ -805,13 +848,19 @@ impl<'a> Text<'a> {
                             Callee::Global(callee) => {
                                 let copy = callee.starts_with("llvm.memcpy")
                                     || callee.starts_with("llvm.memmove");
-                                if copy
-                                    && args.first().is_some_and(|to| thread_pointer(to))
-                                    && args
-                                        .get(1)
-                                        .is_some_and(|source| self.reaches_plain(func, source))
+                                if let (true, Some(&to), Some(&source)) =
+                                    (copy, args.first(), args.get(1))
                                 {
-                                    self.written(func, args[0], &mut out);
+                                    if thread_pointer(to) {
+                                        if self.reaches_plain(func, source) {
+                                            self.written(func, to, &mut out);
+                                        } else {
+                                            let from = self.allocas(func, source);
+                                            if !from.is_empty() {
+                                                copies.push((func, to, from));
+                                            }
+                                        }
+                                    }
                                 }
                                 self.functions.contains_key(callee)
                                     || callee.starts_with("air.")
@@ -827,8 +876,35 @@ impl<'a> Text<'a> {
                     }
                 }
             }
-            out
+            // A copy out of an alloca that may hold a plain buffer's value writes it in turn, once
+            // every escape and every direct write is known. A round that writes no new alloca and
+            // unties nothing ends the rounds; the allocas are finite.
+            loop {
+                let before = (out.written.len(), out.untied);
+                copies.retain(|&(func, to, ref from)| {
+                    let holds = from.iter().any(|&(func, name)| out.hold_plain(func, name));
+                    if holds {
+                        self.written(func, to, &mut out);
+                    }
+                    !holds
+                });
+                if (out.written.len(), out.untied) == before {
+                    break out;
+                }
+            }
         })
+    }
+
+    /// The allocas the address `operand` in function `func` may point into ([`Text::sources`],
+    /// without loads).
+    fn allocas(&self, func: &'a str, operand: &'a str) -> Vec<(&'a str, &'a str)> {
+        self.sources(func, operand, false)
+            .into_iter()
+            .filter_map(|source| match source {
+                Source::Alloca { func, name } => Some((func, name)),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Records a write of a plain buffer's word or bytes through the address `to` in function
@@ -878,10 +954,12 @@ impl<'a> Text<'a> {
     /// constant indices asks for that member of its aggregate, and an `insertvalue` answers for the
     /// member it writes with the inserted value (the rest of a deeper member's path asked of that
     /// value), for a member apart from it with its base aggregate, and for a member that holds it
-    /// with both. The member asked for goes through `select`s, `phi`s, a defined callee's `ret`s
-    /// and a parameter's call sites; anywhere else (an aggregate loaded from memory, a vector, a
-    /// definition the trace does not follow) the whole value is asked for, as a value without
-    /// members is.
+    /// with both ([`inserted`]). The member asked for goes through `phi`s, a defined callee's
+    /// `ret`s and a parameter's call sites (the translator inlines every function the module
+    /// defines). A member of an aggregate made by a `select`, a `freeze` or a load is
+    /// [`Source::Unknown`] ([`GaveUp::Aggregate`]): the arith family refuses to read one. Anywhere
+    /// else (a vector, a definition the trace does not follow) the whole value is asked for, as a
+    /// value without members is.
     fn member_sources(&self, func: &'a str, operand: &'a str) -> BTreeSet<Source<'a>> {
         self.trace(func, operand, false, true)
     }
@@ -949,6 +1027,15 @@ impl<'a> Text<'a> {
             };
             let (opcode, rest) = text.split_once(' ').unwrap_or((text, ""));
             match opcode {
+                // A member of an aggregate made by a `select`, a `freeze` or a load: the arith
+                // family has no model for such an aggregate's members and refuses the extraction
+                // (`lower::arith::aggregate`), so the member walk gives up. Every aggregate it
+                // walks with a member asked for holds a pointer: each walk starts at a pointer
+                // and asks for the member that holds it.
+                "select" | "freeze" | "load" if members && !member.is_empty() => {
+                    self.gave_up(GaveUp::Aggregate(opcode));
+                    out.insert(Source::Unknown);
+                }
                 "bitcast" | "addrspacecast" | "inttoptr" | "ptrtoint" | "freeze" | "trunc"
                 | "zext" | "sext" => {
                     let value = rest.split(" to ").next().unwrap_or(rest);
@@ -984,31 +1071,15 @@ impl<'a> Text<'a> {
                         pending.push((func, aggregate, within));
                     }
                 }
-                "insertvalue" => {
-                    let operands = split_top_level(rest);
-                    let (Some(&base), Some(&value)) = (operands.first(), operands.get(1)) else {
+                "insertvalue" => match inserted(&split_top_level(rest), &member) {
+                    Some(asked) => {
+                        pending.extend(asked.into_iter().map(|(value, of)| (func, value, of)));
+                    }
+                    None => {
                         self.gave_up(GaveUp::UnreadText);
                         out.insert(Source::Unknown);
-                        continue;
-                    };
-                    match member_indices(&operands[2..]) {
-                        // The inserted member, or a member within it.
-                        Some(at) if member.starts_with(&at) => {
-                            pending.push((func, value, member[at.len()..].to_vec()));
-                        }
-                        // The whole value, or a member holding the inserted one: both.
-                        Some(at) if at.starts_with(&member) => {
-                            pending.push((func, base, member.clone()));
-                            pending.push((func, value, Vec::new()));
-                        }
-                        // A member apart from the inserted one.
-                        Some(_) => pending.push((func, base, member.clone())),
-                        None => {
-                            pending.push((func, base, Vec::new()));
-                            pending.push((func, value, Vec::new()));
-                        }
                     }
-                }
+                },
                 "extractelement" => {
                     if let Some(aggregate) = split_top_level(rest).first() {
                         pending.push((func, aggregate, Vec::new()));
@@ -1064,6 +1135,21 @@ impl<'a> Text<'a> {
         }
         out
     }
+}
+
+/// The values that answer for member `member` (empty: the whole value) of an `insertvalue` whose
+/// operands are `operands` (its base aggregate, the inserted value, the indices), each with the
+/// member of it asked for: the inserted value for the member it writes or a member within it
+/// (the rest of the path asked of that value), the base for a member apart from it, and both
+/// for a member that holds it. `None` where the text does not read as one.
+fn inserted<'a>(operands: &[&'a str], member: &[u32]) -> Option<Vec<(&'a str, Vec<u32>)>> {
+    let (&base, &value) = (operands.first()?, operands.get(1)?);
+    Some(match member_indices(&operands[2..]) {
+        Some(at) if member.starts_with(&at) => vec![(value, member[at.len()..].to_vec())],
+        Some(at) if at.starts_with(member) => vec![(base, member.to_vec()), (value, Vec::new())],
+        Some(_) => vec![(base, member.to_vec())],
+        None => vec![(base, Vec::new()), (value, Vec::new())],
+    })
 }
 
 /// The sections of the functions the runtime starts itself, before any entry
@@ -1583,13 +1669,27 @@ mod tests {
     /// - the same word through the alloca's address stored into a second alloca and loaded back:
     ///   not raised, compiled. The translator forwards both allocas, so the handle is the buffer's
     ///   own load, and the trace reads a handle loaded through a pointer loaded from thread memory as
-    ///   placed: the checker does not raise where the translator lowers through a forwarded pointer.
+    ///   placed: the checker does not raise where the translator lowers through a forwarded pointer;
+    /// - the same word stored to one alloca, loaded back and stored to a second, from which the
+    ///   handle is loaded, each alloca written once: raised, compiled. The over-raise of the
+    ///   forwarded word, once per alloca: the translator forwards both;
+    /// - the same copy into a field written twice, or out of one: raised, and refused as a pointer
+    ///   cell;
+    /// - the same copy into two allocas whose addresses a `select` merges before the load: raised,
+    ///   and refused the same way;
+    /// - the word copied twice over, through three allocas, the last a field written twice: raised,
+    ///   and refused the same way;
+    /// - the word's bytes copied by `llvm.memcpy` from its alloca into a second, from which the
+    ///   handle is loaded, written once by the copy or written null first: raised, and refused the
+    ///   same way (the translator forwards no load through a copy).
     ///
-    /// No shape the translator refuses goes unraised. `llvm-as` assembles the modules for the
-    /// translator; without it that half skips visibly.
+    /// No shape the translator refuses goes unraised. Each refusal's cause is one the authored
+    /// compile census names as the trace's to predict (`worker::compile::handle_cause`).
+    /// `llvm-as` assembles the modules for the translator; without it that half skips visibly.
     #[test]
     fn thread_memory_raises_where_the_translator_refuses_the_handle() {
         use crate::acceptance::{compile_pipeline, PipelineCompileError, PipelineRequest};
+        use crate::worker::compile::handle_cause;
         use metal2vulkan::error::{AccessCause, Cause, Error};
 
         let address = {
@@ -1625,9 +1725,45 @@ mod tests {
         let stored = word(
             "  %cell = alloca ptr addrspace(1), align 8\n  %ref = alloca ptr, align 8\n  store ptr addrspace(1) %word, ptr %cell, align 8\n  store ptr %cell, ptr %ref, align 8\n  %at = load ptr, ptr %ref, align 8\n",
         );
+        // The word stored to `%cell` and loaded back as `%copy`, which reaches the handle's load
+        // through thread memory as `rest` puts it.
+        let copied = |first: &str, rest: &str| {
+            word(&format!(
+                "  %cell = alloca ptr addrspace(1), align 8\n{first}  store ptr addrspace(1) %word, ptr %cell, align 8\n  %copy = load ptr addrspace(1), ptr %cell, align 8\n{rest}"
+            ))
+        };
+        let copy_once = copied(
+            "",
+            "  %at = alloca ptr addrspace(1), align 8\n  store ptr addrspace(1) %copy, ptr %at, align 8\n",
+        );
+        let copy_into_twice = copied(
+            "",
+            "  %at = alloca ptr addrspace(1), align 8\n  store ptr addrspace(1) null, ptr %at, align 8\n  store ptr addrspace(1) %copy, ptr %at, align 8\n",
+        );
+        let copy_out_of_twice = copied(
+            "  store ptr addrspace(1) null, ptr %cell, align 8\n",
+            "  %at = alloca ptr addrspace(1), align 8\n  store ptr addrspace(1) %copy, ptr %at, align 8\n",
+        );
+        let copy_merged = copied(
+            "",
+            "  %one = alloca ptr addrspace(1), align 8\n  %other = alloca ptr addrspace(1), align 8\n  store ptr addrspace(1) %copy, ptr %one, align 8\n  store ptr addrspace(1) %copy, ptr %other, align 8\n  %flag = load i32, ptr addrspace(1) %1, align 4\n  %pick = icmp eq i32 %flag, 0\n  %at = select i1 %pick, ptr %one, ptr %other\n",
+        );
+        let copy_chain = copied(
+            "",
+            "  %mid = alloca ptr addrspace(1), align 8\n  store ptr addrspace(1) %copy, ptr %mid, align 8\n  %again = load ptr addrspace(1), ptr %mid, align 8\n  %at = alloca ptr addrspace(1), align 8\n  store ptr addrspace(1) null, ptr %at, align 8\n  store ptr addrspace(1) %again, ptr %at, align 8\n",
+        );
+        // The word stored to `%cell`, whose bytes `llvm.memcpy` copies into `%at` after `first`.
+        let memcpy = |first: &str| {
+            word(&format!(
+                "  %cell = alloca ptr addrspace(1), align 8\n  store ptr addrspace(1) %word, ptr %cell, align 8\n  %at = alloca ptr addrspace(1), align 8\n{first}  call void @llvm.memcpy.p0.p0.i64(ptr %at, ptr %cell, i64 8, i1 false)\n"
+            )) + "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n"
+        };
+        let memcpy_once = memcpy("");
+        let memcpy_into_twice = memcpy("  store ptr addrspace(1) null, ptr %at, align 8\n");
         let pointer_cell = format!(
-            "refused {:?}",
-            Some(Cause::Access(AccessCause::PointerCell))
+            "refused {:?} {:?}",
+            Some(Cause::Access(AccessCause::PointerCell)),
+            Some("Access(PointerCell)")
         );
         let raised = vec![Unplaced::ThreadMemory];
         let shapes = [
@@ -1656,7 +1792,7 @@ mod tests {
                 "a word behind a select of allocas",
                 "ubh_sampled",
                 merged,
-                raised,
+                raised.clone(),
                 pointer_cell.as_str(),
             ),
             (
@@ -1665,6 +1801,57 @@ mod tests {
                 stored,
                 vec![],
                 "compiled",
+            ),
+            // A second forwarding over-raise: the translator forwards the copy's load and the
+            // handle's, so the handle is the buffer's own load.
+            (
+                "a word copied, each alloca written once",
+                "ubh_sampled",
+                copy_once,
+                raised.clone(),
+                "compiled",
+            ),
+            (
+                "a word copied into a field written twice",
+                "ubh_sampled",
+                copy_into_twice,
+                raised.clone(),
+                pointer_cell.as_str(),
+            ),
+            (
+                "a word copied out of a field written twice",
+                "ubh_sampled",
+                copy_out_of_twice,
+                raised.clone(),
+                pointer_cell.as_str(),
+            ),
+            (
+                "a word copied behind a select of allocas",
+                "ubh_sampled",
+                copy_merged,
+                raised.clone(),
+                pointer_cell.as_str(),
+            ),
+            (
+                "a word copied twice over",
+                "ubh_sampled",
+                copy_chain,
+                raised.clone(),
+                pointer_cell.as_str(),
+            ),
+            (
+                "a word's bytes copied, each alloca written once",
+                "ubh_sampled",
+                memcpy_once,
+                raised.clone(),
+                pointer_cell.as_str(),
+            ),
+            (
+                "a word's bytes copied into a field written twice",
+                "ubh_sampled",
+                memcpy_into_twice,
+                raised,
+                pointer_cell.as_str(),
             ),
         ];
         let profiles = ["gate-lavapipe", "amd-780m-radv"];
@@ -1695,9 +1882,12 @@ mod tests {
                 };
                 let got = match compile_pipeline(&[bitcode.as_slice()], &request, &device, None) {
                     Ok(_) => "compiled".to_string(),
-                    Err(PipelineCompileError::Product(Error::Unsupported(refusal))) => {
-                        format!("refused {:?}", refusal.cause)
-                    }
+                    Err(PipelineCompileError::Product(error)) => match &error {
+                        Error::Unsupported(refusal) => {
+                            format!("refused {:?} {:?}", refusal.cause, handle_cause(&error))
+                        }
+                        other => format!("failed {other:?}"),
+                    },
                     Err(other) => format!("failed {other:?}"),
                 };
                 outcomes.push((profile, got));
@@ -1720,30 +1910,41 @@ mod tests {
 
     /// A handle read out of an aggregate, against what the translator lowers. A defined helper
     /// packs a handle, a plain buffer's own pointer and a float it multiplies into one struct, and
-    /// returns it; the entry extracts a member:
-    /// - `a4_query_dynamic_level`'s texture parameter, extracted and queried: read member by
-    ///   member, nothing raised, compiled (the translator follows a parameter's handle out of an
-    ///   aggregate). Read whole, the extraction took in the buffer pointer and the multiply, and
-    ///   raised buffer_as_handle and untraced (`opcode:fmul`);
-    /// - `ubh_sampled`'s texture handle read out of the plain buffer, extracted: a member may hold
-    ///   a value read out of a plain buffer, so the aggregate is read whole, raising buffer_as_handle
-    ///   and untraced, and the translator refuses it (`ArgumentBufferCause::HandleDefinition`: it
-    ///   follows such a handle out of an aggregate along some routes only);
+    /// returns it; the entry extracts a member. The trace reads the member alone, through the
+    /// insertions, the helper's `ret`s and its parameters:
+    /// - `a4_query_dynamic_level`'s texture parameter, extracted and queried: nothing raised,
+    ///   compiled. Read whole, the extraction took in the buffer pointer and the multiply;
+    /// - `ubh_sampled`'s texture handle read out of the plain buffer at a constant offset, in that
+    ///   pack, in a pack of one member, or in one of two packs a helper returns from two branches
+    ///   (two handles of the buffer, at offsets 0 and 16): nothing raised, compiled (the translator
+    ///   resolves the handle along its member's path, through the inlined return's `phi`);
     /// - the buffer pointer extracted and used as `ubh_sampled`'s sampler, at once or through its
-    ///   nested struct: buffer_as_handle, and the translator refuses it (`HandleAsPointer`).
+    ///   nested struct: buffer_as_handle, and the translator refuses it (`HandleAsPointer`);
+    /// - the texture handle extracted from an aggregate loaded out of the plain buffer, or from a
+    ///   `select` of two packs: untraced (`aggregate:load`, `aggregate:select`), and the translator
+    ///   refuses the aggregate's load or `select` (`Lowering(Arith)`, `PointerAggregateLoad` or
+    ///   `PointerAggregateSelect`).
     ///
-    /// No shape the translator refuses goes unraised. `llvm-as` assembles the modules for the
-    /// translator; without it that half skips visibly.
+    /// No shape the translator refuses goes unraised. The authored compile census names neither
+    /// refusal's cause as the trace's to predict (`worker::compile::handle_cause`). `llvm-as`
+    /// assembles the modules for the translator; without it that half skips visibly.
     #[test]
     fn an_aggregate_s_member_is_traced_alone() {
         use crate::acceptance::{compile_pipeline, PipelineCompileError, PipelineRequest};
+        use crate::worker::compile::handle_cause;
         use metal2vulkan::error::Error;
 
         const PACK: &str = "{ ptr addrspace(1), { ptr addrspace(2) }, float }";
-        let helper = format!("target triple = \"air64_v28-apple-macosx26.0.0\"\n\ndefine internal {PACK} @pack(ptr addrspace(1) %t, ptr addrspace(2) %b, float %f) {{\n  %scaled = fmul float %f, 2.000000e+00\n  %a0 = insertvalue {PACK} undef, ptr addrspace(1) %t, 0\n  %a1 = insertvalue {PACK} %a0, ptr addrspace(2) %b, 1, 0\n  %a2 = insertvalue {PACK} %a1, float %scaled, 2\n  ret {PACK} %a2\n}}\n");
+        const ONE: &str = "{ ptr addrspace(1) }";
         let triple = "target triple = \"air64_v28-apple-macosx26.0.0\"\n";
+        let pack_fn = format!("define internal {PACK} @pack(ptr addrspace(1) %t, ptr addrspace(2) %b, float %f) {{\n  %scaled = fmul float %f, 2.000000e+00\n  %a0 = insertvalue {PACK} undef, ptr addrspace(1) %t, 0\n  %a1 = insertvalue {PACK} %a0, ptr addrspace(2) %b, 1, 0\n  %a2 = insertvalue {PACK} %a1, float %scaled, 2\n  ret {PACK} %a2\n}}\n");
+        let one_fn = format!("define internal {ONE} @one(ptr addrspace(1) %t) {{\n  %a0 = insertvalue {ONE} undef, ptr addrspace(1) %t, 0\n  ret {ONE} %a0\n}}\n");
+        let pick_fn = format!("define internal {PACK} @pick(i1 %c, ptr addrspace(1) %t, ptr addrspace(1) %u, ptr addrspace(2) %b) {{\n  br i1 %c, label %first, label %second\n\nfirst:\n  %f0 = insertvalue {PACK} undef, ptr addrspace(1) %t, 0\n  %f1 = insertvalue {PACK} %f0, ptr addrspace(2) %b, 1, 0\n  %f2 = insertvalue {PACK} %f1, float 2.000000e+00, 2\n  ret {PACK} %f2\n\nsecond:\n  %s0 = insertvalue {PACK} undef, ptr addrspace(1) %u, 0\n  %s1 = insertvalue {PACK} %s0, ptr addrspace(2) %b, 1, 0\n  %s2 = insertvalue {PACK} %s1, float 6.000000e+00, 2\n  ret {PACK} %s2\n}}\n");
+        // `module` with `helper` defined in it.
+        let with =
+            |module: &str, helper: &str| edited(module, triple, &format!("{triple}\n{helper}"));
         let parameter = {
-            let module = edited(&engine_fixture("a4_query_dynamic_level"), triple, &helper);
+            let module = with(&engine_fixture("a4_query_dynamic_level"), &pack_fn);
             let module = edited(
                 &module,
                 "  %4 = load i32, ptr addrspace(2) %1, align 4,",
@@ -1752,14 +1953,35 @@ mod tests {
             assert_eq!(module.matches("readonly captures(none) %0").count(), 3);
             module.replace("readonly captures(none) %0", "readonly captures(none) %tex")
         };
-        let module = edited(&fixture(), triple, &helper);
-        let pack = format!("  %word = load ptr addrspace(1), ptr addrspace(2) %0, align 8\n  %pack = call {PACK} @pack(ptr addrspace(1) %word, ptr addrspace(2) %0, float 1.000000e+00)\n");
-        let texture = edited(
-            &module,
-            "  %7 = load ptr addrspace(1), ptr addrspace(2) %6, align 8, !tbaa !40, !alias.scope !35, !noalias !38\n",
+        let word = "  %word = load ptr addrspace(1), ptr addrspace(2) %0, align 8\n";
+        // A second handle of the buffer at offset 16, and a flag it holds at offset 24.
+        let second = "  %at16 = getelementptr inbounds i8, ptr addrspace(2) %0, i64 16\n  %word2 = load ptr addrspace(1), ptr addrspace(2) %at16, align 8\n  %at24 = getelementptr inbounds i8, ptr addrspace(2) %0, i64 24\n  %flag = load i32, ptr addrspace(2) %at24, align 4\n  %which = icmp eq i32 %flag, 0\n";
+        let pack = format!("{word}  %pack = call {PACK} @pack(ptr addrspace(1) %word, ptr addrspace(2) %0, float 1.000000e+00)\n");
+        let texture_line = "  %7 = load ptr addrspace(1), ptr addrspace(2) %6, align 8, !tbaa !40, !alias.scope !35, !noalias !38\n";
+        let texture =
+            |helper: &str, lines: &str| edited(&with(&fixture(), helper), texture_line, lines);
+        let packed = texture(
+            &pack_fn,
             &format!("{pack}  %7 = extractvalue {PACK} %pack, 0\n"),
         );
+        let single = texture(
+            &one_fn,
+            &format!("{word}  %single = call {ONE} @one(ptr addrspace(1) %word)\n  %7 = extractvalue {ONE} %single, 0\n"),
+        );
+        let returns = texture(
+            &pick_fn,
+            &format!("{word}{second}  %picked = call {PACK} @pick(i1 %which, ptr addrspace(1) %word, ptr addrspace(1) %word2, ptr addrspace(2) %0)\n  %7 = extractvalue {PACK} %picked, 0\n"),
+        );
+        let loaded = texture(
+            "",
+            "  %agg = load { ptr addrspace(1), float }, ptr addrspace(2) %0, align 8\n  %7 = extractvalue { ptr addrspace(1), float } %agg, 0\n",
+        );
+        let selected = texture(
+            &pack_fn,
+            &format!("{word}{second}  %p1 = call {PACK} @pack(ptr addrspace(1) %word, ptr addrspace(2) %0, float 1.000000e+00)\n  %p2 = call {PACK} @pack(ptr addrspace(1) %word2, ptr addrspace(2) %0, float 3.000000e+00)\n  %pp = select i1 %which, {PACK} %p1, {PACK} %p2\n  %7 = extractvalue {PACK} %pp, 0\n"),
+        );
         let sampler_line = "  %5 = load ptr addrspace(2), ptr addrspace(2) %4, align 8, !tbaa.struct !30, !alias.scope !35, !noalias !38\n";
+        let module = with(&fixture(), &pack_fn);
         let sampler = edited(
             &module,
             sampler_line,
@@ -1770,11 +1992,12 @@ mod tests {
             sampler_line,
             &format!("{pack}  %inner = extractvalue {PACK} %pack, 1\n  %5 = extractvalue {{ ptr addrspace(2) }} %inner, 0\n"),
         );
-        let handle_definition =
-            "refused ArgumentBufferTextures Some(ArgumentBuffer(HandleDefinition))";
-        let handle_as_pointer = "refused HandleAsPointer None";
+        let arith_load = "refused Lowering(Arith) Some(Arith(PointerAggregateLoad)) None";
+        let arith_select = "refused Lowering(Arith) Some(Arith(PointerAggregateSelect)) None";
+        let handle_as_pointer = "refused HandleAsPointer None None";
         let buffer = vec![Unplaced::BufferAsHandle];
-        let fmul = BTreeSet::from(["opcode:fmul".to_string()]);
+        let untraced = vec![Unplaced::Untraced];
+        let step = |name: &str| BTreeSet::from([name.to_string()]);
         let shapes = [
             (
                 "a parameter's handle",
@@ -1787,10 +2010,26 @@ mod tests {
             (
                 "a handle read out of the plain buffer",
                 "ubh_sampled",
-                texture,
-                vec![Unplaced::BufferAsHandle, Unplaced::Untraced],
-                fmul,
-                handle_definition,
+                packed,
+                vec![],
+                BTreeSet::new(),
+                "compiled",
+            ),
+            (
+                "the handle in a pack of one member",
+                "ubh_sampled",
+                single,
+                vec![],
+                BTreeSet::new(),
+                "compiled",
+            ),
+            (
+                "the handle in one of two packs returned",
+                "ubh_sampled",
+                returns,
+                vec![],
+                BTreeSet::new(),
+                "compiled",
             ),
             (
                 "the buffer pointer as the sampler",
@@ -1807,6 +2046,22 @@ mod tests {
                 buffer,
                 BTreeSet::new(),
                 handle_as_pointer,
+            ),
+            (
+                "the handle in a loaded aggregate",
+                "ubh_sampled",
+                loaded,
+                untraced.clone(),
+                step("aggregate:load"),
+                arith_load,
+            ),
+            (
+                "the handle in a select of two packs",
+                "ubh_sampled",
+                selected,
+                untraced,
+                step("aggregate:select"),
+                arith_select,
             ),
         ];
         let profiles = ["gate-lavapipe", "amd-780m-radv"];
@@ -1838,9 +2093,15 @@ mod tests {
                 };
                 let got = match compile_pipeline(&[bitcode.as_slice()], &request, &device, None) {
                     Ok(_) => "compiled".to_string(),
-                    Err(PipelineCompileError::Product(Error::Unsupported(refusal))) => {
-                        format!("refused {:?} {:?}", refusal.feature, refusal.cause)
-                    }
+                    Err(PipelineCompileError::Product(error)) => match &error {
+                        Error::Unsupported(refusal) => format!(
+                            "refused {:?} {:?} {:?}",
+                            refusal.feature,
+                            refusal.cause,
+                            handle_cause(&error)
+                        ),
+                        other => format!("failed {other:?}"),
+                    },
                     Err(other) => format!("failed {other:?}"),
                 };
                 outcomes.push((profile, got));

@@ -653,18 +653,24 @@ pub(crate) mod on_device {
 
     #[test]
     fn retained_ranges_distinguish_buffers_sharing_an_allocation() {
-        each_device("retained_ranges", |_, _, device| {
+        each_device(Label::RetainedRanges, |_, _, device| {
             let mut arena = Arena::new(&device);
             let used = arena.buffer();
             let unused = arena.buffer();
-            let alias = device.new_buffer(arena.block.id, 64, 64, None).expect("an alias");
+            let alias = device
+                .new_buffer(arena.block.id, 64, 64, None)
+                .expect("an alias");
             let queue = device.new_command_queue(4).expect("a queue");
             let cb = queue.command_buffer().expect("a command buffer");
             let mut blit = cb.blit_command_encoder().expect("a blit encoder");
-            blit.fill_buffer(&used, 0..used.length(), 0x7f).expect("a fill");
+            blit.fill_buffer(&used, 0..used.length(), 0x7f)
+                .expect("a fill");
             blit.end_encoding();
 
-            let retained = cb.retained_shared_ranges().expect("a scope").expect("known storage");
+            let retained = cb
+                .retained_shared_ranges()
+                .expect("a scope")
+                .expect("known storage");
             assert!(retained.may_touch(&used));
             assert!(retained.may_touch(&alias));
             assert!(!retained.may_touch(&unused));

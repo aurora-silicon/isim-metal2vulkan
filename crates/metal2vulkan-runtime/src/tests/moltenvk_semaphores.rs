@@ -1,22 +1,21 @@
-//! x86Sim: MoltenVK's MTLEvent-based Vulkan semaphores, as x86Sim's mtlvk replays them: every
-//! event a shared event, one queue, and per frame three command buffers committed in order:
+//! The pattern of MoltenVK's MTLEvent-based Vulkan semaphores: every event a shared event, one
+//! queue, and per frame three command buffers committed in order:
 //!   acquire: signal A = n                    (vkAcquireNextImageKHR)
 //!   submit:  wait A >= n, work, signal R = m (vkQueueSubmit)
 //!   present: wait R >= m, signal A = n       (vkQueuePresentKHR: re-signals a value A reached)
 //! with A rotating over three events and R over two, and the host waiting for the submit two
 //! frames back (vkWaitForFences). Every wait is for a value an earlier commit of the same queue
-//! signals, so nothing may stall; under the iOS simulator one did on the old runtime, after 25 to
-//! 215 frames.
+//! signals, so nothing may stall.
 //!
-//! The second test adds what x86Sim's metalhostd does besides: another thread reads every event's
-//! value (`signaled_value`) while the frames run, as Apple's simulator server does to answer
-//! listeners.
+//! The second test adds a second thread that reads every event's value (`signaled_value`) while
+//! the frames run.
 //!
 //! Device test: compiled only under `m2v_gpu` / `m2v_cpu_icd`, on every device of the cfg's kind.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::tests::command::on_device::each_device;
+    use crate::tests::labels::Label;
     use crate::{CommandBuffer, CommandBufferStatus, MemoryClass};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
@@ -27,14 +26,14 @@ mod on_device {
 
     #[test]
     fn moltenvk_event_semaphores_never_stall() {
-        each_device("moltenvk_semaphores", |name, _, device| {
+        each_device(Label::MoltenvkSemaphores, |name, _, device| {
             frames(name, &device, false)
         });
     }
 
     #[test]
     fn moltenvk_event_semaphores_never_stall_while_values_are_read() {
-        each_device("moltenvk_semaphores_read", |name, _, device| {
+        each_device(Label::MoltenvkSemaphoresRead, |name, _, device| {
             frames(name, &device, true)
         });
     }
