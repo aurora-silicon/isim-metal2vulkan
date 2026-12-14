@@ -3610,6 +3610,13 @@ fn linear_extent(
 /// (`VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT`), which a device may take where its linear tiling
 /// takes no image for the handle.
 fn modifier_extent(core: &Core, shape: &Shape, plan: &Plan) -> Option<vk::Extent3D> {
+    // The device tests' stand-in for a device whose linear query makes the plain image alone
+    // ([`linear_extent`]): DRM_FORMAT_MOD_LINEAR lays the image out as linear tiling does, so the
+    // stand-in's device refuses the extended image of it too.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    if plan.extended && (core.extended_linear_refused).load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
     let handle = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
     let mut list = plan.format_list();
     let mut modifier = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()

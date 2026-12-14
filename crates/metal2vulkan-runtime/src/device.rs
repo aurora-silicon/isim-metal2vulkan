@@ -383,7 +383,8 @@ pub(crate) struct Core {
     /// For the device tests: the linear image query of a texture over a buffer refuses the image
     /// extended for its views' storage (`texture::Plan`'s `extended`), as a device whose linear
     /// tiling or external image query makes the plain image alone does. It exists in device test
-    /// builds alone, and so does its read (`texture::linear_extent`).
+    /// builds alone, and so do its reads (`texture::linear_extent`; x86Sim: and
+    /// `texture::modifier_extent`, DRM_FORMAT_MOD_LINEAR over a dma-buf).
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) extended_linear_refused: AtomicBool,
     /// For the device tests: the image format query refuses an image of extended usage with the
