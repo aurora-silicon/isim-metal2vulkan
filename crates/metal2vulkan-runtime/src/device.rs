@@ -279,6 +279,15 @@ pub(crate) struct Core {
     /// Whether the device needs the Adreno 840 FlexRender two-subpass own-inputs workaround
     /// (`VK_DRIVER_ID_QUALCOMM_PROPRIETARY`).
     pub(crate) adreno_two_subpasses: bool,
+    /// Whether a command buffer binds sets 1 and 2 again before a draw or a dispatch recorded
+    /// after one of their elements was written (`Arrays::writes`): on Qualcomm's driver
+    /// (`VK_DRIVER_ID_QUALCOMM_PROPRIETARY`), whose commands read an update-after-bind set as it
+    /// was when the command buffer bound it, not as it is when they run. Measured on an Adreno
+    /// 830 (driver 0x80320040): a draw recorded after its texture's element was written, in a
+    /// command buffer that bound set 1 before the write, sampled what the element held at the
+    /// bind, the image of a texture since released; bound again before the draw, it sampled its
+    /// texture.
+    pub(crate) rebinds_arrays: bool,
     pub(crate) counters: Counters,
     /// What the device's timestamps count.
     pub(crate) ticks: Ticks,
@@ -1174,7 +1183,9 @@ impl Device {
             max_framebuffer: [limits.max_framebuffer_width, limits.max_framebuffer_height],
             max_vertex_stride: limits.max_vertex_input_binding_stride,
         };
-        let adreno_two_subpasses = vulkan12.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY;
+        let qualcomm = vulkan12.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY;
+        let adreno_two_subpasses = qualcomm;
+        let rebinds_arrays = qualcomm;
         let driver_id = vulkan12.driver_id.as_raw();
         if std::env::var_os("M2V_DUMP_SPIRV").is_some() {
             eprintln!(
@@ -1234,6 +1245,7 @@ impl Device {
             device_local,
             unified_memory,
             adreno_two_subpasses,
+            rebinds_arrays,
             counters,
             ticks,
             calibrated,

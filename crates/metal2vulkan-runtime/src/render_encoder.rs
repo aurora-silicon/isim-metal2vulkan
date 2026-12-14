@@ -1637,7 +1637,7 @@ unsafe fn record_ycbcr_rendering(
     };
     let push = block.to_le_bytes();
     // Its pipeline holds its strides and the attachment feedback loop's enable static.
-    let (bind, first) = building.bind_graphics(pipeline, (false, false));
+    let (bind, first) = building.bind_graphics(core, pipeline, (false, false));
     // SAFETY: the caller's contract; the pipeline is of the device's layout (set 2's where it
     // reads set 2, which agrees with it up to set 1), its viewport and scissor dynamic.
     unsafe {
@@ -4791,7 +4791,8 @@ impl RenderCommandEncoder {
         }
         self.wrote |= writes_memory;
         (self.drew, self.pass_drew) = (true, true);
-        let (bind, first) = building.bind_graphics(pipeline, (strides, self.core.feedback_loop));
+        let (bind, first) =
+            building.bind_graphics(&self.core, pipeline, (strides, self.core.feedback_loop));
         // Set 2 before the first draw of the command buffer whose pipeline reads it.
         if planes {
             let point = vk::PipelineBindPoint::GRAPHICS;
