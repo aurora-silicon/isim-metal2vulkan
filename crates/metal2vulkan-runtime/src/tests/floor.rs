@@ -9,8 +9,8 @@ use crate::floor::{
     MemoryTypes, Missing, Queried, ALPHA_TO_ONE, ATTACHMENT_READS, ATTACHMENT_READ_EXTENSIONS,
     BARYCENTRICS, BARYCENTRIC_EXTENSIONS, BORDER_SWIZZLE, BORDER_SWIZZLE_EXTENSIONS,
     CALIBRATED_TIMESTAMP_EXTENSIONS, DEVICE_EXTENSIONS, EXTENDED_DYNAMIC_STATE, FAULT_REPORTS,
-    FILL_MODES, INDIRECT_COMMANDS, INSTANCE_EXTENSIONS, LINEAR_ATTACHMENTS, MEMORY_FLAG_NAMES,
-    MIN_LOD_CLAMPS, OPTIONAL, OPTIONAL_EXTENSIONS, OPTIONAL_INSTANCE_EXTENSIONS,
+    FILL_MODES, INDIRECT_COMMANDS, INSTANCE_EXTENSIONS, LINEAR_ATTACHMENTS, LOCAL_READ_EXTENSIONS,
+    MEMORY_FLAG_NAMES, MIN_LOD_CLAMPS, OPTIONAL, OPTIONAL_EXTENSIONS, OPTIONAL_INSTANCE_EXTENSIONS,
     PIPELINE_ROBUSTNESS, PIXEL_INTERLOCK, PORTABILITY, PORTABILITY_STATED, PRIVATE_MEMORY,
     QUAD_CONTROL, REQUIRED, RING_MEMORY, SHARED_MEMORY, STEP_RATES, TILE_IMAGE_EXTENSIONS,
     TIMESTAMP_BITS, TIME_DOMAINS, VERSION,
@@ -164,6 +164,7 @@ pub(super) fn at_the_floor() -> Queried {
         time_domains: Default::default(),
         generated_commands: crate::dgc::DgcProperties::default(),
         tile_image: vk::PhysicalDeviceShaderTileImagePropertiesEXT::default(),
+        local_read_multisampled: false,
     }
 }
 
@@ -2197,6 +2198,13 @@ fn the_readme_states_the_floor() {
                  reads accelerated",
             )
         }))
+        .chain(LOCAL_READ_EXTENSIONS.iter().map(|name| {
+            (
+                name,
+                "device, with local reads: with the feedback loop and without coherent tile-image \
+                 reads, where listed with its feature",
+            )
+        }))
         .map(|(name, place)| (name.to_string_lossy().into_owned(), place.to_string()))
         .collect();
     let created: BTreeSet<String> = crate::floor::creation_extensions()
@@ -2459,6 +2467,7 @@ fn every_device_the_loader_lists_is_above_the_floor() {
             mut extended_dynamic_state,
             mut mesh,
             mut tile_image,
+            mut local_read,
         } = capabilities.features;
         let mut features = vk::PhysicalDeviceFeatures2::default()
             .features(core)
@@ -2491,6 +2500,9 @@ fn every_device_the_loader_lists_is_above_the_floor() {
         }
         if capabilities.tile_image_color_read {
             features = features.push_next(&mut tile_image);
+        }
+        if capabilities.local_read {
+            features = features.push_next(&mut local_read);
         }
         if enabled(ash::khr::vertex_attribute_divisor::NAME)
             || enabled(ash::ext::vertex_attribute_divisor::NAME)
@@ -2765,4 +2777,57 @@ fn shader_tile_image_color_read_requires_feedback_loop_and_coherent_acceleration
         .attachment_feedback_loop_layout = vk::FALSE;
     let no_loop = decide(&device).unwrap_or_else(|below| panic!("{below}"));
     assert!(!no_loop.tile_image_color_read);
+}
+
+#[test]
+fn local_reads_require_the_feedback_loop_and_yield_to_coherent_tile_images() {
+    let local = ash::khr::dynamic_rendering_local_read::NAME;
+    let mut device = at_the_floor();
+    device.extensions.push(local.to_owned());
+    device.features.local_read.dynamic_rendering_local_read = vk::TRUE;
+    device.local_read_multisampled = true;
+    // Without the loop: no local reads, and neither the extension nor its feature enabled.
+    let caps = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+    assert!(!caps.local_read && !caps.local_read_multisampled);
+    assert!(!caps.extensions.contains(&local));
+    assert_eq!(
+        caps.features.local_read.dynamic_rendering_local_read,
+        vk::FALSE
+    );
+
+    // With the loop: both enabled, multisampled attachments as the device answers.
+    device
+        .extensions
+        .push(ash::ext::attachment_feedback_loop_layout::NAME.to_owned());
+    (device.features.feedback_loop).attachment_feedback_loop_layout = vk::TRUE;
+    let caps = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+    assert!(caps.local_read && caps.local_read_multisampled);
+    assert!(caps.extensions.contains(&local));
+    assert_eq!(
+        caps.features.local_read.dynamic_rendering_local_read,
+        vk::TRUE
+    );
+    device.local_read_multisampled = false;
+    let caps = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+    assert!(caps.local_read && !caps.local_read_multisampled);
+
+    // A device that lists the extension without the feature takes none of it.
+    device.features.local_read.dynamic_rendering_local_read = vk::FALSE;
+    let caps = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+    assert!(!caps.local_read && !caps.extensions.contains(&local));
+    device.features.local_read.dynamic_rendering_local_read = vk::TRUE;
+
+    // Coherent tile-image reads come first: local reads are not enabled beside them.
+    device
+        .extensions
+        .push(ash::ext::shader_tile_image::NAME.to_owned());
+    (device.features.tile_image).shader_tile_image_color_read_access = vk::TRUE;
+    (device.tile_image).shader_tile_image_coherent_read_accelerated = vk::TRUE;
+    let caps = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+    assert!(caps.tile_image_color_read && !caps.local_read);
+    assert!(!caps.extensions.contains(&local));
+    assert_eq!(
+        caps.features.local_read.dynamic_rendering_local_read,
+        vk::FALSE
+    );
 }

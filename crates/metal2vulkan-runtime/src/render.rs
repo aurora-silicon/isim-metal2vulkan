@@ -441,6 +441,26 @@ pub(crate) struct Draws {
     /// (`RuntimeFact::StencilBitDraws`): each draw takes the draws of
     /// [`BitDraws`](crate::depth_stencil::BitDraws), each pushing its bit there.
     pub(crate) stencil_bit: Option<u32>,
+    /// What the content's functions read that a draw drawn one primitive at a time would change
+    /// (`crate::render_encoder`'s split).
+    pub(crate) split_reads: SplitReads,
+}
+
+/// What a content's functions read that drawing a draw one primitive at a time, each primitive
+/// and instance a Vulkan draw of its own, changes: such a draw is split only where none of what
+/// it reads changes.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SplitReads {
+    /// The fragment function reads `[[primitive_id]]` (`GraphicsState::reads_primitive_id`),
+    /// which each split draw restarts at 0.
+    pub(crate) primitive_id: bool,
+    /// The vertex function reads the draw's base vertex (`GraphicsState::reads_base_vertex`),
+    /// which a split draw without indices moves to its primitive's first vertex.
+    pub(crate) base_vertex: bool,
+    /// The vertex function reads the draw's base instance (`GraphicsState::reads_base_instance`),
+    /// or a vertex binding steps per instance at a divisor other than 1, either of which a split
+    /// draw of several instances moves to its instance.
+    pub(crate) base_instance: bool,
 }
 
 impl Draws {
@@ -508,7 +528,8 @@ pub(crate) struct RenderCompiled {
     /// The words twin, where a stage declares `SpecKey::TexelBufferWords`.
     words: Option<Box<RenderWords>>,
     /// On a device without the attachment feedback loop, the content's `VkPipeline`s of the no
-    /// inputs form ([`Bare`]); `None` on a device with the loop.
+    /// inputs form ([`Bare`]), and with local reads those of a content that reads its colours as
+    /// input attachments; `None` on any other device or content.
     bare: Option<Box<Bare>>,
     /// Whether a draw of points rasterizes them: the vertex function writes `[[point_size]]`, or
     /// the descriptor names the point class, under which Metal draws a point of a function that
@@ -776,14 +797,17 @@ struct RenderWords {
 
 /// A render content's `VkPipeline`s of the no inputs form, on a device without the attachment
 /// feedback loop (`crate::render_pass`), which a draw of a pass of that form takes: made against
-/// that form's render pass object of the content's formats, of the content's own stage modules
+/// that form's render pass object of the content's formats (with local reads, for the dynamic
+/// rendering of a pass whose colours are not each its own input), of the content's own stage modules
 /// where its fragment function reads no input attachment, else of its second translation's,
 /// lowered without them (`VariantKey::input_attachments` false), which reads every attachment
 /// through the copy form. Each is made in the same make as the own inputs form's `VkPipeline` of
 /// its class and raster state ([`RenderCompiled::make_formed`]), so a draw of either form makes
 /// nothing a draw of the other would not.
 struct Bare {
-    pass: Arc<crate::render_pass::Object>,
+    /// The render pass object of the no inputs form, without the feedback loop; `None` with local
+    /// reads, whose passes render dynamically.
+    pass: Option<Arc<crate::render_pass::Object>>,
     /// The second translation's stage modules, and its words twin's where the content has one
     /// (empty where it has none); `None` where the content's own modules serve.
     modules: Option<(Vec<Module>, Vec<Module>)>,
@@ -1764,6 +1788,11 @@ fn draws(
             }),
         selects_viewport: pipeline.graphics.writes_viewport_index,
         stencil_bit,
+        split_reads: SplitReads {
+            primitive_id: pipeline.graphics.reads_primitive_id,
+            base_vertex: pipeline.graphics.reads_base_vertex,
+            base_instance: pipeline.graphics.reads_base_instance || divided,
+        },
     };
     Ok((draws, (numbered, constexprs)))
 }
@@ -2021,10 +2050,12 @@ fn lower_stages(
 /// their accesses need and the texture slots of `srgb` encoding their writes
 /// ([`Device::render_pipeline_state`](crate::Device)), and, where `fold`, the vertex function
 /// folding the viewport's depth range into its position (`VariantKey::depth_range_fold`,
-/// [`RenderPipelineState::folded`]); where `inputs`, on a device without the feedback loop, the
-/// fragment function reading its colours in place through the input attachments of a render pass
-/// object of the own inputs form (`VariantKey::input_attachments`, `crate::render_pass`), and
-/// else not, for the no inputs form ([`Bare`]); on a device with coherent tile-image reads
+/// [`RenderPipelineState::folded`]); where `inputs`, on a device that reads colours as input
+/// attachments at the descriptor's raster sample count (`Core::reads_inputs_at`), the fragment
+/// function reading its colours in place through the input attachments of a render pass object of
+/// the own inputs form (`crate::render_pass`), or, with local reads, of a pass whose dynamic
+/// rendering reads them so (`VariantKey::input_attachments`), and else not, for the no inputs form
+/// ([`Bare`]); on a device with coherent tile-image reads
 /// (`Core::tile_image_color_read`), every content's fragment function reading the colours it
 /// fetches in place through their tile images (`VariantKey::tile_image_attachments`).
 fn lowered_content(
@@ -2037,7 +2068,7 @@ fn lowered_content(
     let entries = &core.entries;
     let mut variant = VariantKey::new();
     variant.depth_range_fold = fold;
-    variant.input_attachments = inputs && !core.feedback_loop;
+    variant.input_attachments = inputs && core.reads_inputs_at(descriptor.raster_sample_count);
     variant.tile_image_attachments = core.tile_image_color_read;
     let mut keys = translating(core, || {
         (core.translator).render_variant_key(descriptor, &variant, budget, entries)
@@ -2164,7 +2195,8 @@ impl RenderCompiled {
     /// function fetching the colours of its first through elements holding 2D array views
     /// ([`Draws::arrays`]), with its shader modules and no `VkPipeline` made. On a device without
     /// the feedback loop, where its fragment function reads an input attachment, with the
-    /// translation of the descriptor `bare` lowers for the no inputs form too ([`Bare`]).
+    /// translation of the descriptor `bare` lowers for the no inputs form too ([`Bare`]), and so
+    /// with local reads.
     fn of(
         core: &Arc<Core>,
         lowered: &RenderPipelineDescriptor,
@@ -2175,7 +2207,7 @@ impl RenderCompiled {
         let translator = &core.translator;
         let pipeline = translating(core, || translator.compile_render_pipeline(lowered, budget))
             .map_err(Error::translation)?;
-        let bare = match !core.feedback_loop && reads_input_attachments(&pipeline.layout.sets) {
+        let bare = match core.reads_inputs() && reads_input_attachments(&pipeline.layout.sets) {
             true => {
                 let bare = bare()?;
                 let compiled =
@@ -2355,12 +2387,17 @@ impl RenderCompiled {
             ..Fixed::of(pipeline)
         };
         let made = (|| {
-            if core.feedback_loop {
-                return Ok((None, None));
-            }
-            let passes = &core.render_passes;
-            let pass = passes.compat(core, &fixed.form(), true)?;
-            let bare_pass = passes.compat(core, &fixed.form(), false)?;
+            // With the loop, every pass renders dynamically, and a content that reads its colours
+            // as input attachments (local reads) has its no inputs form beside it.
+            let (pass, bare_pass) = match core.feedback_loop {
+                true if !draws.inputs => return Ok((None, None)),
+                true => (None, None),
+                false => {
+                    let passes = &core.render_passes;
+                    let pass = passes.compat(core, &fixed.form(), true)?;
+                    (Some(pass), Some(passes.compat(core, &fixed.form(), false)?))
+                }
+            };
             let twin = words.is_some();
             let modules = match (draws.inputs, bare) {
                 (false, _) => None,
@@ -2375,7 +2412,7 @@ impl RenderCompiled {
                 cells: Cells::default(),
                 word_cells: Cells::default(),
             };
-            Ok((Some(pass), Some(Box::new(bare))))
+            Ok((pass, Some(Box::new(bare))))
         })();
         let (pass, bare) = match made {
             Ok(made) => made,
@@ -2974,7 +3011,7 @@ impl RenderCompiled {
         // Against the render pass object of its formats where the device renders through them, else
         // for dynamic rendering of its formats.
         let (pass, reads_inputs) = match (&self.bare, inputs) {
-            (Some(bare), false) => (Some(&bare.pass), false),
+            (Some(bare), false) => (bare.pass.as_ref(), false),
             _ => (self.pass.as_ref(), self.draws.inputs),
         };
         info = match pass {

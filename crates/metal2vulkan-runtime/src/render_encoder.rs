@@ -268,23 +268,141 @@ const STENCIL: u32 = 128;
 const LOCATIONS: u32 = 256;
 const ALL: u32 = 511;
 
-/// An image the pass moved whole to the feedback layout, which its second barrier moves home.
+/// Records the by-region barrier between draws, or a split draw's primitives, that read colour
+/// attachments in place (`RenderCommandEncoder::in_pass_barrier`): from colour attachment writes
+/// to fragment shader input attachment reads.
+///
+/// # Safety
+///
+/// `command` records inside a subpass with the dependency of the subpass on itself of these
+/// scopes, by region, or inside a dynamic rendering on a device with `dynamicRenderingLocalRead`.
+unsafe fn record_in_pass_barrier(device: &ash::Device, command: vk::CommandBuffer) {
+    let barrier = [vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+        .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+        .dst_access_mask(vk::AccessFlags2::INPUT_ATTACHMENT_READ)];
+    let dependency = vk::DependencyInfo::default()
+        .dependency_flags(vk::DependencyFlags::BY_REGION)
+        .memory_barriers(&barrier);
+    // SAFETY: the caller's.
+    unsafe { device.cmd_pipeline_barrier2(command, &dependency) };
+}
+
+/// The most primitives, over its instances, a draw is drawn one primitive at a time
+/// ([`FetchOrder::Split`]): a larger one is drawn whole, its overlapping fragments' colour reads
+/// unordered ([`Metrics::unordered_fetch_draws`](crate::Metrics::unordered_fetch_draws)). A fixed
+/// bound of the recording's size: at the 0.75 µs of GPU time a split triangle took on an RTX 5090
+/// and the 4.0 µs on a Ryzen 7 9800X3D's Radeon (RADV), each overlapping the target's every pixel
+/// many times, 65,536 are about 49 ms and 262 ms (expected, not measured at the bound).
+pub(crate) const SPLIT_MOST: u64 = 65_536;
+
+/// How a draw whose fragment function reads a colour attachment (`[[color(n)]]`) orders its own
+/// overlapping fragments' reads ([`RenderCommandEncoder::fetch_order`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum FetchOrder {
+    /// Nothing to order, or ordered by the reads themselves: no colour read, one primitive, no
+    /// fragment, or coherent tile-image reads.
+    Whole,
+    /// Drawn one primitive of this many vertices at a time, each instance's primitives in turn,
+    /// with an in-pass barrier between each two.
+    Split(u32),
+    /// Drawn whole, its overlapping fragments' reads unordered.
+    Unordered,
+}
+
+impl FetchOrder {
+    /// The order of a draw of more than one primitive over its `instances` whose colour reads
+    /// are not ordered by themselves: of a point, line or triangle list of `k` vertices a
+    /// primitive, `primitives` over its instances, indexed or not (`list`; `None` for any other
+    /// draw); of functions reading `reads`; each of whose reads an in-pass barrier orders
+    /// (`barriered`). Split where all of it allows, as [`RenderCommandEncoder::fetch_order`]
+    /// says; else unordered.
+    pub(crate) fn of(
+        list: Option<(u32, u64, bool)>,
+        instances: u32,
+        reads: crate::render::SplitReads,
+        barriered: bool,
+    ) -> FetchOrder {
+        let Some((k, primitives, indexed)) = list else {
+            return FetchOrder::Unordered;
+        };
+        let splits = barriered
+            && primitives <= SPLIT_MOST
+            && !reads.primitive_id
+            && (indexed || !reads.base_vertex)
+            && (instances == 1 || !reads.base_instance);
+        match splits {
+            true => FetchOrder::Split(k),
+            false => FetchOrder::Unordered,
+        }
+    }
+}
+
+/// Records `draw` once for each primitive of `k` vertices or indices of a draw of `count`, each
+/// instance's primitives in turn (`[instances, base]`), with the arguments the primitive's first
+/// vertex or index from the draw's, and its instance, and the barrier between draws that read in
+/// place between each two ([`record_in_pass_barrier`]). A last primitive of fewer than `k` draws
+/// nothing, as Vulkan's list draws none. Answers the draws recorded.
+///
+/// # Safety
+///
+/// As [`record_in_pass_barrier`]'s, and `draw` records one draw into `command`.
+unsafe fn split_draws(
+    device: &ash::Device,
+    command: vk::CommandBuffer,
+    (count, k): (u32, u32),
+    [instances, base]: [u32; 2],
+    mut draw: impl FnMut(u32, u32),
+) -> u64 {
+    let mut drawn = 0;
+    for instance in 0..instances {
+        for first in (0..count / k).map(|p| p * k) {
+            if drawn > 0 {
+                // SAFETY: the caller's.
+                unsafe { record_in_pass_barrier(device, command) };
+            }
+            draw(first, base + instance);
+            drawn += 1;
+        }
+    }
+    drawn
+}
+
+/// `VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR`: the layout a colour attachment a draw reads as an
+/// input attachment inside a dynamic rendering takes, with local reads (`Pass::local_reads`).
+const LOCAL_READ: vk::ImageLayout = vk::ImageLayout::RENDERING_LOCAL_READ_KHR;
+
+/// An image the pass moved whole to the feedback layout, which its second barrier moves home: the
+/// rest of it from there, and its attachment's level and layers from the layout the pass renders
+/// it in, the feedback layout or, where a later draw read it as an input attachment, the rendering
+/// local read layout.
 struct Moved {
     /// Its textures' hazard id.
     hazard: u32,
     image: vk::Image,
     /// Every level and layer of it.
     whole: vk::ImageSubresourceRange,
+    /// Its attachment's level and layers.
+    rendered: vk::ImageSubresourceRange,
     home: vk::ImageLayout,
 }
 
-/// An image a draw moves to the feedback layout: its attachment's level and layers from the layout
-/// the pass renders it in, the rest of it from home.
+/// A move a draw makes of an image of an attachment of its pass: the attachment's level and layers
+/// from the layout the pass renders it in (`from`) to the feedback layout, for a read through a
+/// texture, or to the rendering local read layout, for a read as an input attachment with local
+/// reads (`to`); and, at the image's first move to the feedback layout, the rest of it from home
+/// there too (`whole`).
 struct Move {
-    moved: Moved,
+    /// Its textures' hazard id.
+    hazard: u32,
+    image: vk::Image,
     /// The attachment's level and layers.
     rendered: vk::ImageSubresourceRange,
     from: vk::ImageLayout,
+    to: vk::ImageLayout,
+    /// The image, moved whole to the feedback layout by this move.
+    whole: Option<Moved>,
 }
 
 /// An image the pass's draws read as an attachment through its shadow, on a device without the
@@ -534,6 +652,8 @@ struct AttachmentReads {
     shadow_slots: Vec<(usize, u32)>,
     /// What the draw reads in place: through input attachments, or through tile images.
     in_place: InPlace,
+    /// The hazard ids of the images whose attachment the draw reads through the feedback loop.
+    looped: Vec<u32>,
 }
 
 /// What a draw reads in place, with nothing copied (`metal2vulkan::pipeline::IN_PLACE`): on a
@@ -1220,10 +1340,15 @@ fn begin(
             y.stored = pipeline;
         }
     }
-    // Without the loop, the pass renders through render pass objects (`crate::render_pass`).
+    // Without the loop, the pass renders through render pass objects (`crate::render_pass`); with
+    // local reads, it reads its colours in place inside its dynamic rendering where each is its
+    // own input.
     if !core.feedback_loop {
         pass.objects = Some(crate::render_pass::begun(core, &pass)?);
     }
+    pass.local_reads = core.local_read
+        && core.reads_inputs_at(pass.samples.as_raw())
+        && crate::render_pass::own_inputs(&pass);
     // The attachments, and where the pass resolves the resolve textures, which the pass writes:
     // a pass that resolves nothing walks no resolve.
     let resolves = || {
@@ -2911,12 +3036,16 @@ impl RenderCommandEncoder {
         Ok(())
     }
 
-    /// Whether the pass renders through a render pass object of the own inputs form
-    /// (`crate::render_pass::Begun::inputs`), on a device without the feedback loop: its draws
-    /// take their contents' `VkPipeline`s of that form and read its colours in place. False on a
-    /// device with the loop, which renders dynamically, and for a pass of the no inputs form.
+    /// Whether the pass reads its colours in place as input attachments: through a render pass
+    /// object of the own inputs form (`crate::render_pass::Begun::inputs`), on a device without
+    /// the feedback loop, or inside its dynamic rendering with local reads (`Pass::local_reads`):
+    /// its draws take their contents' `VkPipeline`s of that form and read its colours in place.
+    /// False on a device with the loop without local reads, and for a pass of the no inputs form.
     fn own_inputs(&self) -> bool {
-        (self.pass.objects.as_ref()).is_some_and(|objects| objects.inputs())
+        match &self.pass.objects {
+            Some(objects) => objects.inputs(),
+            None => self.pass.local_reads,
+        }
     }
 
     /// A draw that reads no attachment, or none in place or through a shadow: its push bytes name
@@ -2941,8 +3070,14 @@ impl RenderCommandEncoder {
         if self.inputs.is_none() {
             let set = building.input_set(core)?;
             // Binding `c` the view of colour `c` where the pass renders it as its own input, in
-            // the general layout it renders it in; the others stay unwritten, as no read takes
-            // them (a partially bound binding).
+            // the layout a read of it in place finds it in: the general layout a render pass
+            // object's subpass renders it in, or with local reads the rendering local read layout,
+            // to which a draw that reads it in place moves it first (`local_move`); the others
+            // stay unwritten, as no read takes them (a partially bound binding).
+            let layout = match self.pass.local_reads {
+                true => LOCAL_READ,
+                false => vk::ImageLayout::GENERAL,
+            };
             let infos: Vec<(u32, [vk::DescriptorImageInfo; 1])> = (self.pass.colors.iter())
                 .take(IN_PLACE_COLORS as usize)
                 .enumerate()
@@ -2950,7 +3085,7 @@ impl RenderCommandEncoder {
                     let t = t.as_ref().filter(|t| crate::render_pass::own_input(t))?;
                     let info = vk::DescriptorImageInfo::default()
                         .image_view(t.attachment.view)
-                        .image_layout(vk::ImageLayout::GENERAL);
+                        .image_layout(layout);
                     Some((color as u32, [info]))
                 })
                 .collect();
@@ -2973,33 +3108,91 @@ impl RenderCommandEncoder {
     }
 
     /// Before a draw that reads in place (`self.in_place`): where draws Metal orders before this
-    /// one's reads came since the last (`in_place_owed`), one barrier inside the subpass from the
-    /// colour attachments' writes to the input attachments' reads, by region, which the subpass's
-    /// dependency on itself allows (`crate::render_pass`): Vulkan orders an earlier draw's writes
-    /// before a later draw's input reads of the same pixel by it. Counted in
+    /// one's reads came since the last (`in_place_owed`), the barrier between draws
+    /// ([`in_pass_barrier`](Self::in_pass_barrier)). Counted in
     /// [`Metrics::attachment_in_place_reads`](crate::Metrics::attachment_in_place_reads).
     fn in_place_ordered(&mut self) {
+        if self.in_place_owed {
+            self.in_pass_barrier();
+            self.in_place_owed = false;
+        }
+        self.building().count(Metric::AttachmentInPlaceReads);
+    }
+
+    /// One barrier inside the pass's subpass or dynamic rendering from the colour attachments'
+    /// writes to the input attachments' reads, by region: inside a render pass object's subpass,
+    /// which its dependency on itself allows (`crate::render_pass`), and with local reads inside
+    /// a dynamic rendering, which `dynamicRenderingLocalRead` allows. Vulkan orders an earlier
+    /// draw's writes, or an earlier primitive's of a draw drawn one primitive at a time, before a
+    /// later one's input reads of the same pixel by it. Counted in
+    /// [`Metrics::in_pass_barriers`](crate::Metrics::in_pass_barriers).
+    fn in_pass_barrier(&mut self) {
         let core = &*self.core;
         let building = (self.building.as_deref_mut())
             .expect("an encoder holds its command buffer's recording until it ends");
-        if self.in_place_owed {
-            let barrier = [vk::MemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
-                .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
-                .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
-                .dst_access_mask(vk::AccessFlags2::INPUT_ATTACHMENT_READ)];
-            let dependency = vk::DependencyInfo::default()
-                .dependency_flags(vk::DependencyFlags::BY_REGION)
-                .memory_barriers(&barrier);
-            // SAFETY: the command buffer is inside the pass's subpass, whose render pass object
-            // has the dependency of the subpass on itself with these scopes, by region
-            // (`VUID-vkCmdPipelineBarrier2-None-07889`).
-            unsafe { core.device.cmd_pipeline_barrier2(self.command, &dependency) };
-            building.count(Metric::OtherBarriers);
-            building.count(Metric::InPassBarriers);
-            self.in_place_owed = false;
+        // SAFETY: the command buffer is inside the pass's subpass, whose render pass object has
+        // the dependency of the subpass on itself with these scopes, by region
+        // (`VUID-vkCmdPipelineBarrier2-None-07889`), or inside its dynamic rendering on a device
+        // that enabled `dynamicRenderingLocalRead` (`-None-09553`), with a memory barrier alone
+        // (`-None-09554`) of framebuffer-space stages (`-None-09556`), by region (`-07891`).
+        unsafe { record_in_pass_barrier(&core.device, self.command) };
+        building.count(Metric::OtherBarriers);
+        building.count(Metric::InPassBarriers);
+    }
+
+    /// How a draw of the bound state, of `topology` and `call` over `instances`
+    /// (`[count, base]`), by stencil bits where `by_bits`, orders the colour reads (`[[color(n)]]`)
+    /// of its overlapping fragments, once its attachment reads are known (`self.in_place`):
+    ///
+    /// - [`FetchOrder::Whole`] for a draw that reads none, draws one primitive or none over its
+    ///   instances, rasterizes nothing (its points hidden, or rasterization disabled), or reads
+    ///   each through a coherent tile image, which orders them;
+    /// - [`FetchOrder::Split`] for a point, line or triangle list, direct or indexed, of at most
+    ///   [`SPLIT_MOST`] primitives over its instances, drawn by no stencil bits, each of whose
+    ///   reads goes in place through an input attachment, which the in-pass barrier orders, and
+    ///   whose functions read nothing the split changes (`crate::render::SplitReads`): no
+    ///   `[[primitive_id]]`, without indices no base vertex, and of several instances no base
+    ///   instance and no binding stepped at a divisor other than 1;
+    /// - [`FetchOrder::Unordered`] for every other.
+    fn fetch_order(
+        &self,
+        topology: vk::PrimitiveTopology,
+        call: Call<'_>,
+        [instances, _]: [u32; 2],
+        by_bits: bool,
+    ) -> FetchOrder {
+        let Some(state) = &self.pipeline else {
+            return FetchOrder::Whole;
+        };
+        let compiled = &state.inner.compiled;
+        let draws = &compiled.draws;
+        let hidden = topology == vk::PrimitiveTopology::POINT_LIST && !compiled.rasterizes_points();
+        if draws.fetched.is_empty() || hidden || compiled.discards() {
+            return FetchOrder::Whole;
         }
-        building.count(Metric::AttachmentInPlaceReads);
+        let in_place = (draws.fetched.iter()).all(|color| self.in_place.colors.contains(color));
+        if in_place && self.core.tile_image_color_read {
+            return FetchOrder::Whole;
+        }
+        let k = match topology {
+            vk::PrimitiveTopology::POINT_LIST => 1,
+            vk::PrimitiveTopology::LINE_LIST => 2,
+            vk::PrimitiveTopology::TRIANGLE_LIST => 3,
+            _ => 0,
+        };
+        let (count, indexed) = match call {
+            Call::Direct { vertex_count, .. } => (Some(vertex_count), false),
+            Call::Indexed { index_count, .. } => (Some(index_count), true),
+            _ => (None, false),
+        };
+        let primitives = count
+            .filter(|_| k > 0)
+            .map(|count| u64::from(count / k) * u64::from(instances));
+        if primitives.is_some_and(|primitives| primitives <= 1) {
+            return FetchOrder::Whole;
+        }
+        let list = primitives.map(|primitives| (k, primitives, indexed));
+        FetchOrder::of(list, instances, draws.split_reads, in_place && !by_bits)
     }
 
     /// The pass writes memory outside its draws, a copy of a texture over a buffer or of a
@@ -3066,38 +3259,43 @@ impl RenderCommandEncoder {
         })
     }
 
-    /// Moves each image of `moves` whole to the feedback layout: the rendering ends, one barrier
-    /// orders every earlier command before every later one and moves them, and the rendering
-    /// begins again with their attachments in that layout. Before the rendering began, the moves
+    /// Makes each move of `moves`: the rendering ends, one barrier orders every earlier command
+    /// before every later one and moves each attachment's level and layers to its layout, and each
+    /// image a move takes whole the rest of it from home to the feedback layout, and the rendering
+    /// begins again with the attachments in their layouts. Before the rendering began, the moves
     /// go before it, but where the pass's load clears a moved image: the rendering begins first,
     /// in the layouts the pass named, so the barrier orders the clear before the reads.
-    fn feedback_moves(&mut self, moves: Vec<Move>) -> Result<(), Error> {
+    fn attachment_moves(&mut self, moves: Vec<Move>) -> Result<(), Error> {
         let looped = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
         // Before its attachments' layouts change below, which the next begin names.
-        if (moves.iter()).any(|m| self.pass.clears(m.moved.image)) {
+        if (moves.iter()).any(|m| self.pass.clears(m.image)) {
             self.rendering();
         }
         let mut images = Vec::new();
         for m in &moves {
-            let Moved {
-                image, whole, home, ..
-            } = m.moved;
-            images.push(layout_barrier(image, m.rendered, m.from, looped));
-            for range in around(whole, m.rendered) {
-                images.push(layout_barrier(image, range, home, looped));
+            images.push(layout_barrier(m.image, m.rendered, m.from, m.to));
+            if let Some(Moved { whole, home, .. }) = m.whole {
+                for range in around(whole, m.rendered) {
+                    images.push(layout_barrier(m.image, range, home, looped));
+                }
             }
         }
         for t in self.pass.colors.iter_mut().flatten() {
-            if (moves.iter()).any(|m| m.moved.hazard == t.texture.hazard_id()) {
-                t.layout = looped;
+            let hazard = t.texture.hazard_id();
+            if let Some(m) =
+                (moves.iter()).find(|m| m.hazard == hazard && m.image == t.attachment.image)
+            {
+                t.layout = m.to;
             }
         }
         // A read declaration that covers an attachment now held out of its home layout.
         let held = (self.pass.held()).any(|attachment| self.declared.reads(attachment));
         self.declared.held |= held;
-        self.moved.extend(moves.into_iter().map(|m| m.moved));
+        self.moved.extend(moves.into_iter().filter_map(|m| m.whole));
         self.push_filled = false;
-        (self.drew, self.owed) = (false, false);
+        // The barrier orders every earlier draw's writes before the next draw's reads, in place
+        // too.
+        (self.drew, self.owed, self.in_place_owed) = (false, false, false);
         self.interrupt(false, |building, core| {
             let command = building.ordered_command()?;
             let memory = [memory_barrier(Reach::Commands)];
@@ -3460,6 +3658,18 @@ impl RenderCommandEncoder {
     /// `drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:` (the shorter forms are
     /// this call with one instance and a base instance of 0): one `vkCmdDraw`. A draw of no
     /// vertices or no instances records nothing.
+    ///
+    /// A draw of a point, line or triangle list of more than one and at most 65,536 primitives
+    /// over its instances whose fragment function reads colour attachments (`[[color(n)]]`), each
+    /// in place through an input attachment, and whose functions read nothing a split changes, is
+    /// one `vkCmdDraw` a primitive of each instance, in Metal's primitive order, with a by-region
+    /// barrier between each two, so each read is ordered after the fragments of the draw's
+    /// earlier primitives at its pixel as Metal orders it
+    /// ([`Metrics::split_draw_primitives`](crate::Metrics::split_draw_primitives)); every other
+    /// draw of such a function of more than one primitive is one `vkCmdDraw`, its overlapping
+    /// fragments' reads unordered
+    /// ([`Metrics::unordered_fetch_draws`](crate::Metrics::unordered_fetch_draws), the README's
+    /// Render encoders). [`draw_indexed_primitives`](Self::draw_indexed_primitives) splits alike.
     ///
     /// The draw pushes its functions' fields (the addresses of their buffer slots plus their
     /// offsets, the resource IDs of their textures and sampler states, and the indices of the
@@ -4321,6 +4531,10 @@ impl RenderCommandEncoder {
         if inputs {
             self.inputs_written()?;
         }
+        // How the draw's overlapping fragments' colour reads are ordered, now that its reads are
+        // known; nothing past here refuses the draw.
+        let instances = [instance_count, base_instance];
+        let order = self.fetch_order(topology, call, instances, bits.is_some());
         // The rendering begins at the encoder's first draw, after what that draw records outside
         // it first.
         self.rendering();
@@ -4579,6 +4793,8 @@ impl RenderCommandEncoder {
                 }
             }
             building.push_draw(core, command, &self.push);
+            // The Vulkan draws a draw split one primitive at a time recorded.
+            let mut split_drawn = 0_u64;
             // A draw by bits: each of its draws after its tests, its reference and, past the
             // first, whose bit is the one the push bytes hold, its bit.
             let bit_draws = bits
@@ -4608,14 +4824,34 @@ impl RenderCommandEncoder {
                         Some((_, buffer, offset, ty)),
                     ) => {
                         device.cmd_bind_index_buffer(command, buffer, offset, ty);
-                        device.cmd_draw_indexed(
-                            command,
-                            index_count,
-                            instance_count,
-                            0,
-                            base_vertex,
-                            base_instance,
-                        );
+                        match order {
+                            FetchOrder::Split(k) => {
+                                split_drawn += split_draws(
+                                    device,
+                                    command,
+                                    (index_count, k),
+                                    [instance_count, base_instance],
+                                    |first, instance| {
+                                        device.cmd_draw_indexed(
+                                            command,
+                                            k,
+                                            1,
+                                            first,
+                                            base_vertex,
+                                            instance,
+                                        )
+                                    },
+                                )
+                            }
+                            _ => device.cmd_draw_indexed(
+                                command,
+                                index_count,
+                                instance_count,
+                                0,
+                                base_vertex,
+                                base_instance,
+                            ),
+                        }
                     }
                     (
                         Call::Direct {
@@ -4623,13 +4859,26 @@ impl RenderCommandEncoder {
                             vertex_count,
                         },
                         _,
-                    ) => device.cmd_draw(
-                        command,
-                        vertex_count,
-                        instance_count,
-                        vertex_start,
-                        base_instance,
-                    ),
+                    ) => match order {
+                        FetchOrder::Split(k) => {
+                            split_drawn += split_draws(
+                                device,
+                                command,
+                                (vertex_count, k),
+                                [instance_count, base_instance],
+                                |first, instance| {
+                                    device.cmd_draw(command, k, 1, vertex_start + first, instance)
+                                },
+                            )
+                        }
+                        _ => device.cmd_draw(
+                            command,
+                            vertex_count,
+                            instance_count,
+                            vertex_start,
+                            base_instance,
+                        ),
+                    },
                     (
                         Call::Patches {
                             patch_start,
@@ -4751,6 +5000,16 @@ impl RenderCommandEncoder {
                     }
                     (Call::Indexed { .. }, None) => {}
                 }
+            }
+            match order {
+                FetchOrder::Split(_) => {
+                    let between = split_drawn.saturating_sub(1);
+                    building.count_by(Metric::SplitDrawPrimitives, split_drawn);
+                    building.count_by(Metric::InPassBarriers, between);
+                    building.count_by(Metric::OtherBarriers, between);
+                }
+                FetchOrder::Unordered => building.count(Metric::UnorderedFetchDraws),
+                FetchOrder::Whole => {}
             }
         }
         // An execution holds its records, layout and region until the command buffer retires,
@@ -5017,7 +5276,30 @@ impl RenderCommandEncoder {
     /// Err: [`Gap::Draw`] of [`DrawKind::AttachmentRead`] for a read the device cannot make, and of
     /// [`DrawKind::FetchedAttachment`] for a colour attachment the fragment function cannot read
     /// through its texture.
+    ///
+    /// With local reads (`Pass::local_reads`), a colour read in place moves its attachment to the
+    /// rendering local read layout, and one read through the loop after that moves it back to the
+    /// feedback layout. An image a draw would read both in place and through the loop at once,
+    /// in two layouts, it reads through the loop alone.
     fn attachment_reads(&self, draws: &Draws) -> Result<AttachmentReads, Error> {
+        let found = self.reads_of(draws, &[])?;
+        if !self.pass.local_reads {
+            return Ok(found);
+        }
+        let in_place = (found.in_place.slots.iter().map(|&(_, color)| color))
+            .chain(found.in_place.colors.iter().copied())
+            .filter_map(|color| self.pass.colors.get(color as usize)?.as_ref())
+            .map(|t| t.texture.hazard_id());
+        let both: Vec<u32> = in_place.filter(|h| found.looped.contains(h)).collect();
+        match both.is_empty() {
+            true => Ok(found),
+            false => self.reads_of(draws, &both),
+        }
+    }
+
+    /// [`attachment_reads`](Self::attachment_reads), none of whose reads of the images of the
+    /// hazard ids `looped` goes in place.
+    fn reads_of(&self, draws: &Draws, looped: &[u32]) -> Result<AttachmentReads, Error> {
         let drawn = self.drawn(draws);
         let tables = &self.tables;
         let mut found = AttachmentReads {
@@ -5026,6 +5308,7 @@ impl RenderCommandEncoder {
             shadow_reads: Vec::new(),
             shadow_slots: Vec::new(),
             in_place: InPlace::default(),
+            looped: Vec::new(),
         };
         for &(table, slot, access) in &draws.textures {
             let Some(texture) = tables[table].texture(slot) else {
@@ -5056,13 +5339,16 @@ impl RenderCommandEncoder {
             };
             let a = &target.attachment;
             let reaches = texture.reaches(a.level, a.layer, a.layers);
-            let moved = (self.moved.iter()).any(|m| m.hazard == hazard)
-                || (found.moves.iter()).any(|m| m.moved.hazard == hazard);
+            let moved = self.moved_whole(&found, hazard);
             if !reaches && !moved {
                 continue;
             }
-            if let Some(color) = self.in_place_color(draws, (table, slot, access), texture) {
+            let in_place = (!looped.contains(&hazard))
+                .then(|| self.in_place_color(draws, (table, slot, access), texture))
+                .flatten();
+            if let Some(color) = in_place {
                 found.in_place.slots.push((slot, color));
+                self.local_move(&mut found, target);
                 continue;
             }
             let readable = texture.attachment_reads()
@@ -5096,17 +5382,11 @@ impl RenderCommandEncoder {
                 continue;
             }
             found.reads |= reaches;
-            if !moved {
-                found.moves.push(Move {
-                    moved: Moved {
-                        hazard,
-                        image: a.image,
-                        whole: texture.whole(),
-                        home: a.home,
-                    },
-                    rendered: target.range(),
-                    from: target.layout,
-                });
+            if reaches {
+                found.looped.push(hazard);
+            }
+            if !moved || (reaches && target.layout == LOCAL_READ) {
+                self.loop_move(&mut found, target, texture.whole(), moved);
             }
         }
         // Each colour attachment the fragment function reads (`[[color(n)]]`), through its
@@ -5136,7 +5416,10 @@ impl RenderCommandEncoder {
             // pass renders itself, not through a stand-in, of one plane, is read so through its
             // tile image, which needs no usage and no layout of its image.
             let held = target.texture.emulation();
-            let in_place_pass = (self.own_inputs() && crate::render_pass::own_input(target))
+            let hazard = target.texture.hazard_id();
+            let in_place_pass = (self.own_inputs()
+                && crate::render_pass::own_input(target)
+                && !looped.contains(&hazard))
                 || (self.core.tile_image_color_read
                     && target.stand_in.is_none()
                     && target.attachment.aspects == vk::ImageAspectFlags::COLOR
@@ -5146,11 +5429,11 @@ impl RenderCommandEncoder {
                 && matches!(held, FormatEmulation::Direct | FormatEmulation::AlphaInRed)
             {
                 found.in_place.colors.push(color);
+                self.local_move(&mut found, target);
                 continue;
             }
             let texture = &target.texture;
             let a = &target.attachment;
-            let hazard = texture.hazard_id();
             let planes = (self.pass.planes.iter())
                 .filter(|p| p.texture.hazard_id() == hazard)
                 .count();
@@ -5194,22 +5477,72 @@ impl RenderCommandEncoder {
                 continue;
             }
             found.reads = true;
-            let moved = (self.moved.iter()).any(|m| m.hazard == hazard)
-                || (found.moves.iter()).any(|m| m.moved.hazard == hazard);
-            if !moved {
-                found.moves.push(Move {
-                    moved: Moved {
-                        hazard,
-                        image: a.image,
-                        whole: texture.whole(),
-                        home: a.home,
-                    },
-                    rendered: target.range(),
-                    from: target.layout,
-                });
+            found.looped.push(hazard);
+            let moved = self.moved_whole(&found, hazard);
+            if !moved || target.layout == LOCAL_READ {
+                self.loop_move(&mut found, target, texture.whole(), moved);
             }
         }
         Ok(found)
+    }
+
+    /// Whether the pass moved the image of `hazard` whole to the feedback layout, or a move of
+    /// `found` does.
+    fn moved_whole(&self, found: &AttachmentReads, hazard: u32) -> bool {
+        (self.moved.iter()).any(|m| m.hazard == hazard)
+            || (found.moves.iter()).any(|m| m.whole.as_ref().is_some_and(|w| w.hazard == hazard))
+    }
+
+    /// A read of `target` through the feedback loop: its attachment's level and layers move from
+    /// the layout the pass renders it in to the feedback layout, and, where the pass has not
+    /// (`moved`), the rest of its image, `whole`, from home; one move an image a draw.
+    fn loop_move(
+        &self,
+        found: &mut AttachmentReads,
+        target: &Target,
+        whole: vk::ImageSubresourceRange,
+        moved: bool,
+    ) {
+        let a = &target.attachment;
+        let looped = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
+        if (found.moves.iter()).any(|m| m.image == a.image && m.to == looped) {
+            return;
+        }
+        let hazard = target.texture.hazard_id();
+        found.moves.push(Move {
+            hazard,
+            image: a.image,
+            rendered: target.range(),
+            from: target.layout,
+            to: looped,
+            whole: (!moved).then(|| Moved {
+                hazard,
+                image: a.image,
+                whole,
+                rendered: target.range(),
+                home: a.home,
+            }),
+        });
+    }
+
+    /// A read of `target` in place with local reads (`Pass::local_reads`): its attachment's level
+    /// and layers move to the rendering local read layout where they are not in it; one move an
+    /// image a draw. Without local reads, a pass renders its own inputs in the general layout
+    /// (`crate::render_pass`) and moves nothing.
+    fn local_move(&self, found: &mut AttachmentReads, target: &Target) {
+        let a = &target.attachment;
+        let moving = (found.moves.iter()).any(|m| m.image == a.image && m.to == LOCAL_READ);
+        if !self.pass.local_reads || target.layout == LOCAL_READ || moving {
+            return;
+        }
+        found.moves.push(Move {
+            hazard: target.texture.hazard_id(),
+            image: a.image,
+            rendered: target.range(),
+            from: target.layout,
+            to: LOCAL_READ,
+            whole: None,
+        });
     }
 
     /// The colour of the pass a texture slot of `draws` reads in place, on a device without the
@@ -5285,7 +5618,7 @@ impl RenderCommandEncoder {
         match reads {
             Some(found) => {
                 if !found.moves.is_empty() {
-                    self.feedback_moves(found.moves)?;
+                    self.attachment_moves(found.moves)?;
                 } else if found.reads && self.owed {
                     self.ordered()?;
                 }
@@ -5769,14 +6102,28 @@ impl RenderCommandEncoder {
         let later = [memory_barrier(Reach::Commands)];
         let looped = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
         let moved = &self.moved;
+        // An image the pass moved whole goes home from the feedback layout but its attachment's
+        // level and layers, which go home from the layout the pass renders them in (the rendering
+        // local read layout, where a draw read them in place after the move: `local_move`).
+        let local = |m: &Moved| {
+            (self.pass.colors.iter().flatten())
+                .any(|t| t.attachment.image == m.image && t.layout == LOCAL_READ)
+        };
         let mut back: Vec<vk::ImageMemoryBarrier2> = (self.pass.targets())
-            .filter(|t| t.moves() && !moved.iter().any(|m| m.hazard == t.texture.hazard_id()))
+            .filter(|t| {
+                t.moves()
+                    && (t.layout == LOCAL_READ
+                        || !moved.iter().any(|m| m.hazard == t.texture.hazard_id()))
+            })
             .map(|t| t.barrier(t.layout, t.attachment.home))
-            .chain(
-                moved
-                    .iter()
-                    .map(|m| layout_barrier(m.image, m.whole, looped, m.home)),
-            )
+            .chain(moved.iter().flat_map(|m| {
+                match local(m) {
+                    false => vec![layout_barrier(m.image, m.whole, looped, m.home)],
+                    true => (around(m.whole, m.rendered).into_iter())
+                        .map(|range| layout_barrier(m.image, range, looped, m.home))
+                        .collect(),
+                }
+            }))
             .collect();
         if self.pass.resolving {
             back.extend(

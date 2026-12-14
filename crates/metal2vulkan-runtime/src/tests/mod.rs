@@ -64,6 +64,7 @@ mod fault;
 mod feature_enables;
 mod fence;
 mod fetch;
+mod fetch_order;
 mod filter_nest;
 mod first_use_sites;
 mod flat_center;

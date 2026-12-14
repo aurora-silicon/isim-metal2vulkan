@@ -23,6 +23,7 @@ mod on_device {
         descriptor, examples, floats, library, pass, read, readable, run, state, Buffers, SIDE,
     };
     use crate::tests::labels::Label;
+    use crate::texture::TextureObject;
     use crate::{
         ColorAttachmentDescriptor, FunctionDescriptor, HostBytes, IndexClass, PixelFormat,
         PrimitiveType, Region, RenderCommandEncoder, RenderPipelineDescriptor, Resource,
@@ -157,7 +158,10 @@ mod on_device {
                     "held-loop-reads: {name} {case}: unslotted attachment reads {unslotted}, loop \
                      reads {loop_reads}, shadow copies {copies}"
                 );
-                let want = u64::from(through_slot && looped);
+                // A read through the slot goes in place where the target takes the input usage
+                // on a device with local reads.
+                let in_place = device.core().local_read && color.takes_input();
+                let want = u64::from(through_slot && looped && !in_place);
                 assert_eq!(loop_reads, want, "{name} {case}: the pass's loop reads");
                 let want = u64::from(case != "control");
                 assert_eq!(

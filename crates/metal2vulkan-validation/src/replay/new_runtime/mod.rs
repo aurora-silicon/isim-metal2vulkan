@@ -3590,6 +3590,8 @@ impl Backend for NewRuntime {
                 metrics.attachment_in_place_reads,
             ),
             ("in_pass_barriers", metrics.in_pass_barriers),
+            ("split_draw_primitives", metrics.split_draw_primitives),
+            ("unordered_fetch_draws", metrics.unordered_fetch_draws),
             (
                 "unslotted_attachment_reads",
                 metrics.unslotted_attachment_reads,

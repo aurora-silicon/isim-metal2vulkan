@@ -124,12 +124,12 @@ mod on_device {
             };
             assert_eq!(
                 in_place == 2,
-                !looped && texture.takes_input(),
+                device.core().reads_inputs() && texture.takes_input(),
                 "{name}: a device without the loop reads in place where the image takes the input \
                  usage, else through the shadow"
             );
             assert_eq!(
-                view.looped(),
+                view.looped() && in_place == 0,
                 loop_reads == 2,
                 "{name}: the view's form, its draws'"
             );

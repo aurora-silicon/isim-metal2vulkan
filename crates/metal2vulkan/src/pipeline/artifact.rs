@@ -1717,7 +1717,11 @@ pub enum PrecisionNote {
     /// orders them in primitive order: a fetch may read the texel from before its draw, so
     /// overlapping read-modify-writes of one draw may leave one application. Exact for a draw
     /// whose primitives do not overlap at a pixel (one fullscreen triangle, a rectangle of two
-    /// triangles, disjoint quads). A raster order group on the color input, or on a color output
+    /// triangles, disjoint quads). A consumer may draw a list one primitive at a time with the
+    /// barrier between draws between each two, which orders them as Metal does, where the function
+    /// sees no difference ([`GraphicsState::reads_primitive_id`](crate::pipeline::GraphicsState::reads_primitive_id),
+    /// `reads_base_vertex` and `reads_base_instance`): the runtime does so where every such read
+    /// goes in place through an input attachment. A raster order group on the color input, or on a color output
     /// of an attachment the function reads, takes the same form there, without an interlock.
     ///
     /// Validation derives no tolerance from it: a difference stays a mismatch for review.

@@ -150,6 +150,98 @@ const _: () = {
     assert!(offset_of!(Maintenance8Features, maintenance8) == 16);
 };
 
+/// `VkPhysicalDeviceVulkan14Properties`, which ash 0.38 does not declare, laid out as the
+/// registry defines it: read from a device of Vulkan 1.4 or later, a physical-device query its
+/// own version allows, for `dynamicRenderingLocalReadMultisampledAttachments`
+/// ([`Queried::local_read_multisampled`]). Its layout lists are not read: their pointers stay
+/// null, so the device writes their counts alone.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct Vulkan14Properties {
+    s_type: vk::StructureType,
+    p_next: *mut std::ffi::c_void,
+    line_sub_pixel_precision_bits: u32,
+    max_vertex_attrib_divisor: u32,
+    supports_non_zero_first_instance: vk::Bool32,
+    max_push_descriptors: u32,
+    dynamic_rendering_local_read_depth_stencil_attachments: vk::Bool32,
+    dynamic_rendering_local_read_multisampled_attachments: vk::Bool32,
+    early_fragment_multisample_coverage_after_sample_counting: vk::Bool32,
+    early_fragment_sample_mask_test_before_sample_counting: vk::Bool32,
+    depth_stencil_swizzle_one_support: vk::Bool32,
+    polygon_mode_point_size: vk::Bool32,
+    non_strict_single_pixel_wide_lines_use_parallelogram: vk::Bool32,
+    non_strict_wide_lines_use_parallelogram: vk::Bool32,
+    block_texel_view_compatible_multiple_layers: vk::Bool32,
+    max_combined_image_sampler_descriptor_count: u32,
+    fragment_shading_rate_clamp_combiner_inputs: vk::Bool32,
+    default_robustness_storage_buffers: i32,
+    default_robustness_uniform_buffers: i32,
+    default_robustness_vertex_inputs: i32,
+    default_robustness_images: i32,
+    copy_src_layout_count: u32,
+    p_copy_src_layouts: *mut vk::ImageLayout,
+    copy_dst_layout_count: u32,
+    p_copy_dst_layouts: *mut vk::ImageLayout,
+    optimal_tiling_layout_uuid: [u8; vk::UUID_SIZE],
+    identical_memory_type_requirements: vk::Bool32,
+}
+
+// SAFETY: it starts with `sType` and `pNext`, as the chain requires, and the registry lists it in
+// `VkPhysicalDeviceProperties2`'s `structextends`.
+unsafe impl vk::ExtendsPhysicalDeviceProperties2 for Vulkan14Properties {}
+
+impl Default for Vulkan14Properties {
+    fn default() -> Vulkan14Properties {
+        Vulkan14Properties {
+            // `VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_PROPERTIES`.
+            s_type: vk::StructureType::from_raw(56),
+            p_next: std::ptr::null_mut(),
+            line_sub_pixel_precision_bits: 0,
+            max_vertex_attrib_divisor: 0,
+            supports_non_zero_first_instance: vk::FALSE,
+            max_push_descriptors: 0,
+            dynamic_rendering_local_read_depth_stencil_attachments: vk::FALSE,
+            dynamic_rendering_local_read_multisampled_attachments: vk::FALSE,
+            early_fragment_multisample_coverage_after_sample_counting: vk::FALSE,
+            early_fragment_sample_mask_test_before_sample_counting: vk::FALSE,
+            depth_stencil_swizzle_one_support: vk::FALSE,
+            polygon_mode_point_size: vk::FALSE,
+            non_strict_single_pixel_wide_lines_use_parallelogram: vk::FALSE,
+            non_strict_wide_lines_use_parallelogram: vk::FALSE,
+            block_texel_view_compatible_multiple_layers: vk::FALSE,
+            max_combined_image_sampler_descriptor_count: 0,
+            fragment_shading_rate_clamp_combiner_inputs: vk::FALSE,
+            default_robustness_storage_buffers: 0,
+            default_robustness_uniform_buffers: 0,
+            default_robustness_vertex_inputs: 0,
+            default_robustness_images: 0,
+            copy_src_layout_count: 0,
+            p_copy_src_layouts: std::ptr::null_mut(),
+            copy_dst_layout_count: 0,
+            p_copy_dst_layouts: std::ptr::null_mut(),
+            optimal_tiling_layout_uuid: [0; vk::UUID_SIZE],
+            identical_memory_type_requirements: vk::FALSE,
+        }
+    }
+}
+
+/// As for [`Maintenance8Features`]: the registry's C layout on a 64-bit target.
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    use std::mem::{offset_of, size_of};
+    assert!(size_of::<Vulkan14Properties>() == 144);
+    assert!(
+        offset_of!(
+            Vulkan14Properties,
+            dynamic_rendering_local_read_multisampled_attachments
+        ) == 36
+    );
+    assert!(offset_of!(Vulkan14Properties, p_copy_src_layouts) == 96);
+    assert!(offset_of!(Vulkan14Properties, optimal_tiling_layout_uuid) == 120);
+    assert!(offset_of!(Vulkan14Properties, identical_memory_type_requirements) == 136);
+};
+
 /// The device extension of the attachment feedback loop (`VK_EXT_attachment_feedback_loop_layout`),
 /// through which a draw reads, through a texture, an attachment its own pass renders (Metal's
 /// texture read of a render target): its layout, its image usage and its pipeline flag, which every
@@ -172,6 +264,19 @@ pub const ATTACHMENT_READ_EXTENSIONS: &[&CStr] = &[ash::ext::attachment_feedback
 /// `shaderTileImageReadFromHelperInvocation` is false (`PrecisionNote::UndefinedFetchInHelpers`,
 /// on every such read).
 pub const TILE_IMAGE_EXTENSIONS: &[&CStr] = &[ash::ext::shader_tile_image::NAME];
+
+/// The device extension of local reads (`VK_KHR_dynamic_rendering_local_read`), through which a
+/// fragment function's `[[color(n)]]` read reads a colour attachment at its own pixel as an input
+/// attachment inside a dynamic rendering, in the rendering local read layout, ordered after the
+/// fragments of earlier draws, and of earlier primitives of its draw where the runtime draws it
+/// one primitive at a time, by one barrier inside the rendering, by region. Device creation
+/// enables it, with its feature (`dynamicRenderingLocalRead`), where the device has the attachment
+/// feedback loop (`Capabilities::feedback_loop`) and no coherent tile-image reads
+/// (`Capabilities::tile_image_color_read`), lists it and reports that feature, and not otherwise
+/// (`Capabilities::local_read`). A device with the loop without it reads such a colour through the
+/// loop, the rendering ended, one barrier recorded and the rendering begun again before each
+/// fetching draw after an earlier draw of the pass.
+pub const LOCAL_READ_EXTENSIONS: &[&CStr] = &[ash::khr::dynamic_rendering_local_read::NAME];
 
 /// The device extension of a sampler's border colour through a view's component mapping
 /// (`VK_EXT_border_color_swizzle`), after `VK_EXT_custom_border_color`, which it requires and of
@@ -285,6 +390,8 @@ pub(crate) fn shader_extension(name: &CStr) -> Option<VkExtension> {
         Some(VkExtension::ExtMeshShader)
     } else if name == ash::ext::shader_tile_image::NAME {
         Some(VkExtension::ExtShaderTileImage)
+    } else if name == ash::khr::dynamic_rendering_local_read::NAME {
+        Some(VkExtension::KhrDynamicRenderingLocalRead)
     } else {
         None
     }
@@ -502,6 +609,10 @@ pub struct Features {
     /// `shaderTileImageColorReadAccess` enabled where
     /// [`Capabilities::tile_image_color_read`] holds; none of its other features.
     pub tile_image: vk::PhysicalDeviceShaderTileImageFeaturesEXT<'static>,
+    /// `VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR`, of
+    /// `VK_KHR_dynamic_rendering_local_read` ([`LOCAL_READ_EXTENSIONS`]): read where the device
+    /// lists it, and `dynamicRenderingLocalRead` enabled where [`Capabilities::local_read`] holds.
+    pub local_read: vk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR<'static>,
 }
 
 /// One feature: the Vulkan structure that reports it, its member as ash spells it, the member, and
@@ -585,6 +696,9 @@ macro_rules! feature {
     };
     (@structure tile_image) => {
         "VkPhysicalDeviceShaderTileImageFeaturesEXT"
+    };
+    (@structure local_read) => {
+        "VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR"
     };
     (@translator) => {
         None
@@ -882,6 +996,12 @@ pub(crate) const TILE_IMAGE: &[Feature] = &[feature!(
     tile_image.shader_tile_image_color_read_access => ShaderTileImageColorReadAccess
 )];
 
+/// The feature of local reads ([`LOCAL_READ_EXTENSIONS`]): enabled where the device lists the
+/// extension and reports it, on a device with the feedback loop and without coherent tile-image
+/// reads ([`Capabilities::local_read`]).
+pub(crate) const LOCAL_READS: &[Feature] =
+    &[feature!(local_read.dynamic_rendering_local_read => DynamicRenderingLocalRead)];
+
 /// The features of `VK_EXT_border_color_swizzle` ([`BORDER_SWIZZLE_EXTENSIONS`]): enabled together
 /// where the device lists the extensions and reports `borderColorSwizzleFromImage` (Vulkan requires
 /// `borderColorSwizzle` of a device that lists it), and neither otherwise. No answer chooses a
@@ -979,6 +1099,7 @@ pub(crate) const ENABLED: &[&[Feature]] = &[
     INDIRECT_COMMAND_FEATURES,
     MESH_STAGES,
     TILE_IMAGE,
+    LOCAL_READS,
 ];
 
 /// Each feature of a table device creation enables ([`ENABLED`]) that the translator names, with
@@ -998,6 +1119,7 @@ pub(crate) fn creation_extensions() -> impl Iterator<Item = &'static CStr> {
         .chain(INDIRECT_COMMANDS)
         .chain(MESH_EXTENSIONS)
         .chain(TILE_IMAGE_EXTENSIONS)
+        .chain(LOCAL_READ_EXTENSIONS)
         .copied()
 }
 
@@ -1068,6 +1190,11 @@ pub(crate) struct Queried {
     /// `VkPhysicalDeviceShaderTileImagePropertiesEXT`, read where the device lists
     /// `VK_EXT_shader_tile_image`.
     pub(crate) tile_image: vk::PhysicalDeviceShaderTileImagePropertiesEXT<'static>,
+    /// Whether a local read may read a multisampled colour attachment: on a device of Vulkan 1.4
+    /// or later, its `dynamicRenderingLocalReadMultisampledAttachments`; on one of Vulkan 1.3,
+    /// whose `VK_KHR_dynamic_rendering_local_read` has no such property, true, as the extension
+    /// reads every attachment it reads.
+    pub(crate) local_read_multisampled: bool,
 }
 
 /// No Metal counterpart: one item of the floor that a device lacks.
@@ -1228,14 +1355,31 @@ pub struct Capabilities {
     /// the rendering ended, one barrier recorded and the rendering begun again before each
     /// fetching draw after an earlier draw of the pass.
     pub tile_image_color_read: bool,
+    /// [`feedback_loop`](Self::feedback_loop) holds,
+    /// [`tile_image_color_read`](Self::tile_image_color_read) does not, and the device lists
+    /// [`LOCAL_READ_EXTENSIONS`] and reports `dynamicRenderingLocalRead`: a fragment function's
+    /// `[[color(n)]]` read of a colour attachment below 4 whose image takes the input attachment
+    /// usage, in a pass each of whose colour attachments below 4 does, reads it as an input
+    /// attachment inside the dynamic rendering, in the rendering local read layout, ordered after
+    /// earlier draws by one barrier inside the rendering, by region, and a list draw that reads
+    /// one is drawn one primitive at a time with that barrier between them (the README's Render
+    /// encoders). Where it does not hold, such a read goes through the feedback loop, the
+    /// rendering ended, one barrier recorded and the rendering begun again before each fetching
+    /// draw after an earlier draw of the pass.
+    pub local_read: bool,
+    /// [`local_read`](Self::local_read) holds in a multisampled pass too: the device's
+    /// `dynamicRenderingLocalReadMultisampledAttachments` on Vulkan 1.4, or true on a device of
+    /// Vulkan 1.3, whose extension reads every attachment. Where it does not, a multisampled pass
+    /// reads its colours through the feedback loop.
+    pub local_read_multisampled: bool,
     /// The features device creation enables: every one the floor requires, each of the optional,
     /// step-rate, min-LOD, fill-mode, alpha-to-one, quad-control, pixel-interlock, linear-attachment
     /// and fault-report ones the device reports, the attachment-read ones where
     /// [`feedback_loop`](Self::feedback_loop) holds, the border-swizzle ones where the device reports
     /// both, the barycentric one where the device lists its extension and reports it, the
-    /// mesh stages' three where the device lists `VK_EXT_mesh_shader` and reports all three, and
+    /// mesh stages' three where the device lists `VK_EXT_mesh_shader` and reports all three,
     /// the tile image's colour read where [`tile_image_color_read`](Self::tile_image_color_read)
-    /// holds.
+    /// holds, and `dynamicRenderingLocalRead` where [`local_read`](Self::local_read) holds.
     pub features: Features,
     /// The device extensions device creation enables: [`DEVICE_EXTENSIONS`], then each of
     /// [`OPTIONAL_EXTENSIONS`] the device lists, then [`ATTACHMENT_READ_EXTENSIONS`] where
@@ -1246,7 +1390,8 @@ pub struct Capabilities {
     /// ([`indirect_commands`](Self::indirect_commands)), then [`MESH_EXTENSIONS`] where the device
     /// lists it and reports its three features (`taskShader`, `meshShader` and
     /// `multiDrawIndirect`), then [`TILE_IMAGE_EXTENSIONS`] where
-    /// [`tile_image_color_read`](Self::tile_image_color_read) holds.
+    /// [`tile_image_color_read`](Self::tile_image_color_read) holds, then
+    /// [`LOCAL_READ_EXTENSIONS`] where [`local_read`](Self::local_read) holds.
     pub extensions: Vec<&'static CStr>,
     /// The first queue family with graphics and compute, whose timestamps the floor checked.
     pub queue_family: u32,
@@ -1282,6 +1427,9 @@ impl std::fmt::Debug for Capabilities {
             .field("texel_offset_operand", &self.texel_offset_operand)
             .field("attachment_reads", &self.attachment_reads)
             .field("feedback_loop", &self.feedback_loop)
+            .field("tile_image_color_read", &self.tile_image_color_read)
+            .field("local_read", &self.local_read)
+            .field("local_read_multisampled", &self.local_read_multisampled)
             .field("extensions", &self.extensions)
             .field("queue_family", &self.queue_family)
             .field("indirect_commands", &self.indirect_commands)
@@ -1354,6 +1502,7 @@ unsafe fn query(
             time_domains: Default::default(),
             generated_commands: crate::dgc::DgcProperties::default(),
             tile_image: vk::PhysicalDeviceShaderTileImagePropertiesEXT::default(),
+            local_read_multisampled: false,
         };
         if version < VERSION {
             return queried;
@@ -1378,11 +1527,18 @@ unsafe fn query(
         if tile_image_listed {
             properties = properties.push_next(&mut queried.tile_image);
         }
+        let mut vulkan14 = Vulkan14Properties::default();
+        let vulkan14_read = version >= vk::make_api_version(0, 1, 4, 0);
+        if vulkan14_read {
+            properties = properties.push_next(&mut vulkan14);
+        }
         instance.get_physical_device_properties2(physical, &mut properties);
         queried.limits = properties.properties.limits;
         queried.vulkan12.p_next = std::ptr::null_mut();
         queried.generated_commands.p_next = std::ptr::null_mut();
         queried.tile_image.p_next = std::ptr::null_mut();
+        queried.local_read_multisampled = !vulkan14_read
+            || vulkan14.dynamic_rendering_local_read_multisampled_attachments == vk::TRUE;
         // An extension's feature structure may be read only from a device that lists the
         // extension; on another, its features stay false.
         let listed = |extension: &CStr| {
@@ -1411,6 +1567,7 @@ unsafe fn query(
         let pipeline_robustness_listed = listed(ash::ext::pipeline_robustness::NAME);
         let extended_dynamic_state_listed = listed(ash::ext::extended_dynamic_state::NAME);
         let mesh_listed = listed(ash::ext::mesh_shader::NAME);
+        let local_read_listed = listed(ash::khr::dynamic_rendering_local_read::NAME);
 
         let Features {
             core,
@@ -1437,6 +1594,7 @@ unsafe fn query(
             extended_dynamic_state,
             mesh,
             tile_image,
+            local_read,
         } = &mut queried.features;
         let mut features = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut *vulkan11)
@@ -1502,6 +1660,9 @@ unsafe fn query(
         if tile_image_listed {
             features = features.push_next(&mut *tile_image);
         }
+        if local_read_listed {
+            features = features.push_next(&mut *local_read);
+        }
         instance.get_physical_device_features2(physical, &mut features);
         *core = features.features;
         vulkan11.p_next = std::ptr::null_mut();
@@ -1527,6 +1688,7 @@ unsafe fn query(
         extended_dynamic_state.p_next = std::ptr::null_mut();
         mesh.p_next = std::ptr::null_mut();
         tile_image.p_next = std::ptr::null_mut();
+        local_read.p_next = std::ptr::null_mut();
 
         queried.families = instance.get_physical_device_queue_family_properties(physical);
         queried.memory = instance.get_physical_device_memory_properties(physical);
@@ -1649,6 +1811,16 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
             *(feature.field)(&mut features) = vk::TRUE;
         }
     }
+    // A device that reads colours through tile images, coherent, takes no second in-place form.
+    let local_read = feedback_loop
+        && !tile_image_color_read
+        && LOCAL_READ_EXTENSIONS.iter().all(|&name| listed(name))
+        && (LOCAL_READS.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
+    if local_read {
+        for feature in LOCAL_READS {
+            *(feature.field)(&mut features) = vk::TRUE;
+        }
+    }
     let border_swizzle = BORDER_SWIZZLE_EXTENSIONS.iter().all(|&name| listed(name))
         && (BORDER_SWIZZLE.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
     if border_swizzle {
@@ -1710,6 +1882,8 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
         attachment_reads,
         feedback_loop,
         tile_image_color_read,
+        local_read,
+        local_read_multisampled: local_read && device.local_read_multisampled,
         features,
         extensions: DEVICE_EXTENSIONS
             .iter()
@@ -1732,6 +1906,7 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
                     .iter()
                     .filter(|_| tile_image_color_read),
             )
+            .chain(LOCAL_READ_EXTENSIONS.iter().filter(|_| local_read))
             .copied()
             .chain(
                 CALIBRATED_TIMESTAMP_EXTENSIONS
@@ -1749,6 +1924,41 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
         indirect_commands,
         constant_views: kernel_buffers_fit(device, 2 * KERNEL_BUFFER_BINDINGS),
     })
+}
+
+/// For the device tests: `capabilities` as a device without local reads would answer
+/// (`without_local_read`), or without the attachment feedback loop and the forms that take it
+/// (`without_loop`): those forms' extensions and features not enabled.
+#[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+pub(crate) fn viewed(
+    mut capabilities: Capabilities,
+    without_local_read: bool,
+    without_loop: bool,
+) -> Capabilities {
+    let mut off = |extensions: &[&CStr], features: &[Feature]| {
+        capabilities
+            .extensions
+            .retain(|name| !extensions.contains(name));
+        for feature in features {
+            *(feature.field)(&mut capabilities.features) = vk::FALSE;
+        }
+    };
+    if without_local_read || without_loop {
+        off(LOCAL_READ_EXTENSIONS, LOCAL_READS);
+        (
+            capabilities.local_read,
+            capabilities.local_read_multisampled,
+        ) = (false, false);
+    }
+    if without_loop {
+        off(TILE_IMAGE_EXTENSIONS, TILE_IMAGE);
+        off(ATTACHMENT_READ_EXTENSIONS, ATTACHMENT_READS);
+        (
+            capabilities.tile_image_color_read,
+            capabilities.feedback_loop,
+        ) = (false, false);
+    }
+    capabilities
 }
 
 /// The indirect commands' limits ([`INDIRECT_COMMANDS`]), their features set in `features`, where

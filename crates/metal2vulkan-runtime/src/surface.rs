@@ -336,11 +336,12 @@ pub(crate) struct PlanePlan {
     /// attachment feedback loop: its image takes the feedback usage where the handle's query
     /// offers it with the rest ([`Query::plane`]), else a draw reads it through its shadow.
     pub(crate) looped: bool,
-    /// A pass renders the plane on a device without the attachment feedback loop: its image takes
-    /// the input attachment usage where the handle's query offers it with the rest and its
-    /// tiling's features hold the colour attachment ([`Query::plane`]), so a render pass object's
-    /// subpass of the own inputs form takes it as its own input attachment (`crate::render_pass`);
-    /// else a pass that attaches it takes the no inputs form.
+    /// A pass renders the plane on a device that reads colours as input attachments (without the
+    /// attachment feedback loop, or with local reads, where the plane does not read through the
+    /// loop): its image takes the input attachment usage where the handle's query offers it with
+    /// the rest and its tiling's features hold the colour attachment ([`Query::plane`]), so a pass
+    /// reads it as its own input attachment (`crate::render_pass`); else a pass that attaches it
+    /// takes the no inputs form.
     pub(crate) inputs: bool,
     pub(crate) view_formats: Vec<vk::Format>,
     pub(crate) texel: u64,

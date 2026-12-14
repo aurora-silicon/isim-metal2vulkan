@@ -190,7 +190,9 @@ fn a_portability_device_gives_the_translator_each_portability_feature_it_states(
 /// reports every feature of creation's tables, lists every extension creation may enable and has
 /// the descriptor room of the attachment reads and of set 0's kernel storage buffers: it holds
 /// nothing creation never enables, and leaves out nothing creation enables that the translator
-/// names.
+/// names. Coherent tile-image reads and local reads exclude each other, so such a device takes
+/// the first, and the same device whose tile image reads are not accelerated the second: the set
+/// is what the two together enable.
 #[test]
 fn the_enable_set_is_what_creation_enables_on_a_device_with_everything() {
     let mut device = at_the_floor();
@@ -211,7 +213,15 @@ fn the_enable_set_is_what_creation_enables_on_a_device_with_everything() {
     descriptors.max_update_after_bind_descriptors_in_all_pools = images + SAMPLER_DESCRIPTORS;
     let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
     assert!(capabilities.feedback_loop, "the attachment reads' room");
-    assert_eq!(shader_enables(&capabilities), enable_set());
+    assert!(capabilities.tile_image_color_read && !capabilities.local_read);
+    let mut enables = shader_enables(&capabilities);
+    (device.tile_image).shader_tile_image_coherent_read_accelerated = vk::FALSE;
+    let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+    assert!(!capabilities.tile_image_color_read && capabilities.local_read);
+    let local = shader_enables(&capabilities);
+    enables.features.extend(local.features);
+    enables.extensions.extend(local.extensions);
+    assert_eq!(enables, enable_set());
 }
 
 /// Each extension device creation may enable reaches the translator's description where the

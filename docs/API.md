@@ -2162,8 +2162,12 @@ category, and says what makes an operation carry the note and what may differ. E
   the attachment feedback loop). Vulkan orders nothing between the overlapping fragments of one draw
   there, where Metal orders them in primitive order: a fetch may read the texel from before its
   draw, so overlapping read-modify-writes of one draw may leave one application. Exact for a draw
-  whose primitives do not overlap at a pixel. A raster order group on the color input, or on a
-  color output of an attachment the function reads, takes the same form.
+  whose primitives do not overlap at a pixel. A consumer may draw a list one primitive at a time
+  with the barrier between draws between each two, which orders them as Metal does, where the
+  function sees no difference (`GraphicsState::reads_primitive_id`, `reads_base_vertex` and
+  `reads_base_instance`): the runtime does so where every such read goes in place through an input
+  attachment (its Render encoders). A raster order group on the color input, or on a color output
+  of an attachment the function reads, takes the same form.
 - `metal2vulkan-degrade-undefined-fetch-in-helpers` (precision).
   `PrecisionNote::UndefinedFetchInHelpers`: A fragment function reads a colour attachment in place
   through its tile image (`VK_EXT_shader_tile_image`, `LoweringInputs::tile_image_attachments`, on

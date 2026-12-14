@@ -292,6 +292,16 @@ pub(crate) struct Core {
     /// function fetches in place through its tile image where the attachment allows it
     /// (`crate::render_encoder`'s attachment reads), with no barrier.
     pub(crate) tile_image_color_read: bool,
+    /// Device creation enabled local reads (`floor::Capabilities::local_read`): a render content
+    /// that reads a colour in place is lowered under `VariantKey::input_attachments`, as on a
+    /// device without the loop, and a pass each of whose colour attachments below
+    /// `pipeline::IN_PLACE_COLORS` takes the input attachment usage, single-sampled or on a device
+    /// that reads multisampled ones ([`local_read_multisampled`](Self::local_read_multisampled)),
+    /// reads them in place as input attachments inside its dynamic rendering, in the rendering
+    /// local read layout (`crate::render_encoder`'s attachment reads).
+    pub(crate) local_read: bool,
+    /// `floor::Capabilities::local_read_multisampled`: local reads in a multisampled pass too.
+    pub(crate) local_read_multisampled: bool,
     /// Without the loop, every pass renders through a render pass object (`crate::render_pass`):
     /// the render pass objects the device keeps.
     pub(crate) render_passes: crate::render_pass::RenderPasses,
@@ -657,6 +667,21 @@ pub struct DeviceOptions {
     /// decides. The Vulkan device and every other answer are the same.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) without_calibration: bool,
+    /// For the device tests: the view of a device with the attachment feedback loop without local
+    /// reads. Where true, device creation enables neither `VK_KHR_dynamic_rendering_local_read`
+    /// nor its feature (`floor::Capabilities::local_read` false), as on a device whose query
+    /// offers neither, so a colour read goes through the loop; where false, the floor's query
+    /// decides. The Vulkan device and every other answer are the same.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) without_local_read: bool,
+    /// For the device tests: the view of a device without the attachment feedback loop. Where
+    /// true, device creation enables none of its extension and feature, nor those of the forms
+    /// that take the loop (coherent tile-image reads, local reads), as on a device whose query
+    /// offers none of them, so every pass renders through a render pass object
+    /// (`crate::render_pass`); where false, the floor's query decides. The Vulkan device and
+    /// every other answer are the same.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) without_feedback_loop: bool,
     /// For the device tests: the physical device's queue families as the device's making reads
     /// them, in place of the device's own answers (a family that offers more queues); the floor's
     /// check of the physical device, which chooses the family, reads the device's own. The Vulkan
@@ -725,6 +750,12 @@ impl Device {
             None => capabilities,
         };
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        let capabilities = crate::floor::viewed(
+            capabilities,
+            options.without_local_read,
+            options.without_feedback_loop,
+        );
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         let capabilities = if options.without_calibration {
             let mut capabilities = capabilities;
             capabilities
@@ -791,6 +822,7 @@ impl Device {
             mut extended_dynamic_state,
             mut mesh,
             mut tile_image,
+            mut local_read,
         } = enabled_features;
         // `sparseBinding` for imports over several dma-bufs (`Device::import_dma_bufs`), only where
         // the device's queries offer that import: it changes no other path, as only that import
@@ -840,6 +872,9 @@ impl Device {
         }
         if capabilities.tile_image_color_read {
             features = features.push_next(&mut tile_image);
+        }
+        if capabilities.local_read {
+            features = features.push_next(&mut local_read);
         }
         if enabled(ash::khr::vertex_attribute_divisor::NAME)
             || enabled(ash::ext::vertex_attribute_divisor::NAME)
@@ -942,8 +977,9 @@ impl Device {
         };
         let planes = profile.second_planes();
         // A device without the attachment feedback loop reads a colour attachment at the
-        // fragment's own pixel through its input attachment, set 3 (`crate::render_pass`).
-        let inputs = !capabilities.feedback_loop;
+        // fragment's own pixel through its input attachment, set 3 (`crate::render_pass`), and so
+        // does one with local reads, inside its dynamic rendering.
+        let inputs = !capabilities.feedback_loop || capabilities.local_read;
         // SAFETY: the device was made from `raw` with `capabilities.features`, the family is its
         // queue's family, its push limit holds the window, and its limits the second-plane array
         // where `planes`.
@@ -1104,6 +1140,8 @@ impl Device {
             calibrated,
             feedback_loop: capabilities.feedback_loop,
             tile_image_color_read: capabilities.tile_image_color_read,
+            local_read: capabilities.local_read,
+            local_read_multisampled: capabilities.local_read_multisampled,
             render_passes,
             fault,
             mesh,
@@ -2085,6 +2123,21 @@ pub(crate) struct EncoderLimits {
 }
 
 impl Core {
+    /// Whether the device reads a colour attachment at the fragment's own pixel as an input
+    /// attachment (set 3): without the feedback loop, through a render pass object of the own
+    /// inputs form (`crate::render_pass`), and with local reads ([`Core::local_read`]), inside its
+    /// dynamic rendering.
+    pub(crate) fn reads_inputs(&self) -> bool {
+        !self.feedback_loop || self.local_read
+    }
+
+    /// [`reads_inputs`](Self::reads_inputs) in a pass of `samples` samples: with local reads, a
+    /// multisampled pass only on a device that reads multisampled attachments so
+    /// ([`Core::local_read_multisampled`]); such a pass elsewhere reads through the feedback loop.
+    pub(crate) fn reads_inputs_at(&self, samples: u32) -> bool {
+        !self.feedback_loop || (self.local_read && (samples <= 1 || self.local_read_multisampled))
+    }
+
     /// The layout of a pipeline that reads set 3 where `inputs` ([`Core::inputs_layout`], which a
     /// pipeline that reads it is made only beside: `crate::pipeline::reads_input_attachments`),
     /// else of one that reads set 2 where `planes` ([`Core::planes_layout`], likewise:

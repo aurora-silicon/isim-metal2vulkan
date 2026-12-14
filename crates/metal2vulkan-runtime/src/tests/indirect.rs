@@ -129,6 +129,7 @@ fn draws(fields: Vec<(DrawPlace, usize, FieldValue)>) -> Draws {
         control_point_index_type: metal2vulkan::metal::TessellationControlPointIndexType::None,
         selects_viewport: false,
         stencil_bit: None,
+        split_reads: Default::default(),
     }
 }
 

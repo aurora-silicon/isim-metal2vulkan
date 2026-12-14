@@ -938,6 +938,14 @@ pub(crate) struct Pass {
     /// the pass; `None` on a device with the loop, where the pass is a dynamic
     /// rendering.
     pub(crate) objects: Option<crate::render_pass::Begun>,
+    /// With local reads (`Core::local_read`), whether the pass reads its colours in place as
+    /// input attachments inside its dynamic rendering: each colour attachment below
+    /// `pipeline::IN_PLACE_COLORS` is its own input (`crate::render_pass::own_inputs`) and the
+    /// device reads attachments of its samples so (`Core::reads_inputs_at`). Its draws take their
+    /// contents' `VkPipeline`s of the own inputs form, and the first that reads such a colour in
+    /// place moves its attachment to the rendering local read layout. False on any other device,
+    /// and for any other pass.
+    pub(crate) local_reads: bool,
 }
 
 #[cfg(test)]
@@ -1419,6 +1427,7 @@ impl Pass {
             resolving: any_resolve,
             positions: None,
             objects: None,
+            local_reads: false,
         };
         let colors = pass.colors.iter().flatten();
         let resolves = (any_resolve.then(|| colors.clone()).into_iter().flatten())
