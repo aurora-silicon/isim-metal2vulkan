@@ -1644,7 +1644,6 @@ impl ComputeCommandEncoder {
             // memory outside its resources, or such an image is ahead of its buffer, and among
             // the buffers it reaches only in the last two.
             let unbound = interface.reads_unbound || interface.writes_unbound;
-            building.may_use_unbound_memory |= unbound;
             let ahead = building.overs_ahead();
             if building.copies_over() && (unbound || self.copied > 0 || ahead) {
                 let reached = accesses.overs(interface, unbound || ahead, false);

@@ -302,7 +302,6 @@ pub(crate) struct Building {
     /// Whether the first command buffer began: the pair was taken, and where one was, the start
     /// timestamp recorded.
     started: bool,
-    pub(crate) may_use_unbound_memory: bool,
     /// Its pair of timestamp queries, from its first record; None before it and where it runs
     /// untimed.
     stamps: Option<Pair>,
@@ -645,7 +644,6 @@ impl CommandBuffer {
                             completed: Vec::new(),
                         },
                         started: false,
-                        may_use_unbound_memory: false,
                         stamps: None,
                         owed: None,
                         owed_all: false,
@@ -684,12 +682,14 @@ impl CommandBuffer {
         f(state.open()?)
     }
 
-    /// Shared storage retained by buffers, textures and heaps in this recording.
-    /// Returns `None` if a draw or dispatch can access storage through an unbound address.
-    /// The caller must take this snapshot after encoding and before committing.
+    /// No Metal counterpart: the Shared storage retained by buffers, textures and heaps in this
+    /// recording. `None` where a command recorded may read or write memory through something
+    /// other than its bound slots ([`reads_unbound`](Self::reads_unbound),
+    /// [`writes_unbound`](Self::writes_unbound)), an execution of an indirect command buffer's
+    /// commands among them. The caller takes it after encoding and before the commit.
     pub fn retained_shared_ranges(&self) -> Result<Option<RetainedSharedRanges>, Error> {
         self.building(|building| {
-            if building.may_use_unbound_memory {
+            if building.reads_unbound || building.writes_unbound {
                 return Ok(None);
             }
             let gpu = &building.gpu;

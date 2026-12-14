@@ -60,6 +60,8 @@
 //!     otherwise).
 //!   - a kernel's reset of command 1 and a blit's reset of command 3 leave commands 0 and 2 to
 //!     draw; an optimize records nothing; a blit reset past the commands is refused.
+//!   - x86Sim: a command buffer's retained shared ranges are known after a direct draw of a
+//!     command, holding the buffers it binds alone, and none after an execution of the commands.
 //!   - the words past an argument buffer whose first member is the commands' word, indexed by a
 //!     signed run-time index (`engine/icb_encoder_tail.ll`): a kernel's threads read and write
 //!     words there, the encoder's own bytes kept; a vertex function with rasterization disabled
@@ -1850,6 +1852,57 @@ mod on_device {
             println!(
                 "{name}: a kernel's reset of command 1 and a blit's of command 3 leave 0 and 2"
             );
+        });
+    }
+
+    /// x86Sim: `CommandBuffer::retained_shared_ranges` before the commit, of a command buffer of
+    /// one pass of the scene's state: after a direct draw of command 0, which reaches only its
+    /// bound slots, the ranges are known, the marks' buffer among them and the draws' buffer,
+    /// which it does not bind, not; after an execution of the commands, which name buffers by
+    /// address, there are none (`CommandBuffer::reads_unbound`, `writes_unbound`). Nothing is
+    /// committed.
+    #[test]
+    fn every_device_knows_no_retained_ranges_of_a_command_buffer_that_executes_commands() {
+        let Some(indexed) = library(&engine_dir().join("icb_merged_indexed.ll")) else {
+            return;
+        };
+        each_device(Label::IcbRetainedRanges, |name, _, device| {
+            let Some(commands) = commands(name, &device, &descriptor(3, 1), N) else {
+                return;
+            };
+            let state = flagged(
+                name,
+                &device,
+                &indexed,
+                ("icb_indexed_vertex", "icb_indexed_fragment"),
+            );
+            let mut buffers = Buffers::new(&device);
+            let s = Scene::new(&device, &mut buffers, &commands);
+            let color = target(
+                &device,
+                PixelFormat::RGBA32Uint,
+                TextureUsage::RENDER_TARGET,
+            );
+            let queue = device.new_command_queue(4).expect("a queue");
+            let retained = |body: &dyn Fn(&mut RenderCommandEncoder)| {
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                let mut e = ok(
+                    name,
+                    command_buffer.render_command_encoder(&pass(&color, None)),
+                );
+                ok(name, e.set_render_pipeline_state(&state));
+                e.set_cull_mode(CullMode::None);
+                body(&mut e);
+                e.end_encoding();
+                ok(name, command_buffer.retained_shared_ranges())
+            };
+            let drawn = retained(&|e| direct(name, e, (&s, &s.xy, 0), 0, 0))
+                .unwrap_or_else(|| panic!("{name}: a direct draw's ranges are known"));
+            assert!(drawn.may_touch(&s.marks), "{name}: the marks' buffer");
+            assert!(!drawn.may_touch(&s.draws), "{name}: the draws' buffer");
+            let executed = retained(&|e| ok(name, e.execute_commands_in_buffer(&commands, 0..N)));
+            assert!(executed.is_none(), "{name}: an execution's ranges");
+            println!("{name}: retained ranges known after a direct draw, none after an execution");
         });
     }
 

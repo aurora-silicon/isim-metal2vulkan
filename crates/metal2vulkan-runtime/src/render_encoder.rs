@@ -5326,13 +5326,12 @@ impl RenderCommandEncoder {
             .filter_map(|&DrawBinding { index, .. }| tables[VERTEX].buffer(index))
             .chain(index.into_iter().flatten().map(BufferObject::object))
             .chain(factors);
-        let unbound = draws.reads_unbound || draws.writes_unbound || commands;
-        building.may_use_unbound_memory |= unbound;
         let copies = match overs {
             false => over::Copies::default(),
             true => {
                 // The buffers it reads owe copies back only where it reaches memory outside its
                 // resources or such an image is ahead of its buffer.
+                let unbound = draws.reads_unbound || draws.writes_unbound || commands;
                 let buffers = unbound || building.overs_ahead();
                 let vertex = (vertex_reads.clone())
                     .filter(|_| buffers)
