@@ -79,6 +79,14 @@ const GRAPHICS_STATE: &[(&str, Verdict)] = &[
         Fact("the runtime draws each Metal primitive as one Vulkan primitive"),
     ),
     (
+        "reads_base_vertex",
+        Fact("a draw read so is not split one primitive at a time without indices"),
+    ),
+    (
+        "reads_base_instance",
+        Fact("a draw read so is not split one primitive at a time over several instances"),
+    ),
+    (
         "fragment_writes_memory",
         Fact("the runtime stands for no depth or stencil test by a state every fragment passes"),
     ),

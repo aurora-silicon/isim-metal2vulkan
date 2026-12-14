@@ -70,7 +70,7 @@ mod on_device {
             ] {
                 let reading = state(name, &device, reading);
                 let color = readable(&device, PixelFormat::RGBA8Unorm, 1, index);
-                let inputs = !looped && color.takes_input();
+                let inputs = device.core().reads_inputs() && color.takes_input();
                 // The upload that moves the new target to its home layout, in a submission apart.
                 let upload = queue.command_buffer().expect("a command buffer");
                 (upload.record_for_test(&[], |_, _| {})).expect("a command buffer's commands");
@@ -112,9 +112,9 @@ mod on_device {
                     after.pipelines_created - before.pipelines_created,
                     after.first_use_waits - before.first_use_waits,
                 ];
-                let (form, want) = match (looped, inputs && own_pixel) {
-                    (true, _) => ("the feedback loop", [2, 0, 0, 0, 0, 0]),
-                    (false, true) => ("the input attachment, in place", [0, 2, 1, 0, 0, 0]),
+                let (form, want) = match (inputs && own_pixel, looped) {
+                    (true, _) => ("the input attachment, in place", [0, 2, 1, 0, 0, 0]),
+                    (false, true) => ("the feedback loop", [2, 0, 0, 0, 0, 0]),
                     (false, false) => ("its shadow", [0, 0, 0, 1, 0, 0]),
                 };
                 assert_eq!(
@@ -200,7 +200,9 @@ mod on_device {
             t.storage_mode = StorageMode::Shared;
             let other = (buffer.new_texture(&t, Some(4097), 0, pitch))
                 .unwrap_or_else(|error| panic!("{name}: colour 1: {error}"));
-            let mixed = !looped && color.takes_input() && !other.takes_input();
+            let inputs = core.reads_inputs();
+            let mixed = inputs && color.takes_input() && !other.takes_input();
+            let own = inputs && color.takes_input() && other.takes_input();
             if !looped && !mixed {
                 println!(
                     "{name}: colour 0 input usage {}, colour 1 laid in a copy {}, its input \
@@ -249,9 +251,10 @@ mod on_device {
                 after.pipelines_created - before.pipelines_created,
                 after.first_use_waits - before.first_use_waits,
             ];
-            let (form, want) = match looped {
-                true => ("the feedback loop", [2, 0, 0, 0, 0, 0]),
-                false => ("the no inputs form, its shadow", [0, 0, 0, 1, 0, 0]),
+            let (form, want) = match (own, looped) {
+                (true, _) => ("the input attachment, in place", [0, 2, 1, 0, 0, 0]),
+                (false, true) => ("the feedback loop", [2, 0, 0, 0, 0, 0]),
+                (false, false) => ("the no inputs form, its shadow", [0, 0, 0, 1, 0, 0]),
             };
             assert_eq!(
                 counted, want,

@@ -696,6 +696,13 @@ fn every_device_of_the_cfgs_kind_enables_the_consumers_extensions_it_offers() {
         if mesh {
             expected.extend(floor::MESH_EXTENSIONS);
         }
+        // The tile image's, or else local reads', where the device takes that form.
+        if device.core().tile_image_color_read {
+            expected.extend(floor::TILE_IMAGE_EXTENSIONS);
+        }
+        if device.core().local_read {
+            expected.extend(floor::LOCAL_READ_EXTENSIONS);
+        }
         // The clock calibration's: the first of the floor's calibration extensions the device
         // lists whose time domains, by that extension's own query, hold both of the floor's.
         let calibrates = |extension: &CStr| {

@@ -2939,7 +2939,11 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
 
     /// `ima_vertex` into `ima_fragment`'s `RGBA32Uint` output, with positions at layout 0 and a
     /// `uint` mark at layout 1 stepped by `step` at `rate`.
-    fn marked(library: &Library, step: VertexStepFunction, rate: u32) -> RenderPipelineDescriptor {
+    pub(crate) fn marked(
+        library: &Library,
+        step: VertexStepFunction,
+        rate: u32,
+    ) -> RenderPipelineDescriptor {
         let function = |name| {
             StageSource::Function(FunctionDescriptor::new(
                 library.function(name).expect("the function"),
@@ -3627,7 +3631,8 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
             {
                 let reading = state(name, &device, reading);
                 let color = readable(&device, PixelFormat::RGBA8Unorm, 1, index);
-                let in_place = !looped && case == "own pixel" && color.takes_input();
+                let in_place =
+                    device.core().reads_inputs() && case == "own pixel" && color.takes_input();
                 // The upload that moves the new target to its home layout, in a submission apart.
                 let upload = queue.command_buffer().expect("a command buffer");
                 (upload.record_for_test(&[], |_, _| {})).expect("a command buffer's commands");
@@ -3708,9 +3713,12 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
                 // The rendering ended and began again inside the one pass: through the loop,
                 // twice, around the move (the rendering begins before it, for the clear the read
                 // sees) and around the memory barrier's barrier; through a copy, once, around its
-                // copy, the shadow's clear going before the rendering begins. In place, never.
+                // copy, the shadow's clear going before the rendering begins. In place, never
+                // without the loop, and once with local reads, around the move to the rendering
+                // local read layout.
                 let interrupts = match (looped, in_place) {
-                    (_, true) => 0,
+                    (true, true) => 1,
+                    (false, true) => 0,
                     (true, false) => 2,
                     (false, false) => 1,
                 };
@@ -3744,7 +3752,7 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
                 // through a copy, neither.
                 assert_eq!(
                     after.attachment_loop_reads - before.attachment_loop_reads,
-                    if looped { 2 } else { 0 },
+                    if looped && !in_place { 2 } else { 0 },
                     "{name} {case}: draws that read an attachment through the loop"
                 );
                 assert_eq!(
@@ -3875,9 +3883,11 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
                     texels(|_, _| [0.0, 1.0, 1.0, 1.0]),
                     "{name} pass {pass_index}: every pixel blue read plus green"
                 );
+                // With local reads the reading draw reads the attachment in place.
+                let in_place = device.core().local_read && color.takes_input();
                 assert_eq!(
                     after.attachment_loop_reads - before.attachment_loop_reads,
-                    u64::from(looped),
+                    u64::from(looped && !in_place),
                     "{name} pass {pass_index}: the reading draw through the loop"
                 );
                 assert_eq!(
@@ -4034,7 +4044,7 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
             let colors = buffers.of(&device, &floats(&colors));
             let queue = device.new_command_queue(4).expect("a queue");
             let color = readable(&device, PixelFormat::RGBA8Unorm, 1, 4096);
-            let in_place = !looped && color.takes_input();
+            let in_place = device.core().reads_inputs() && color.takes_input();
             let counters = device.counters();
             for (case, drawn) in [("no draw before", false), ("one draw before", true)] {
                 settled(&device);

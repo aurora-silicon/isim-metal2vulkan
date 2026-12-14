@@ -392,6 +392,7 @@ const	metal2vulkan-runtime::floor::BUFFER_USAGE	pub const BUFFER_USAGE: vk::Buff
 const	metal2vulkan-runtime::floor::DEVICE_EXTENSIONS	pub const DEVICE_EXTENSIONS: &[&CStr]
 const	metal2vulkan-runtime::floor::INDIRECT_COMMANDS	pub const INDIRECT_COMMANDS: &[&CStr]
 const	metal2vulkan-runtime::floor::INSTANCE_EXTENSIONS	pub const INSTANCE_EXTENSIONS: &[&CStr]
+const	metal2vulkan-runtime::floor::LOCAL_READ_EXTENSIONS	pub const LOCAL_READ_EXTENSIONS: &[&CStr]
 const	metal2vulkan-runtime::floor::MAINTENANCE8	pub const MAINTENANCE8: &CStr
 const	metal2vulkan-runtime::floor::MESH_EXTENSIONS	pub const MESH_EXTENSIONS: &[&CStr]
 const	metal2vulkan-runtime::floor::OPTIONAL_EXTENSIONS	pub const OPTIONAL_EXTENSIONS: &[&CStr]
@@ -466,6 +467,7 @@ const-value	metal2vulkan-runtime::floor::BUFFER_USAGE	vk::BufferUsageFlags::from
 const-value	metal2vulkan-runtime::floor::DEVICE_EXTENSIONS	&[ash::khr::swapchain::NAME, ash::ext::robustness2::NAME, ash::ext::line_rasterization::NAME]
 const-value	metal2vulkan-runtime::floor::INDIRECT_COMMANDS	&[crate::dgc::NAME, ash::khr::maintenance5::NAME]
 const-value	metal2vulkan-runtime::floor::INSTANCE_EXTENSIONS	&[ash::khr::surface::NAME]
+const-value	metal2vulkan-runtime::floor::LOCAL_READ_EXTENSIONS	&[ash::khr::dynamic_rendering_local_read::NAME]
 const-value	metal2vulkan-runtime::floor::MAINTENANCE8	c"VK_KHR_maintenance8"
 const-value	metal2vulkan-runtime::floor::MESH_EXTENSIONS	&[ash::ext::mesh_shader::NAME]
 const-value	metal2vulkan-runtime::floor::OPTIONAL_EXTENSIONS	&[ash::khr::shader_maximal_reconvergence::NAME, ash::khr::shader_subgroup_uniform_control_flow::NAME, ash::khr::shader_quad_control::NAME, ash::ext::fragment_shader_interlock::NAME, ash::ext::shader_stencil_export::NAME, ash::khr::portability_subset::NAME, ash::khr::vertex_attribute_divisor::NAME, ash::ext::vertex_attribute_divisor::NAME, ash::ext::external_memory_host::NAME, ash::khr::external_memory_fd::NAME, ash::ext::external_memory_dma_buf::NAME, ash::khr::external_memory_win32::NAME, ash::ext::queue_family_foreign::NAME, ash::ext::image_drm_format_modifier::NAME, ash::nv::linear_color_attachment::NAME, ash::ext::device_fault::NAME, ash::ext::pipeline_robustness::NAME, MAINTENANCE8, ash::ext::extended_dynamic_state::NAME, ash::ext::sample_locations::NAME]
@@ -1789,6 +1791,7 @@ field	metal2vulkan-runtime::Metrics.shared_retire_flushed_bytes	pub shared_retir
 field	metal2vulkan-runtime::Metrics.shared_staging_flushed_bytes	pub shared_staging_flushed_bytes: u64
 field	metal2vulkan-runtime::Metrics.shared_take_allocations	pub shared_take_allocations: SiteAllocations
 field	metal2vulkan-runtime::Metrics.sparse_binds	pub sparse_binds: u64
+field	metal2vulkan-runtime::Metrics.split_draw_primitives	pub split_draw_primitives: u64
 field	metal2vulkan-runtime::Metrics.stage_fills	pub stage_fills: u64
 field	metal2vulkan-runtime::Metrics.staging_buffer_allocations	pub staging_buffer_allocations: SiteAllocations
 field	metal2vulkan-runtime::Metrics.staging_region_allocations	pub staging_region_allocations: SiteAllocations
@@ -1833,6 +1836,7 @@ field	metal2vulkan-runtime::Metrics.translations_at_encode	pub translations_at_e
 field	metal2vulkan-runtime::Metrics.translations_loaded	pub translations_loaded: u64
 field	metal2vulkan-runtime::Metrics.two_plane_contents	pub two_plane_contents: u64
 field	metal2vulkan-runtime::Metrics.two_plane_launches	pub two_plane_launches: u64
+field	metal2vulkan-runtime::Metrics.unordered_fetch_draws	pub unordered_fetch_draws: u64
 field	metal2vulkan-runtime::Metrics.unslotted_attachment_reads	pub unslotted_attachment_reads: u64
 field	metal2vulkan-runtime::Metrics.untimed_command_buffers	pub untimed_command_buffers: u64
 field	metal2vulkan-runtime::Metrics.upload_barriers	pub upload_barriers: u64
@@ -2064,6 +2068,8 @@ field	metal2vulkan-runtime::floor::Capabilities.feedback_loop	pub feedback_loop:
 field	metal2vulkan-runtime::floor::Capabilities.float16	pub float16: bool
 field	metal2vulkan-runtime::floor::Capabilities.float64	pub float64: bool
 field	metal2vulkan-runtime::floor::Capabilities.indirect_commands	pub indirect_commands: Option<IndirectCommandLimits>
+field	metal2vulkan-runtime::floor::Capabilities.local_read	pub local_read: bool
+field	metal2vulkan-runtime::floor::Capabilities.local_read_multisampled	pub local_read_multisampled: bool
 field	metal2vulkan-runtime::floor::Capabilities.maximal_reconvergence	pub maximal_reconvergence: bool
 field	metal2vulkan-runtime::floor::Capabilities.memory	pub memory: vk::PhysicalDeviceMemoryProperties
 field	metal2vulkan-runtime::floor::Capabilities.queue_family	pub queue_family: u32
@@ -2085,6 +2091,7 @@ field	metal2vulkan-runtime::floor::Features.generated_commands	pub generated_com
 field	metal2vulkan-runtime::floor::Features.interlock	pub interlock: vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT<'static>
 field	metal2vulkan-runtime::floor::Features.line_rasterization	pub line_rasterization: vk::PhysicalDeviceLineRasterizationFeaturesEXT<'static>
 field	metal2vulkan-runtime::floor::Features.linear_attachment	pub linear_attachment: vk::PhysicalDeviceLinearColorAttachmentFeaturesNV<'static>
+field	metal2vulkan-runtime::floor::Features.local_read	pub local_read: vk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR<'static>
 field	metal2vulkan-runtime::floor::Features.maintenance5	pub maintenance5: vk::PhysicalDeviceMaintenance5FeaturesKHR<'static>
 field	metal2vulkan-runtime::floor::Features.maintenance8	pub maintenance8: Maintenance8Features
 field	metal2vulkan-runtime::floor::Features.maximal_reconvergence	pub maximal_reconvergence: vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR<'static>
@@ -2653,6 +2660,8 @@ field	metal2vulkan::pipeline::GraphicsState.max_vertex_amplification_count	pub m
 field	metal2vulkan::pipeline::GraphicsState.rasterization_samples	pub rasterization_samples: vk::SampleCountFlags
 field	metal2vulkan::pipeline::GraphicsState.rasterizer_discard	pub rasterizer_discard: bool
 field	metal2vulkan::pipeline::GraphicsState.reads_barycentric_coord	pub reads_barycentric_coord: bool
+field	metal2vulkan::pipeline::GraphicsState.reads_base_instance	pub reads_base_instance: bool
+field	metal2vulkan::pipeline::GraphicsState.reads_base_vertex	pub reads_base_vertex: bool
 field	metal2vulkan::pipeline::GraphicsState.reads_primitive_id	pub reads_primitive_id: bool
 field	metal2vulkan::pipeline::GraphicsState.sample_mask	pub sample_mask: Option<u32>
 field	metal2vulkan::pipeline::GraphicsState.stencil_format	pub stencil_format: Option<vk::Format>

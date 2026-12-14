@@ -366,6 +366,10 @@ pub(crate) enum Metric {
     AttachmentInPlaceReads,
     /// [`Metrics::in_pass_barriers`].
     InPassBarriers,
+    /// [`Metrics::split_draw_primitives`].
+    SplitDrawPrimitives,
+    /// [`Metrics::unordered_fetch_draws`].
+    UnorderedFetchDraws,
     /// [`Metrics::unslotted_attachment_reads`].
     UnslottedAttachmentReads,
     /// [`Metrics::sparse_binds`].
@@ -510,6 +514,8 @@ const METRIC_ORDER: [Metric; METRICS] = [
     Metric::AttachmentLoopReads,
     Metric::AttachmentInPlaceReads,
     Metric::InPassBarriers,
+    Metric::SplitDrawPrimitives,
+    Metric::UnorderedFetchDraws,
     Metric::UnslottedAttachmentReads,
     Metric::SparseBinds,
     Metric::Resolves,
@@ -1063,6 +1069,8 @@ struct Atomics {
     attachment_loop_reads: AtomicU64,
     attachment_in_place_reads: AtomicU64,
     in_pass_barriers: AtomicU64,
+    split_draw_primitives: AtomicU64,
+    unordered_fetch_draws: AtomicU64,
     unslotted_attachment_reads: AtomicU64,
     allocations_freed: AtomicU64,
     submissions_during_frees: AtomicU64,
@@ -1379,6 +1387,8 @@ impl Counters {
             Metric::AttachmentLoopReads => &a.attachment_loop_reads,
             Metric::AttachmentInPlaceReads => &a.attachment_in_place_reads,
             Metric::InPassBarriers => &a.in_pass_barriers,
+            Metric::SplitDrawPrimitives => &a.split_draw_primitives,
+            Metric::UnorderedFetchDraws => &a.unordered_fetch_draws,
             Metric::UnslottedAttachmentReads => &a.unslotted_attachment_reads,
             Metric::SparseBinds => &a.sparse_binds,
             Metric::Resolves => &a.resolves,
@@ -2668,6 +2678,8 @@ impl Counters {
             attachment_loop_reads: a.attachment_loop_reads.load(Relaxed),
             attachment_in_place_reads: a.attachment_in_place_reads.load(Relaxed),
             in_pass_barriers: a.in_pass_barriers.load(Relaxed),
+            split_draw_primitives: a.split_draw_primitives.load(Relaxed),
+            unordered_fetch_draws: a.unordered_fetch_draws.load(Relaxed),
             unslotted_attachment_reads: a.unslotted_attachment_reads.load(Relaxed),
             allocations_freed: a.allocations_freed.load(Relaxed),
             submissions_during_frees: a.submissions_during_frees.load(Relaxed),
@@ -3772,20 +3784,36 @@ pub struct Metrics {
     /// [`attachment_read_copies`](Self::attachment_read_copies).
     pub attachment_loop_reads: u64,
     /// Draws that read a colour attachment of their own pass in place, on a device without the
-    /// attachment feedback loop: a fragment function's colour read (`[[color(n)]]`) or a texture
-    /// argument read only at the fragment's own pixel, of a colour the pass renders as its own
-    /// input attachment, through that input attachment (`crate::render_pass`), with nothing
-    /// copied. A count, no bytes. A read of such a draw after an earlier draw of the pass that
+    /// attachment feedback loop or with local reads: a fragment function's colour read
+    /// (`[[color(n)]]`) or a texture argument read only at the fragment's own pixel, of a colour
+    /// the pass renders as its own input attachment, through that input attachment
+    /// (`crate::render_pass`, or inside the dynamic rendering), with nothing copied; or, on a
+    /// device with coherent tile-image reads, a colour read through the attachment's tile image. A count, no bytes. A read of such a draw after an earlier draw of the pass that
     /// Metal orders before it waits on an in-pass barrier
     /// ([`in_pass_barriers`](Self::in_pass_barriers)). Metal records no barrier for such a draw.
     pub attachment_in_place_reads: u64,
-    /// Of [`other_barriers`](Self::other_barriers), those recorded inside a render pass's subpass
-    /// before a draw that reads a colour attachment in place
-    /// ([`attachment_in_place_reads`](Self::attachment_in_place_reads)) after earlier draws of
-    /// the pass that Metal orders before it (a memory barrier between them, or a colour read): one
-    /// by-region barrier from the colour writes to the input attachment reads, which the subpass's
-    /// dependency on itself allows.
+    /// Of [`other_barriers`](Self::other_barriers), those recorded inside a render pass's subpass,
+    /// or with local reads inside its dynamic rendering, before a draw that reads a colour
+    /// attachment in place ([`attachment_in_place_reads`](Self::attachment_in_place_reads)) after
+    /// earlier draws of the pass that Metal orders before it (a memory barrier between them, or a
+    /// colour read), and between the primitives of a draw drawn one primitive at a time
+    /// ([`split_draw_primitives`](Self::split_draw_primitives)): one by-region barrier from the
+    /// colour writes to the input attachment reads, which the subpass's dependency on itself, or
+    /// `dynamicRenderingLocalRead`, allows.
     pub in_pass_barriers: u64,
+    /// The Vulkan draws recorded for draws drawn one primitive at a time, so a fragment function's
+    /// colour read (`[[color(n)]]`) is ordered after the fragments of the draw's earlier
+    /// primitives at its pixel, as Metal orders it: one draw a primitive of each instance, an
+    /// in-pass barrier ([`in_pass_barriers`](Self::in_pass_barriers)) between each two
+    /// ([`RenderCommandEncoder::draw_primitives`](crate::RenderCommandEncoder::draw_primitives)).
+    /// Metal records one draw.
+    pub split_draw_primitives: u64,
+    /// Draws whose fragment function reads a colour attachment (`[[color(n)]]`) of more than one
+    /// primitive, drawn whole with nothing to order their overlapping fragments: a fragment of
+    /// one may read the texel from before the draw (`PrecisionNote::UnorderedFetchWithinDraw`).
+    /// A draw whose reads go through coherent tile images, or that is drawn one primitive at a
+    /// time ([`split_draw_primitives`](Self::split_draw_primitives)), is not counted.
+    pub unordered_fetch_draws: u64,
     /// Draws whose functions may read a texture beyond their slots (an argument buffer's
     /// texture, a resource ID) while a [`use_resource`](crate::RenderCommandEncoder::use_resource)
     /// read or a [`use_heap`](crate::RenderCommandEncoder::use_heap) of the encoder covers a

@@ -121,6 +121,21 @@ pub struct GraphicsState {
     /// quad, as two triangles) changes what a draw shows only where this is set.
     #[cfg_attr(feature = "serde", serde(default))]
     pub reads_primitive_id: bool,
+    /// Whether the vertex function reads the draw's base vertex: Vulkan's `BaseVertex`, a
+    /// `[[base_vertex]]` (`shaderDrawParameters`). `false` for a post-tessellation or mesh
+    /// pipeline's. Vulkan's base vertex is a draw's first vertex without an index buffer and its
+    /// vertex offset with one, so a consumer that draws a draw without indices as several Vulkan
+    /// draws from later first vertices changes what a draw shows only where this is set.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub reads_base_vertex: bool,
+    /// Whether the vertex function reads the draw's base instance: Vulkan's `BaseInstance`, a
+    /// `[[base_instance]]` or the base of an attribute pulled per instance at a step rate above 1
+    /// (`shaderDrawParameters`). `false` for a post-tessellation or mesh pipeline's. A consumer
+    /// that draws the instances of a draw as several Vulkan draws from later first instances
+    /// changes what a draw shows only where this is set, or where a vertex binding's divisor
+    /// (`VertexBinding::divisor`) is other than 1.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub reads_base_instance: bool,
     /// Whether the fragment stage's module statically uses `GLSL.std.450`'s
     /// `InterpolateAtSample`: the function reads a varying at a sample
     /// (`interpolate_at_sample`), or a sample-qualified varying in the loop over its covered
@@ -344,6 +359,8 @@ impl GraphicsState {
             writes_depth: false,
             reads_barycentric_coord: false,
             reads_primitive_id: false,
+            reads_base_vertex: false,
+            reads_base_instance: false,
             interpolates_at_sample: false,
             fragment_writes_memory: false,
             color_outputs: 0,

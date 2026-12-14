@@ -540,10 +540,13 @@ mod on_device {
                 );
                 drop(made);
                 if let Some(names) = recorded {
-                    // As the device keys its render contents: without the loop, under the input
-                    // attachments' variant.
+                    // As the device keys its render contents: where it reads colours as input
+                    // attachments (without the loop, or with local reads), under the input
+                    // attachments' variant; with coherent tile-image reads, under theirs.
                     let mut variant = VariantKey::new();
-                    variant.input_attachments = !device.core().feedback_loop;
+                    variant.input_attachments =
+                        device.core().reads_inputs_at(d.raster_sample_count);
+                    variant.tile_image_attachments = device.core().tile_image_color_read;
                     let keys = (device.core().translator).render_variant_key(
                         &d,
                         &variant,

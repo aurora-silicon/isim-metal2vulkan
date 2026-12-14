@@ -91,23 +91,23 @@ mod on_device {
         }
     }
 
-    /// The form of a fetch of a target whose image takes the feedback usage (`looped`), or, on a
-    /// device without the loop, the input attachment usage, where the read may go in place
-    /// (`inputs`).
+    /// The form of a fetch of a target whose read may go in place (`inputs`), else whose image
+    /// takes the feedback usage (`looped`).
     fn form(device: &Device, looped: bool, inputs: bool) -> Form {
-        match (device.core().tile_image_color_read, looped, inputs) {
-            (true, _, true) => Form::TileImage,
-            (_, true, _) => Form::Loop,
-            (_, false, true) => Form::InPlace,
+        match (device.core().tile_image_color_read, inputs, looped) {
+            (true, true, _) => Form::TileImage,
+            (_, true, _) => Form::InPlace,
+            (_, false, true) => Form::Loop,
             (_, false, false) => Form::Copy,
         }
     }
 
     /// Whether a fetch of `color` on `device` reads in place where the function's read may:
     /// through coherent tile-image reads on a feedback-loop device, or through input attachments
-    /// on a device without the feedback loop.
+    /// where the image takes their usage, on a device without the feedback loop or with local
+    /// reads.
     fn inputs(device: &Device, color: &Texture) -> bool {
-        device.core().tile_image_color_read || (!device.core().feedback_loop && color.takes_input())
+        device.core().tile_image_color_read || (device.core().reads_inputs() && color.takes_input())
     }
 
     /// A pass over `color`, cleared to `clear`, of `draws` draws of the triangle over the whole

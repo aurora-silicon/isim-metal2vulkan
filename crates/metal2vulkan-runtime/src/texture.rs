@@ -3332,13 +3332,14 @@ fn check_over(
         plan.linear_loop = true;
         plan.linear_loop = fits(linear_extent(core, shape, plan, laid.handle()));
     }
-    // In place, on a device without the loop, its linear image takes the input attachment usage
-    // where it renders a colour format, its tiling's features hold the colour attachment and the
-    // query makes the image with it, so a render pass object's subpass takes it as its own input
-    // attachment (`Plan::linear_inputs`); else a pass that attaches it takes the no inputs form.
+    // In place, on a device that reads colours as input attachments (without the loop, or with
+    // local reads), its linear image takes the input attachment usage where it renders a colour
+    // format, its tiling's features hold the colour attachment and the query makes the image with
+    // it, so a pass reads it as its own input attachment (`Plan::linear_inputs`); else a pass that
+    // attaches it takes the no inputs form.
     let renders = plan.aspects == vk::ImageAspectFlags::COLOR
         && plan.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT);
-    if !spilled && extent && features && !core.feedback_loop && renders && attached {
+    if !spilled && extent && features && core.reads_inputs() && renders && attached {
         plan.linear_inputs = true;
         plan.linear_inputs = fits(linear_extent(core, shape, plan, laid.handle()));
     }
@@ -4101,9 +4102,12 @@ fn planned(
     // the own inputs form): a colour render target's image takes the input attachment usage where
     // its query makes the image with it, at home in the general layout, the one such a pass
     // renders it in, in place of the attachment layout. Else a pass that attaches it takes the no
-    // inputs form.
+    // inputs form. With local reads (`Core::local_read`), it takes the usage the same way, at its
+    // own home: a pass of such colours reads them as input attachments inside its dynamic
+    // rendering, each moved to the rendering local read layout by the pass's first draw that
+    // reads it so (`crate::render_encoder`).
     let input = vk::ImageUsageFlags::INPUT_ATTACHMENT;
-    let inputs = !core.feedback_loop
+    let inputs = core.reads_inputs()
         && properties.is_some()
         && plan.aspects == vk::ImageAspectFlags::COLOR
         && image_usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
@@ -4111,7 +4115,7 @@ fn planned(
         && takes(&core.image_format_properties(&info.usage(image_usage | input)));
     if inputs {
         image_usage |= input;
-        if plan.home == vk::ImageLayout::ATTACHMENT_OPTIMAL {
+        if !core.feedback_loop && plan.home == vk::ImageLayout::ATTACHMENT_OPTIMAL {
             plan.home = vk::ImageLayout::GENERAL;
         }
     }
@@ -9748,7 +9752,7 @@ impl Device {
             format: plan.format,
             usage: plan.linear_usage(),
             looped: plan.reads_attachments() && self.core().feedback_loop,
-            inputs: !self.core().feedback_loop
+            inputs: self.core().reads_inputs()
                 && plan.aspects == vk::ImageAspectFlags::COLOR
                 && plan.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT),
             view_formats: plan.view_formats.clone(),

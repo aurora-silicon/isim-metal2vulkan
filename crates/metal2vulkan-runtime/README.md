@@ -6498,10 +6498,14 @@ cache is answered compile-required on both.
   attachment or its tile image (below), or through the image's shadow, copied at the draw's
   scissor a pixel wider each way, as above. Metal orders the read after every
   earlier fragment of the pass at the pixel, with no barrier from the program, so a fetching draw
-  after a draw of the pass pays the barrier `memory_barrier` owes (the rendering ends, one global
-  barrier, and it begins again), and through a copy copies what it reads into the shadow again: a
-  pass of N fetching draws records N - 1 such barriers, or N - 1 copies. A draw whose every fetch
-  reads through a tile image pays neither. The texture is a 2D
+  after a draw of the pass pays the barrier `memory_barrier` owes: in place through an input
+  attachment, one barrier inside the subpass or the rendering, by region (below); through the
+  feedback loop, the rendering ends, one global barrier, and it begins again; and through a copy it
+  copies what it reads into the shadow again: a pass of N fetching draws records N - 1 such
+  barriers, or N - 1 copies. A draw whose every fetch reads through a tile image pays none. A
+  fetching list draw whose every fetch reads in place through an input attachment is drawn one
+  primitive at a time, the same barrier between each two (below), so the read is ordered after
+  the fragments of its own draw's earlier primitives too. The texture is a 2D
   texture (a 2D multisample one in a multisampled pass) whose first level and slice the pass
   renders, made with an index, of a colour render target's image, read by shaders or not, with a
   storage view or not: a texture of its own image, a surface plane's (Exported surfaces), or a
@@ -6574,6 +6578,47 @@ cache is answered compile-required on both.
   (`BGRA10_XR`'s red and blue exchanged, `BGR10_XR`'s alpha read as one, a channel order a view
   rearranges), of an array, cube, 3D or multisample texture, through a stand-in, or of a colour
   from 4 on.
+- In place through local reads, on a device with the feedback loop that takes local reads
+  (`floor::Capabilities::local_read`, Attachment reads below): a pass each of whose colours below 4
+  is its own input (its view takes the input attachment usage, which a colour render target's
+  image takes there as on a device without the loop, at its own home, and the pass renders it in
+  place, not through a stand-in), of one sample or on a device that reads multisampled attachments
+  so (`floor::Capabilities::local_read_multisampled`; lavapipe does not), reads its colours in
+  place as above, through set 3's input attachments, inside its dynamic rendering, with the
+  rendering's identity mapping of colour attachment `c` to input attachment index `c` and to
+  location `c`, so no `VkRenderingInputAttachmentIndexInfoKHR` or
+  `VkRenderingAttachmentLocationInfoKHR` is given (`Pass::local_reads`). Every render content that
+  reads a colour in place is the translator's in-place variant, beside its no inputs form, a
+  second translation, as on a device without the loop (above), each made for dynamic rendering;
+  a pass of the reads takes the first, any other pass the second, which reads through the loop.
+  An input attachment is read in the rendering local read layout
+  (`VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR`): the pass's first draw that reads a colour so moves
+  its attachment's level and layers there (the rendering ends, one barrier moves them and orders
+  every earlier command before every later one, and it begins again, as a move to the feedback
+  layout does), a later draw that reads the image through a texture moves them to the feedback
+  layout again, and a draw that would read one image both ways at once reads it through the loop
+  alone; the pass's second barrier moves them home. What Metal orders before such a read, one
+  barrier inside the rendering orders, by region, from colour attachment writes to input
+  attachment reads, as the subpass's dependency does (`Metrics::in_pass_barriers`); the rendering
+  does not end. Each draw that reads so counts in `Metrics::attachment_in_place_reads`.
+- A draw of a point, line or triangle list, direct (`draw_primitives`) or indexed
+  (`draw_indexed_primitives`), of more than one and at most 65,536 primitives over its instances,
+  drawn by no stencil bits, each of whose fetches (`[[color(n)]]`) reads in place through an input
+  attachment, with local reads or in a pass of the own inputs form, is drawn one primitive at a
+  time: one Vulkan draw a primitive, each instance's primitives in turn, its first vertex (or first
+  index, the index buffer bound once) and its instance the primitive's, with the in-pass barrier
+  between each two, so a fetch is ordered after the fragments of the draw's earlier primitives at
+  its pixel, as Metal orders it (`Metrics::split_draw_primitives`, the barriers in
+  `Metrics::in_pass_barriers`). The draw's checks, binds, pushes and other barriers are made once
+  before its first primitive, so a refusal records nothing. It is split only where its functions
+  cannot see it: no fragment `[[primitive_id]]` (`GraphicsState::reads_primitive_id`), no base
+  vertex in a draw without indices (`GraphicsState::reads_base_vertex`), and in a draw of more than
+  one instance no base instance (`GraphicsState::reads_base_instance`) and no layout stepped per
+  instance at a rate other than 1. Every other draw whose fetches read more than one primitive is
+  drawn whole and counted (`Metrics::unordered_fetch_draws`): a strip, an indirect draw, an
+  indirect command buffer's, a patch or mesh draw, a draw past 65,536 primitives or that its
+  functions would see split, a draw by stencil bits, and every fetching draw through the feedback
+  loop or a copy. A draw whose fetches read through tile images is ordered as Metal's and neither.
 - In place through tile images, on a device with the feedback loop whose coherent tile-image
   colour reads the floor takes (`floor::Capabilities::tile_image_color_read`, Attachment reads
   below): every render content's fragment function is the translator's tile-image variant
@@ -6790,11 +6835,35 @@ cache is answered compile-required on both.
   streams read through a texture is a colour render target of `Private` storage, read from the
   fragment function; and their stepped draws (a WebGL stream's, at rates 2 and 3) are all at base
   instance 0.
-- A fetch (`[[color(n)]]`) orders the fragments of earlier draws before it, not the fragments of its
-  own draw that cover the same pixel, which Metal orders in primitive order: a fetch may read the
-  texel from before its draw, so overlapping read-modify-writes of one draw may leave one
-  application (`PrecisionNote::UnorderedFetchWithinDraw`). Exact for a draw whose primitives do not
-  overlap at a pixel. A fetch through a tile image (below) is ordered as Metal's.
+- A fetch (`[[color(n)]]`) is ordered after the fragments of its own draw at its pixel, in Metal's
+  primitive order, where the runtime draws the draw one primitive at a time (Render encoders): a
+  point, line or triangle list, direct or indexed, of at most 65,536 primitives over its
+  instances, whose fetches read in place through input attachments (on a device with local reads,
+  or in a pass of the own inputs form) and whose functions cannot see the split. The split costs a
+  draw and a by-region barrier a primitive: one draw of 3,600 overlapping triangles over a
+  256x256 `RGBA32Uint` target, each fragment reading its texel, took 2.9 ms of GPU time on an
+  RTX 5090 and 20.0 ms on the Ryzen 7 9800X3D's Radeon (RADV) against 0.21 ms and 5.7 ms drawn
+  whole, unordered, through the feedback loop, about 0.75 µs and 4.0 µs a triangle, and 0.47 ms
+  and 0.19 ms of CPU time to record against 0.01 ms (release builds, the local-read and own-inputs
+  forms alike). Every other fetching draw of
+  more than one primitive (a strip, an indirect draw, an indirect command buffer's, a patch or mesh
+  draw, a draw by stencil bits, a pipeline that reads `[[primitive_id]]` or, as above, its draw's
+  bases, a larger draw, and every draw whose fetches read through the feedback loop or a copy:
+  every fetching draw on a device with the loop without local reads, a multisampled pass's on a
+  device with local reads of single-sampled attachments alone, such as lavapipe, and a fetch of a
+  colour from 4 on) orders the fragments of earlier draws alone: a fetch may read the texel from
+  before its draw, so overlapping read-modify-writes of one draw may leave one application
+  (`PrecisionNote::UnorderedFetchWithinDraw`, recorded on every fetch, `Metrics::unordered_fetch_draws`
+  for each such draw). Exact for a draw whose primitives do not overlap at a pixel. A fetch through
+  a tile image (below) is ordered as Metal's.
+- With local reads, a render content that reads a colour in place is translated twice, as on a
+  device without the loop: its in-place variant and its no inputs form, each with its own
+  `VkPipeline`s made in the same make, for a pass that reads in place and one that does not (a
+  pass with a drawable, or a multisampled pass where the device reads multisampled attachments
+  through the loop alone). A pass's first draw that reads a colour in place ends the rendering
+  once to move it to the rendering local read layout, as the feedback loop's first read does, and
+  a pass whose draws read one image both through a texture and in place moves it between the two
+  layouts at each change, ending the rendering each time.
 - A fetch through a tile image (Render encoders, "In place through tile images") is undefined in a
   helper invocation where the device's `shaderTileImageReadFromHelperInvocation` is false, where
   the feedback loop's and the input attachment's reads are defined, so a derivative of a value
@@ -7660,6 +7729,7 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
 | `VK_KHR_portability_subset` | device, where listed | Vulkan requires it enabled where a device lists it; the device is asked for the portability features below |
 | `VK_EXT_attachment_feedback_loop_layout` | device, with the feedback loop | a draw's read of an attachment of its own pass through a texture, in the feedback layout, with the colour flag the pipelines of a state whose functions can read a texture take (Render encoders) |
 | `VK_EXT_shader_tile_image` | device, with the feedback loop, where listed with its colour read and coherent reads accelerated | a fragment function's colour read (`[[color(n)]]`) in place through the attachment's tile image, coherent, through the colour read feature below (Attachment reads, below) |
+| `VK_KHR_dynamic_rendering_local_read` | device, with local reads: with the feedback loop and without coherent tile-image reads, where listed with its feature | a colour read in place through an input attachment inside a dynamic rendering, in the rendering local read layout, and a barrier inside the rendering, by region, that orders it after the draws before it and, a list drawn one primitive at a time, after its draw's earlier primitives (Attachment reads, below; Render encoders) |
 | `VK_KHR_vertex_attribute_divisor` | device, where listed | a vertex layout stepped per instance at a rate above 1, through the step-rate feature below |
 | `VK_EXT_vertex_attribute_divisor` | device, where listed | the same, on a device that lists only this extension, which the KHR was promoted from with the same feature and pipeline structures |
 | `VK_EXT_external_memory_host` | device, where listed | importing host memory by its address (`Device::import_host_memory`) |
@@ -7985,7 +8055,11 @@ Seven features choose between two forms by the device's answer: 16-bit floats, s
 without a format, 64-bit atomics, 64-bit floats, SIMD groups, run-time texel offsets and clock
 calibration. Beside them, a device without the
 attachment feedback loop reads attachments through a copy, the one form left there, which is a
-known gap (Known gaps of render encoders), and a kernel reaches its buffers through storage
+known gap (Known gaps of render encoders); a device with the loop reads a colour in place through
+its tile image where it takes coherent tile-image reads, else through an input attachment where it
+takes local reads, which orders a list draw's own fragments by drawing it one primitive at a time,
+and else through the loop alone, its fragments of one draw unordered (Attachment reads below), and
+a kernel reaches its buffers through storage
 buffers of set 0 where the device answers that form's query and at their addresses elsewhere
 (Bound kernel buffers below). `floor::Capabilities` holds each answer the floor
 reads, and the features and extensions to enable: the floor's, and each optional one the device
@@ -8044,6 +8118,24 @@ per sample.
 |---|---|---|
 | `shaderTileImageColorReadAccess` | `VkPhysicalDeviceShaderTileImageFeaturesEXT` | the `TileImageColorReadAccessEXT` capability, enabled where the device takes the form |
 | `shaderTileImageCoherentReadAccelerated` | `VkPhysicalDeviceShaderTileImagePropertiesEXT` | read, never enabled: a device that answers false keeps the feedback loop's form |
+
+On a device with the feedback loop and without coherent tile-image reads that lists
+`VK_KHR_dynamic_rendering_local_read` and reports its feature, device creation enables both
+(`floor::Capabilities::local_read`): a colour render target's image takes the input attachment
+usage where its format query offers it, and a pass of such colours reads them in place inside its
+dynamic rendering, ordered by a barrier inside it, its list draws drawn one primitive at a time
+(Render encoders, "In place through local reads"); a device without one of them enables neither
+and reads through the loop. Where the device is of Vulkan 1.4, its
+`dynamicRenderingLocalReadMultisampledAttachments` decides whether a multisampled pass reads so
+too (`floor::Capabilities::local_read_multisampled`); where it is false, as on lavapipe, a
+multisampled pass reads through the loop. A device of Vulkan 1.3, whose extension reads every
+attachment, reads multisampled ones so. The tile image comes first: a device that takes coherent
+tile-image reads takes no local reads, as its reads are ordered within a draw already.
+
+| Local-read query | Structure | Used for |
+|---|---|---|
+| `dynamicRenderingLocalRead` | `VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR` | input attachments and barriers inside a dynamic rendering, enabled where the device takes the form |
+| `dynamicRenderingLocalReadMultisampledAttachments` | `VkPhysicalDeviceVulkan14Properties` | read, never enabled: a device of Vulkan 1.4 that answers false reads a multisampled pass's colours through the loop |
 
 ### Bound kernel buffers
 
