@@ -58,7 +58,7 @@ order, and a lower one never overrides a higher one.
    limit and memory-type queries. Product code holds no vendor, device or driver ID, and no
    runtime policy switch. A test enforces this for `metal2vulkan-runtime`. One form means one form per
    Vulkan capability: where the floor cannot require a feature, that feature's query may choose a
-   second form, for nineteen only: 16-bit floats, storage-image reads without a format, 64-bit
+   second form, for twenty only: 16-bit floats, storage-image reads without a format, 64-bit
    atomics, 64-bit floats, SIMD groups (the subgroup size range with its stages and operations,
    and maximal reconvergence), unified memory (decided by
    Vulkan's physical device type alone: one copy of a Managed buffer on an integrated or CPU
@@ -198,7 +198,35 @@ order, and a lower one never overrides a higher one.
    derivative of a value computed from it is undefined at a primitive's edge, which every such read
    notes whatever the device answers (`PrecisionNote::UndefinedFetchInHelpers`), and that no device
    the tests run on lists the extension, so the form has run on none of them, are recorded as a
-   known gap), and
+   known gap), local reads (ruled 12-14; a device with the attachment feedback loop and without
+   coherent colour reads that lists `VK_KHR_dynamic_rendering_local_read` and reports its
+   `dynamicRenderingLocalRead` feature enables the extension and that feature, gives each colour
+   render target's image the input attachment usage where its format query offers it, as a device
+   without the loop does, translates each render pipeline content that reads a colour in place a
+   second time for a pass that reads none so, and in a pass each of whose colour attachments
+   below 4 takes that usage, of one sample or on a device whose
+   `dynamicRenderingLocalReadMultisampledAttachments` holds, reads a fragment function's
+   `[[color(n)]]` of such a colour, and a texture slot read only at the fragment's own pixel of it,
+   as an input attachment inside the dynamic rendering, in the rendering local read layout, to
+   which the pass's first draw that reads it so moves it and from which a later draw that reads it
+   through a texture moves it to the feedback layout, ordered after the draws of the pass before
+   it by one barrier inside the rendering, by region, from colour attachment writes to input
+   attachment reads; on a device whose order between draws is such a barrier, this form's or the
+   own inputs form's, a draw of a point, line or triangle list, direct or indexed, of at most
+   65,536 primitives over its instances, drawn by no stencil bits, each of whose fragment
+   function's colour reads one of those barriers orders, is drawn one primitive at a time, each
+   instance's primitives in turn, with the barrier between them, where its fragment function reads
+   no `[[primitive_id]]`, a draw that is not indexed reads no base vertex, and a draw of more than
+   one instance reads no base instance and steps no layout per instance at a rate other than 1; a
+   device with coherent colour reads, whose reads a draw's primitives order, splits none; every
+   other draw whose fragment function reads a colour attachment, of more than one primitive, every
+   such draw on a device with the loop without local reads and every multisampled one on a device
+   whose `dynamicRenderingLocalReadMultisampledAttachments` is false among them, is drawn whole,
+   its overlapping fragments unordered (`PrecisionNote::UnorderedFetchWithinDraw`,
+   `Metrics::unordered_fetch_draws`); the second translation and its pipelines, the moves between
+   the layouts, each of which ends the rendering, the split's draws and barriers, about
+   0.75 µs of GPU time a triangle on an RTX 5090 and 4.0 µs on the Ryzen 7 9800X3D's
+   Radeon under RADV, and the draws left unordered, are recorded as a known gap), and
    Shared memory's host
    coherence (decided by the host-coherent flag of the memory type
    Shared takes, the first host-visible, host-cached type a buffer can use, a host-coherent one
