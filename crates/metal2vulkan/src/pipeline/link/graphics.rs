@@ -695,6 +695,12 @@ pub fn graphics_state(
         }),
         reads_barycentric_coord: fs.is_some_and(|fs| reads_barycentric_coord(&fs.io)),
         reads_primitive_id: fs.is_some_and(|fs| reads_primitive_id(&fs.io)),
+        // A post-tessellation function's base instance is a push field of the patch draw's, and
+        // its stage no plain vertex stage (`lower::tessellation`).
+        reads_base_vertex: tessellation.is_none()
+            && vs.io.builtins.contains(&StageBuiltin::BaseVertex),
+        reads_base_instance: tessellation.is_none()
+            && vs.io.builtins.contains(&StageBuiltin::BaseInstance),
         // Read from the fragment module's words once it is made (`link::render_state`).
         interpolates_at_sample: false,
         fragment_writes_memory: fs.is_some_and(|fs| fs.writes_memory),

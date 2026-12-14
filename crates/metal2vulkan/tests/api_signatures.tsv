@@ -2652,6 +2652,8 @@ field	metal2vulkan::pipeline::GraphicsState.max_total_threads_per_object_threadg
 field	metal2vulkan::pipeline::GraphicsState.max_vertex_amplification_count	pub max_vertex_amplification_count: u32
 field	metal2vulkan::pipeline::GraphicsState.rasterization_samples	pub rasterization_samples: vk::SampleCountFlags
 field	metal2vulkan::pipeline::GraphicsState.rasterizer_discard	pub rasterizer_discard: bool
+field	metal2vulkan::pipeline::GraphicsState.reads_base_instance	pub reads_base_instance: bool
+field	metal2vulkan::pipeline::GraphicsState.reads_base_vertex	pub reads_base_vertex: bool
 field	metal2vulkan::pipeline::GraphicsState.reads_barycentric_coord	pub reads_barycentric_coord: bool
 field	metal2vulkan::pipeline::GraphicsState.reads_primitive_id	pub reads_primitive_id: bool
 field	metal2vulkan::pipeline::GraphicsState.sample_mask	pub sample_mask: Option<u32>

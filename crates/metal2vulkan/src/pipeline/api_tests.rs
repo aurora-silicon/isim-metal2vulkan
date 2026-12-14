@@ -396,6 +396,8 @@ mod serde_round_trips {
             writes_depth: true,
             reads_barycentric_coord: true,
             reads_primitive_id: true,
+            reads_base_vertex: true,
+            reads_base_instance: true,
             interpolates_at_sample: true,
             fragment_writes_memory: true,
             color_outputs: 0b101,
