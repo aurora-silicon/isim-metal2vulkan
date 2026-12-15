@@ -28,8 +28,8 @@ mod on_device {
         };
         let plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
         each_device(Label::FormedMakes, |name, _, device| {
-            if device.core().feedback_loop {
-                println!("{name}: the attachment feedback loop: one form, passed over");
+            if !device.core().render_pass_inputs {
+                println!("{name}: dynamic rendering: one form, passed over");
                 return;
             }
             let counters = device.counters();

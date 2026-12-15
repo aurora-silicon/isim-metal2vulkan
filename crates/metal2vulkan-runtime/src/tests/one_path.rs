@@ -113,7 +113,7 @@ const ALLOWED: &[(&str, &str)] = &[
     ),
     (
         "metal2vulkan-runtime/src/device.rs",
-        "\"metal2vulkan: device: driver_id={} driver_version=0x{:08x} feedback_loop={} tile_image_color_read={} raster_order={} adreno_two_subpasses={}\",",
+        "\"metal2vulkan: device: driver_id={} driver_version=0x{:08x} feedback_loop={} render_pass_inputs={} tile_image_color_read={} raster_order={} adreno_two_subpasses={}\",",
     ),
     ("metal2vulkan-runtime/src/device.rs", "driver_id,"),
     ("metal2vulkan-runtime/src/device.rs", "driver_version,"),

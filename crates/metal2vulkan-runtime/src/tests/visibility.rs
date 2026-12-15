@@ -703,7 +703,7 @@ mod on_device {
             let (positions, colors) = triangles(&device, &mut buffers);
             let visibility = buffers.of(&device, &[0xaa; 16]);
             let color = readable(&device, PixelFormat::RGBA8Unorm, 1, 4096);
-            let in_place = !device.core().feedback_loop && color.takes_input();
+            let in_place = device.core().render_pass_inputs && color.takes_input();
             let queue = device.new_command_queue(4).expect("a queue");
             let counters = device.counters();
             let before = counters.metrics().visibility_queries_split;

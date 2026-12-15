@@ -1527,7 +1527,7 @@ impl Pass {
             y.floats = Some(floats);
         }
         self.formats = Formats::of(&self.colors, &self.planes);
-        self.input_layouts(device.core().feedback_loop);
+        self.input_layouts(device.core().render_pass_inputs);
         Ok(())
     }
 
@@ -1990,7 +1990,7 @@ impl Pass {
                 // Only dynamic rendering can recheck the selected store ops
                 // below. A nonempty discard mask already excludes extra planes,
                 // layered targets, copies and visibility queries.
-                let scratch = core.feedback_loop
+                let scratch = !core.render_pass_inputs
                     && pass.samples == vk::SampleCountFlags::TYPE_1
                     && pass.depth.is_none()
                     && pass.stencil.is_none();
@@ -2062,27 +2062,29 @@ impl Pass {
             pass.samples,
             pass.depth.is_some(),
         )?;
-        pass.input_layouts(core.feedback_loop);
+        pass.input_layouts(core.render_pass_inputs);
         Ok(pass)
     }
 
-    /// Without the loop (`feedback_loop` false), each colour attachment below the bound whose view
-    /// takes the input attachment usage renders in the general layout, the one a colour and input
-    /// attachment of one subpass takes, as its subpass's own input attachment in a pass of the own
-    /// inputs form, and the same in one of the no inputs form (`crate::render_pass`).
-    fn input_layouts(&mut self, feedback_loop: bool) {
-        if feedback_loop {
+    /// When using render pass input attachments (`render_pass_inputs` true), each colour
+    /// attachment below the bound whose view takes the input attachment usage renders in the
+    /// general layout, the one a colour and input attachment of one subpass takes, unless it is
+    /// already at home in `ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT` (which is also valid for both
+    /// colour and input attachment reads and matches set 2's descriptor layout).
+    fn input_layouts(&mut self, render_pass_inputs: bool) {
+        if !render_pass_inputs {
             return;
         }
         let bound = metal2vulkan::pipeline::IN_PLACE_COLORS as usize;
+        let looped = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
         for t in self.colors.iter_mut().take(bound).flatten() {
-            if crate::render_pass::own_input(t) {
+            if crate::render_pass::own_input(t) && t.layout != looped {
                 t.layout = vk::ImageLayout::GENERAL;
             }
         }
         let metal = self.colors.len();
         for (j, t) in self.planes.iter_mut().enumerate() {
-            if metal + j < bound && crate::render_pass::own_input(t) {
+            if metal + j < bound && crate::render_pass::own_input(t) && t.layout != looped {
                 t.layout = vk::ImageLayout::GENERAL;
             }
         }

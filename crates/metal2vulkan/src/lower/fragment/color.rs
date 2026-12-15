@@ -254,13 +254,21 @@ pub(super) fn select_param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<Co
             cx.families.fragment.inputs.insert(color, input);
         }
     }
-    // The alpha plane's input attachment (without `AttachmentFeedbackLoopLayout`, on the own
-    // inputs path) or its element of the second-plane array (`PushField::FetchedPlane`).
+    // The alpha plane's input attachment (on the own-inputs path when below `IN_PLACE_COLORS`),
+    // its element of the second-plane array (`PushField::FetchedPlane`), or both when
+    // `AttachmentFeedbackLoopLayout` is also enabled so an own-inputs pass reads in place while a
+    // bare/non-in-place pass falls back through the feedback loop with matching push fields.
     if plane {
+        let has_loop = cx
+            .profile
+            .fields()
+            .enabled
+            .features
+            .contains(&VkFeature::AttachmentFeedbackLoopLayout);
         if let Some(slot) = plane_input {
             cx.families.fragment.inputs.insert(slot, SampledType::Float);
         }
-        if plane_input.is_none() {
+        if plane_input.is_none() || has_loop {
             cx.families.fragment.plane_fetches.insert(color);
             cx.push.insert(PushField::FetchedPlane { color });
         }
@@ -317,11 +325,12 @@ fn extended_unorm_read(
         return Err(refused.at_attachment(Attachment::Color(color)).into());
     }
     let looped = VkFeature::AttachmentFeedbackLoopLayout;
-    let plane_input = (plane && !cx.profile.fields().enabled.features.contains(&looped))
+    let has_loop = cx.profile.fields().enabled.features.contains(&looped);
+    let plane_input = (plane && !(has_loop && cx.inputs.tile_image_attachments))
         .then_some(e.plane)
         .flatten()
         .filter(|slot| cx.inputs.input_attachments.get(slot) == Some(&SampledType::Float));
-    if plane && !cx.profile.fields().enabled.features.contains(&looped) && plane_input.is_none() {
+    if plane && !has_loop && plane_input.is_none() {
         let refused = Unsupported::needs(Feature::FramebufferFetch, Capability::Feature(looped));
         return Err(refused.at_attachment(Attachment::Color(color)).into());
     }
@@ -495,8 +504,8 @@ pub(super) fn value(
 /// level 0 of the calling fragment's own pixel, its byte's value rounded to `half` as the colour's
 /// decode rounds (`narrow::round`). The element is uniform over the draw. A fetch, its lane's
 /// narrowing (a conversion and its widening, where it is one) and a shuffle.
-fn plane_alpha(
-    cx: &mut EmitCx<'_>,
+fn plane_alpha<'c>(
+    cx: &mut EmitCx<'c>,
     fb: &mut FunctionBuilder<'_>,
     color: u32,
     plane_input: Option<u32>,
@@ -506,15 +515,42 @@ fn plane_alpha(
         held: Held::Float(FloatFmt::Half),
         lanes: 4,
     };
-    // Without `AttachmentFeedbackLoopLayout`, the alpha plane is read directly through its
-    // input attachment (`subpassLoad`) on the own-inputs render pass.
-    if let Some(slot) = plane_input {
-        if !cx.plan.families.fragment.plane_fetches.contains(&color) {
-            let byte = super::input::texel(cx, fb, slot)?;
-            let byte = narrow::round(fb, half, byte)?;
-            return fb.vector_shuffle(texel, byte, &[0, 1, 2, 4]);
+    let byte = match (
+        plane_input,
+        cx.plan.families.fragment.plane_fetches.contains(&color),
+    ) {
+        (Some(slot), false) => super::input::texel(cx, fb, slot)?,
+        (Some(slot), true) => {
+            let word = cx.push_field(
+                fb,
+                PushField::FetchedColor {
+                    color,
+                    texels: SampledType::Float,
+                },
+            )?;
+            let pushed: ArmFn<'_, EmitCx<'c>> =
+                Box::new(move |fb, cx| Ok(ArmEnd::FallThrough(vec![fetched_plane(cx, fb, color)?])));
+            super::input::color_texel(
+                cx,
+                fb,
+                (slot, word),
+                (super::InPlaceSwizzle::Identity, false),
+                pushed,
+            )?
         }
-    }
+        (None, _) => fetched_plane(cx, fb, color)?,
+    };
+    let byte = narrow::round(fb, half, byte)?;
+    fb.vector_shuffle(texel, byte, &[0, 1, 2, 4])
+}
+
+/// Fetches color `color`'s second (alpha) plane through the second-plane array element pushed in
+/// `PushField::FetchedPlane { color }`.
+fn fetched_plane(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    color: u32,
+) -> BResult<SValue> {
     let Some(planes) = cx.decl.families.texture.planes else {
         return Err(cx.fail(format!(
             "the second-plane array of fetched color {color} is not declared"
@@ -534,9 +570,7 @@ fn plane_alpha(
         lod: Some(fb.module().const_value(zero)?),
         ..ImageOperands::default()
     };
-    let byte = fb.fetch(img, coord, &ops)?;
-    let byte = narrow::round(fb, half, byte)?;
-    fb.vector_shuffle(texel, byte, &[0, 1, 2, 4])
+    fb.fetch(img, coord, &ops)
 }
 
 /// The texel of color `color`, as its element reads it: at the calling fragment's own texel, at

@@ -712,6 +712,100 @@ fn a_fetched_two_plane_attachment_reads_its_alpha_plane_through_input_attachment
     );
 }
 
+/// On a device exposing both `AttachmentFeedbackLoopLayout` and
+/// `RasterizationOrderColorAttachmentAccess` without coherent tile images (e.g. Mesa Turnip):
+/// - with four color attachments (`[RGB10A8_2P_XR10, RGBA16Float, R32Float, RGBA8Unorm]`), the
+///   alpha plane sits at Vulkan slot 4 (past `IN_PLACE_COLORS`), so `exf_fetch_blend` falls back
+///   to `FetchedPlane` through the feedback loop instead of refusing;
+/// - with three color attachments (alpha plane at slot 3), the own-inputs lowering reads both
+///   planes in place (`InputAttachment(0)` and `InputAttachment(3)`) while keeping `FetchedPlane`
+///   so its push fields agree with the `bare` no-inputs variant.
+#[test]
+fn two_plane_alpha_fetch_falls_back_to_feedback_loop_past_input_slot_3() {
+    use crate::device::{Device, VkExtension};
+    use crate::pipeline::sym::{PushField, ResourceKind};
+    let Some(blend) = fixture("exf_fetch_blend") else {
+        return;
+    };
+    let mut desc = crate::pipeline::testing::description("lavapipe").expect("lavapipe");
+    desc.extensions
+        .insert(VkExtension::ExtAttachmentFeedbackLoopLayout);
+    desc.features.insert(VkFeature::AttachmentFeedbackLoopLayout);
+    desc.extensions
+        .insert(VkExtension::ExtRasterizationOrderAttachmentAccess);
+    desc.features
+        .insert(VkFeature::RasterizationOrderColorAttachmentAccess);
+    desc.features
+        .remove(&VkFeature::ShaderTileImageColorReadAccess);
+    let device = Device::from_queries(desc).expect("device");
+    let p = device.profile();
+
+    // 4 color attachments: alpha plane occupies Vulkan attachment 4 (>= IN_PLACE_COLORS).
+    let four = vec![
+        Some(ColorAttachmentDescriptor::new(PixelFormat::RGB10A82PXR10)),
+        Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA16Float)),
+        Some(ColorAttachmentDescriptor::new(PixelFormat::R32Float)),
+        Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm)),
+    ];
+    let mut inputs = fetch_inputs(&four, p);
+    inputs.input_attachments =
+        crate::pipeline::color_writes::input_attachments(&four, false, p);
+    assert!(
+        inputs.input_attachments.contains_key(&0) && !inputs.input_attachments.contains_key(&4),
+        "slot 4 sits past IN_PLACE_COLORS: {:?}",
+        inputs.input_attachments
+    );
+    let a = compile_with(&blend, "exf_fetch_blend", p, &inputs)
+        .expect("4-color two-plane alpha fetch must fall back to feedback loop");
+    assert!(
+        a.interface.in_place_colors.is_empty(),
+        "slot-4 alpha plane cannot read in place"
+    );
+    assert!(
+        a.interface
+            .push
+            .fields
+            .iter()
+            .any(|f| matches!(f.field, PushField::FetchedPlane { color: 0 })),
+        "falls back to FetchedPlane"
+    );
+    link_and_validate(&a, p).expect("4-color fallback spirv-val");
+
+    // 3 color attachments: alpha plane occupies Vulkan attachment 3 (< IN_PLACE_COLORS).
+    let three = vec![
+        Some(ColorAttachmentDescriptor::new(PixelFormat::RGB10A82PXR10)),
+        Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA16Float)),
+        Some(ColorAttachmentDescriptor::new(PixelFormat::R32Float)),
+    ];
+    let mut own_inputs = fetch_inputs(&three, p);
+    own_inputs.input_attachments =
+        crate::pipeline::color_writes::input_attachments(&three, false, p);
+    let own = compile_with(&blend, "exf_fetch_blend", p, &own_inputs)
+        .expect("3-color own-inputs two-plane fetch");
+    assert_eq!(own.interface.in_place_colors, [0u32]);
+    let has_input = |slot| {
+        own.interface
+            .descriptors
+            .iter()
+            .any(|d| d.slot.kind == ResourceKind::InputAttachment(slot))
+    };
+    assert!(has_input(0) && has_input(3));
+    assert!(own
+        .interface
+        .push
+        .fields
+        .iter()
+        .any(|f| matches!(f.field, PushField::FetchedPlane { color: 0 })));
+    link_and_validate(&own, p).expect("3-color own-inputs spirv-val");
+
+    let bare_inputs = fetch_inputs(&three, p);
+    let bare = compile_with(&blend, "exf_fetch_blend", p, &bare_inputs)
+        .expect("3-color bare two-plane fetch");
+    assert!(bare.interface.in_place_colors.is_empty());
+    assert_eq!(own.interface.push.fields.len(), bare.interface.push.fields.len());
+    link_and_validate(&bare, p).expect("3-color bare spirv-val");
+}
+
 /// A read of an `RGB10A8_2P_XR10` color 0 whose function may use its alpha lane
 /// (`exf_fetch_blend`'s `float4`, read whole into its blend) builds on every committed profile
 /// with the attachment feedback loop: the function pushes the attachment's set-2 element

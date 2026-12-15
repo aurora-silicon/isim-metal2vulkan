@@ -1497,17 +1497,18 @@ pub struct Capabilities {
     pub attachment_reads: bool,
     /// The device lists the three of [`ATTACHMENT_READ_EXTENSIONS`] and reports their three
     /// features (`attachmentFeedbackLoopLayout`, `attachmentFeedbackLoopDynamicState` and
-    /// `dynamicRenderingLocalRead`), which device creation then enables: a draw reads an
+    /// `dynamicRenderingLocalRead`), which device creation then enables: a draw may read an
     /// attachment through the attachment feedback loop, the feedback layout its image moves to,
     /// and sets the loop's enable, which every render pipeline takes as dynamic state, to the
     /// colour aspect where it reads an attachment through the loop and to none elsewhere; a read
     /// at its fragments' own pixels after draws Metal orders before it waits on one by-region
-    /// barrier inside the rendering, which local reads allow. Withheld when
+    /// barrier inside the rendering, which local reads allow. When
+    /// [`render_pass_inputs`](Self::render_pass_inputs) also holds (because
     /// [`raster_order`](Self::raster_order) holds without
-    /// [`tile_image_color_read`](Self::tile_image_color_read), so ordered subpass input
-    /// attachments take precedence over bare feedback-loop dynamic rendering. Without all three,
-    /// every pass renders through a render pass object and draws can read through input
-    /// attachments or a copy of the image.
+    /// [`tile_image_color_read`](Self::tile_image_color_read)), passes use ordered subpass input
+    /// attachments while keeping the feedback loop enabled as a fallback for reads whose planes
+    /// cannot use input attachments. Without all three, every pass renders through a render pass
+    /// object and draws can read through input attachments or a copy of the image.
     pub feedback_loop: bool,
     /// [`feedback_loop`](Self::feedback_loop) holds and the device lists
     /// [`TILE_IMAGE_EXTENSIONS`], reports `shaderTileImageColorReadAccess` and reports
@@ -1539,8 +1540,9 @@ pub struct Capabilities {
     /// The device lacks coherent tile-image reads, lists [`RASTER_ORDER_EXTENSIONS`] and reports
     /// `rasterizationOrderColorAttachmentAccess`, which device creation then enables: a fragment
     /// function's `[[color(n)]]` read in place through an input attachment sees the colour writes
-    /// of earlier primitives of its own draw at its pixel, as Metal orders it. Where it does not
-    /// hold, such a read sees earlier draws alone (`PrecisionNote::UnorderedFetchWithinDraw`).
+    /// of earlier primitives of its own draw at its pixel, as Metal orders it. Used whenever
+    /// [`render_pass_inputs`](Self::render_pass_inputs) holds. Where it does not hold, such a read
+    /// sees earlier draws alone (`PrecisionNote::UnorderedFetchWithinDraw`).
     pub raster_order: bool,
     /// The driver bugs the runtime works around on this device's driver, each a row of its
     /// driver-bug table that applies to the driver's ID and version; empty on most devices.
@@ -1586,6 +1588,19 @@ pub struct Capabilities {
     pub constant_views: bool,
     pub(crate) second_planes: bool,
     pub(crate) fetch_elements: u32,
+}
+
+impl Capabilities {
+    /// Whether the runtime renders through core `VkRenderPass` objects with own-inputs subpasses
+    /// rather than dynamic rendering: always when [`feedback_loop`](Self::feedback_loop) is false,
+    /// and also when [`raster_order`](Self::raster_order) holds without
+    /// [`tile_image_color_read`](Self::tile_image_color_read) (e.g. Mesa Turnip), so in-place
+    /// fetches and shader-emulated extended-range blends stay on chip in primitive order while
+    /// preserving `feedback_loop` as a fallback when a pass's planes exceed `IN_PLACE_COLORS` or
+    /// cannot take input usage.
+    pub(crate) fn render_pass_inputs(&self) -> bool {
+        !self.feedback_loop || (self.raster_order && !self.tile_image_color_read)
+    }
 }
 
 impl std::fmt::Debug for Capabilities {
@@ -2037,9 +2052,14 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
     // The floor's limits hold the sampled-texture array's second elements
     // (`arrays::SAMPLED_ELEMENTS`): every device that meets it reads attachments.
     let attachment_reads = true;
-    let feedback_loop_supported = ATTACHMENT_READ_EXTENSIONS.iter().all(|&name| listed(name))
+    let feedback_loop = ATTACHMENT_READ_EXTENSIONS.iter().all(|&name| listed(name))
         && (ATTACHMENT_READS.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
-    let tile_image_color_read = feedback_loop_supported
+    if feedback_loop {
+        for feature in ATTACHMENT_READS {
+            *(feature.field)(&mut features) = vk::TRUE;
+        }
+    }
+    let tile_image_color_read = feedback_loop
         && TILE_IMAGE_EXTENSIONS.iter().all(|&name| listed(name))
         && (TILE_IMAGE.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE)
         && device
@@ -2058,22 +2078,15 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
             *(feature.field)(&mut features) = vk::TRUE;
         }
     }
+    // Without coherent tile-image reads, prefer ordered subpass input attachments over bare
+    // feedback-loop dynamic rendering (`Capabilities::render_pass_inputs`) while keeping
+    // `feedback_loop` enabled as a fallback when a pass's planes exceed `IN_PLACE_COLORS` or
+    // cannot take input usage.
     let raster_order = !tile_image_color_read
         && RASTER_ORDER_EXTENSIONS.iter().all(|&name| listed(name))
         && (RASTER_ORDER.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
     if raster_order {
         for feature in RASTER_ORDER {
-            *(feature.field)(&mut features) = vk::TRUE;
-        }
-    }
-    // Without coherent tile-image reads, prefer ordered subpass input attachments over the
-    // attachment feedback loop: the own-inputs render pass keeps in-place framebuffer fetches in
-    // primitive order without restarting rendering or disabling GMEM on tiled drivers (such as
-    // Mesa Turnip), and supplies the ordered input attachments required for shader-emulated
-    // extended-range blends.
-    let feedback_loop = feedback_loop_supported && (tile_image_color_read || !raster_order);
-    if feedback_loop {
-        for feature in ATTACHMENT_READS {
             *(feature.field)(&mut features) = vk::TRUE;
         }
     }

@@ -305,6 +305,10 @@ pub(crate) struct Core {
     /// loop's enable, which every render pipeline takes as dynamic state, to the colour aspect
     /// where it reads one through the loop (`crate::render_encoder`).
     pub(crate) feedback_loop: bool,
+    /// `floor::Capabilities::render_pass_inputs()`: renders through core `VkRenderPass` objects
+    /// with own-inputs subpasses (set 3) rather than dynamic rendering, either because the device
+    /// lacks the feedback loop or because it exposes `raster_order` without coherent tile images.
+    pub(crate) render_pass_inputs: bool,
     /// `VK_EXT_attachment_feedback_loop_dynamic_state`'s command, where device creation enabled the
     /// attachment feedback loop ([`feedback_loop`](Self::feedback_loop)): each draw sets the loop's
     /// enable through it where it changes (`crate::command::Building::loop_needed`).
@@ -1076,9 +1080,10 @@ impl Device {
         };
         let planes = profile.second_planes();
         debug_assert_eq!(planes, capabilities.second_planes);
-        // A device without the attachment feedback loop reads a colour attachment at the
-        // fragment's own pixel through its input attachment, set 3 (`crate::render_pass`).
-        let inputs = !capabilities.feedback_loop;
+        // On devices using render pass input attachments (either without the feedback loop, or
+        // with `raster_order` and no coherent tile images), a fragment reads colour attachments in
+        // place through set 3 (`crate::render_pass`).
+        let inputs = capabilities.render_pass_inputs();
         // SAFETY: the device was made from `raw` with `capabilities.features`, the family is its
         // queue's family, its push limit holds the window, and its limits the second-plane array
         // where `planes`.
@@ -1211,10 +1216,11 @@ impl Device {
         let driver_id = vulkan12.driver_id.as_raw();
         if std::env::var_os("M2V_DUMP_SPIRV").is_some() {
             eprintln!(
-                "metal2vulkan: device: driver_id={} driver_version=0x{:08x} feedback_loop={} tile_image_color_read={} raster_order={} adreno_two_subpasses={}",
+                "metal2vulkan: device: driver_id={} driver_version=0x{:08x} feedback_loop={} render_pass_inputs={} tile_image_color_read={} raster_order={} adreno_two_subpasses={}",
                 driver_id,
                 driver_version,
                 capabilities.feedback_loop,
+                capabilities.render_pass_inputs(),
                 capabilities.tile_image_color_read,
                 capabilities.raster_order,
                 adreno_two_subpasses
@@ -1281,6 +1287,7 @@ impl Device {
             ticks,
             calibrated,
             feedback_loop: capabilities.feedback_loop,
+            render_pass_inputs: capabilities.render_pass_inputs(),
             loop_enable,
             tile_image_color_read: capabilities.tile_image_color_read,
             unified_layouts: capabilities.unified_layouts,

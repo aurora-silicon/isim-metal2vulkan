@@ -2347,7 +2347,7 @@ fn lowered_content(
     let entries = &core.entries;
     let mut variant = VariantKey::new();
     variant.depth_range_fold = fold;
-    variant.input_attachments = inputs && !core.feedback_loop;
+    variant.input_attachments = inputs && core.render_pass_inputs;
     variant.tile_image_attachments = core.tile_image_color_read;
     let mut keys = translating(core, TranslatorCall::Render, || {
         (core.translator).render_variant_key(descriptor, &variant, budget, entries)
@@ -2566,7 +2566,7 @@ impl RenderCompiled {
             translator.compile_render_pipeline(lowered, budget)
         })
         .map_err(Error::translation)?;
-        let bare = match !core.feedback_loop && reads_input_attachments(&pipeline.layout.sets) {
+        let bare = match core.render_pass_inputs && reads_input_attachments(&pipeline.layout.sets) {
             true => match bare() {
                 Ok(bare) => {
                     let compiled = translating(core, of, || {
@@ -2765,7 +2765,7 @@ impl RenderCompiled {
             ..Fixed::of(pipeline)
         };
         let made = (|| {
-            if core.feedback_loop {
+            if !core.render_pass_inputs {
                 return Ok((None, None));
             }
             let passes = &core.render_passes;

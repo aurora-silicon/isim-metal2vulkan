@@ -1339,12 +1339,13 @@ fn begin(
             wider_clear |= t.load == vk::AttachmentLoadOp::CLEAR && y.reach != pass.reach;
         }
     }
-    // Without the loop, the pass renders through render pass objects (`crate::render_pass`).
-    // On Adreno (`adreno_two_subpasses`), eligible inline passes defer choosing `own_inputs`
-    // (two subpasses) vs `no_inputs` (one subpass) until a draw actually needs in-place reads.
-    let can_upgrade_own_inputs =
-        !core.feedback_loop && crate::render_pass::can_defer_own_inputs(core, &pass, descriptor);
-    if !core.feedback_loop && !can_upgrade_own_inputs {
+    // When using render pass input attachments, the pass renders through render pass objects
+    // (`crate::render_pass`). On Adreno (`adreno_two_subpasses`), eligible inline passes defer
+    // choosing `own_inputs` (two subpasses) vs `no_inputs` (one subpass) until a draw actually
+    // needs in-place reads.
+    let can_upgrade_own_inputs = core.render_pass_inputs
+        && crate::render_pass::can_defer_own_inputs(core, &pass, descriptor);
+    if core.render_pass_inputs && !can_upgrade_own_inputs {
         pass.objects = Some(crate::render_pass::begun(core, &pass)?);
     }
     // The attachments, and where the pass resolves the resolve textures, which the pass writes:
@@ -3221,8 +3222,8 @@ impl RenderCommandEncoder {
         if self.inputs.is_none() {
             let set = building.input_set(core)?;
             // Binding `c` the view of colour `c` (including second planes below `IN_PLACE_COLORS`)
-            // where the pass renders it as its own input, in the general layout it renders it in;
-            // the others stay unwritten, as no read takes them (a partially bound binding).
+            // where the pass renders it as its own input, in the layout it renders it in; the
+            // others stay unwritten, as no read takes them (a partially bound binding).
             let views = (self.pass.colors.iter())
                 .map(Option::as_ref)
                 .chain(self.pass.planes.iter().map(Some))
@@ -3230,7 +3231,7 @@ impl RenderCommandEncoder {
                 .enumerate()
                 .filter_map(|(color, t)| {
                     let t = t.filter(|t| crate::render_pass::own_input(t))?;
-                    Some((color as u32, t.attachment.view))
+                    Some((color as u32, t.attachment.view, t.layout))
                 });
             with_input_writes(set, views, |writes| {
                 // SAFETY: the set is the command buffer's, which no pending work names; each view
@@ -3474,7 +3475,7 @@ impl RenderCommandEncoder {
             self.rendering()?;
         }
         // Flush any deferred secondary with conservative stores and the pre-move layouts
-        // before mutating attachment layouts for the resumed rendering.
+        // before mutating attachment layouts and rebuilding `self.pass.objects`.
         self.execute_deferred(false);
         if self.begun {
             self.discard_allowed = false;
@@ -3493,6 +3494,26 @@ impl RenderCommandEncoder {
             if (moves.iter()).any(|m| m.moved.hazard == t.texture.hazard_id()) {
                 t.layout = looped;
             }
+        }
+        if self.pass.objects.is_some() {
+            let own = self.own_inputs();
+            let objects = {
+                let building = (self.building.as_ref())
+                    .expect("an encoder holds its command buffer's recording until it ends");
+                crate::render_pass::begun_for(
+                    building.device.core(),
+                    &self.pass,
+                    own,
+                    self.discard_allowed,
+                    true,
+                )?
+            };
+            let building = (self.building.as_mut())
+                .expect("an encoder holds its command buffer's recording until it ends");
+            building.keep_render_pass(objects.held());
+            self.pass.objects = Some(objects);
+            self.inputs = None;
+            self.inputs_bound = false;
         }
         // A read declaration that covers an attachment now held out of its home layout.
         let held = (self.pass.held()).any(|attachment| self.declared.reads(attachment));
@@ -6413,7 +6434,7 @@ impl RenderCommandEncoder {
 
     /// Make a deferred pass before its begin or the first interruption needs its twin.
     fn ensure_pass_objects(&mut self) -> Result<(), Error> {
-        if self.pass.objects.is_none() && !self.core.feedback_loop {
+        if self.pass.objects.is_none() && self.core.render_pass_inputs {
             let building = (self.building.as_mut())
                 .expect("an encoder holds its command buffer's recording until it ends");
             let objects = crate::render_pass::begun_for(
@@ -6421,6 +6442,7 @@ impl RenderCommandEncoder {
                 &self.pass,
                 false,
                 self.discard_allowed,
+                !self.moved.is_empty(),
             )?;
             building.keep_render_pass(objects.held());
             self.pass.objects = Some(objects);
@@ -6450,7 +6472,7 @@ impl RenderCommandEncoder {
                 objects
                     .inheritance()
                     .and_then(|inheritance| building.secondary(&inheritance))
-            } else if self.core.feedback_loop {
+            } else if !self.core.render_pass_inputs {
                 let mut rendering = self.pass.inheritance_rendering();
                 let inheritance =
                     vk::CommandBufferInheritanceInfo::default().push_next(&mut rendering);
@@ -6601,7 +6623,13 @@ impl RenderCommandEncoder {
         let own = {
             let building = (self.building.as_ref())
                 .expect("an encoder holds its command buffer's recording until it ends");
-            crate::render_pass::begun_for(building.device.core(), &self.pass, true, allow_discard)?
+            crate::render_pass::begun_for(
+                building.device.core(),
+                &self.pass,
+                true,
+                allow_discard,
+                !self.moved.is_empty(),
+            )?
         };
         if !self.begun {
             let building = (self.building.as_mut())
@@ -7164,7 +7192,7 @@ mod input_write_tests;
 /// unwritten. Both descriptor arrays live through `write`, without temporary heap storage.
 fn with_input_writes(
     set: vk::DescriptorSet,
-    mut views: impl Iterator<Item = (u32, vk::ImageView)>,
+    mut views: impl Iterator<Item = (u32, vk::ImageView, vk::ImageLayout)>,
     write: impl FnOnce(&[vk::WriteDescriptorSet<'_>]),
 ) {
     let Some(first) = views.next() else {
@@ -7173,12 +7201,12 @@ fn with_input_writes(
     };
     let mut infos = [(0, [vk::DescriptorImageInfo::default()]); IN_PLACE_COLORS as usize];
     let mut count = 0;
-    for (at, (color, view)) in std::iter::once(first).chain(views).enumerate() {
+    for (at, (color, view, layout)) in std::iter::once(first).chain(views).enumerate() {
         infos[at] = (
             color,
             [vk::DescriptorImageInfo::default()
                 .image_view(view)
-                .image_layout(vk::ImageLayout::GENERAL)],
+                .image_layout(layout)],
         );
         count = at + 1;
     }

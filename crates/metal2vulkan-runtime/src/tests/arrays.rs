@@ -497,7 +497,7 @@ mod on_device {
                 false => 0,
             };
             let planes = core.translator.profile().second_planes();
-            let inputs = !core.feedback_loop;
+            let inputs = core.render_pass_inputs;
             let made = (buffers, planes, inputs, core.arrays.fetch_elements);
             let memory = unsafe {
                 core.instance

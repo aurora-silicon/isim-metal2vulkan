@@ -9,9 +9,22 @@ fn input_updates_keep_sparse_bindings_and_live_image_infos() {
     // Every subset includes the empty, full, first-only and last-only updates. The view
     // values distinguish slots and catch a packed array being used as binding numbers.
     for mask in 0..1u32 << IN_PLACE_COLORS {
+        let layout_for = |color: u32| {
+            if color % 2 == 0 {
+                vk::ImageLayout::GENERAL
+            } else {
+                vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT
+            }
+        };
         let views = (0..IN_PLACE_COLORS)
             .filter(|color| mask & (1 << color) != 0)
-            .map(|color| (color, vk::ImageView::from_raw(100 + u64::from(color))));
+            .map(|color| {
+                (
+                    color,
+                    vk::ImageView::from_raw(100 + u64::from(color)),
+                    layout_for(color),
+                )
+            });
         let mut calls = 0;
         with_input_writes(set, views, |writes| {
             calls += 1;
@@ -36,7 +49,7 @@ fn input_updates_keep_sparse_bindings_and_live_image_infos() {
                 assert_eq!(info.image_view.as_raw(), 100 + u64::from(color));
                 assert_eq!(
                     info.image_layout.as_raw(),
-                    vk::ImageLayout::GENERAL.as_raw()
+                    layout_for(color).as_raw()
                 );
                 assert_eq!(info.sampler, vk::Sampler::null());
             }

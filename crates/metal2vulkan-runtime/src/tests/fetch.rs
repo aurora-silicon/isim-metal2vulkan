@@ -102,21 +102,30 @@ pub(crate) mod on_device {
     /// device without the loop, the input attachment usage, where the read may go in place
     /// (`inputs`).
     fn form(device: &Device, looped: bool, inputs: bool) -> Form {
-        match (device.core().tile_image_color_read, looped, inputs) {
-            (true, _, true) => Form::TileImage,
-            (_, true, _) => Form::Loop,
-            (_, false, true) => Form::InPlace {
+        match (
+            device.core().tile_image_color_read,
+            device.core().render_pass_inputs,
+            looped,
+            inputs,
+        ) {
+            (true, _, _, true) => Form::TileImage,
+            (_, true, _, true) => Form::InPlace {
                 ordered: device.core().raster_order,
             },
-            (_, false, false) => Form::Copy,
+            (_, _, true, _) => Form::Loop,
+            (_, _, false, true) => Form::InPlace {
+                ordered: device.core().raster_order,
+            },
+            (_, _, false, false) => Form::Copy,
         }
     }
 
     /// Whether a fetch of `color` on `device` reads in place where the function's read may:
     /// through coherent tile-image reads on a feedback-loop device, or through input attachments
-    /// on a device without the feedback loop.
+    /// on a device using render-pass inputs.
     fn inputs(device: &Device, color: &Texture) -> bool {
-        device.core().tile_image_color_read || (!device.core().feedback_loop && color.takes_input())
+        device.core().tile_image_color_read
+            || (device.core().render_pass_inputs && color.takes_input())
     }
 
     /// A pass over `color`, cleared to `clear`, of `draws` draws of the triangle over the whole

@@ -2196,7 +2196,7 @@ impl Device {
         // Without the loop, a colour render target whose swapchain gives its images the input
         // attachment usage is its own input in a render pass object's subpass, at home in the
         // general layout, the one such a pass renders it in (`crate::render_pass`).
-        let inputs = !core.feedback_loop
+        let inputs = core.render_pass_inputs
             && plan.aspects == vk::ImageAspectFlags::COLOR
             && (swapchain.image_usage).contains(
                 vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::INPUT_ATTACHMENT,
@@ -3606,7 +3606,7 @@ fn check_over(
     // attachment (`Plan::linear_inputs`); else a pass that attaches it takes the no inputs form.
     let renders = plan.aspects == vk::ImageAspectFlags::COLOR
         && plan.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT);
-    if !spilled && extent && features && !core.feedback_loop && renders && attached {
+    if !spilled && extent && features && core.render_pass_inputs && renders && attached {
         plan.linear_inputs = true;
         plan.linear_inputs = fits(laid_extent(core, shape, plan, laid));
     }
@@ -4460,7 +4460,7 @@ fn planned(
     // which is what a device compresses none of, not the layout. Else a pass that attaches it
     // takes the no inputs form.
     let input = vk::ImageUsageFlags::INPUT_ATTACHMENT;
-    let inputs = !core.feedback_loop
+    let inputs = core.render_pass_inputs
         && properties.is_some()
         && plan.aspects == vk::ImageAspectFlags::COLOR
         && image_usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
@@ -4505,7 +4505,7 @@ fn planned(
     // Without the loop, the second plane of a colour render target takes the input attachment
     // usage where the device's image format query makes it so at the texture's extent
     // (`Plan::plane_inputs`), so an own-inputs render pass can read it in place via `subpassLoad`.
-    if !core.feedback_loop && plan.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT) {
+    if core.render_pass_inputs && plan.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT) {
         plan.plane_inputs = true;
         plan.plane_inputs = plan.second_of(d).is_some_and(plane_fits);
     }
@@ -10992,7 +10992,7 @@ impl Device {
             format: plan.format,
             usage: plan.linear_usage(),
             looped: plan.reads_attachments() && self.core().feedback_loop,
-            inputs: !self.core().feedback_loop
+            inputs: self.core().render_pass_inputs
                 && plan.aspects == vk::ImageAspectFlags::COLOR
                 && plan.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT),
             view_formats: plan.view_formats.clone(),

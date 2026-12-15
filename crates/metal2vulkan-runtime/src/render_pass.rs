@@ -146,6 +146,11 @@ pub(crate) struct Shape {
     depth_stencil: Option<u32>,
     /// The depth and stencil attachment's resolve, with its depth and its stencil mode.
     depth_stencil_resolve: Option<(u32, vk::ResolveModeFlags, vk::ResolveModeFlags)>,
+    /// Whether the drawing subpass requires a feedback-loop self-dependency
+    /// (`VK_DEPENDENCY_FEEDBACK_LOOP_BIT_EXT` + `SHADER_READ`), set after `feedback_moves`
+    /// transitions an attachment into `ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT` on a device that
+    /// combines render pass inputs with the attachment feedback loop.
+    feedback_loop: bool,
 }
 
 impl Shape {
@@ -191,6 +196,7 @@ impl Shape {
             resolves: Vec::new(),
             depth_stencil,
             depth_stencil_resolve: None,
+            feedback_loop: false,
         }
     }
 
@@ -319,17 +325,32 @@ impl Shape {
         }
         let two_subpasses = core.adreno_two_subpasses && self.two_subpasses();
         let active = u32::from(two_subpasses);
-        // The own inputs form's self-dependency on the drawing subpass: a barrier recorded inside
-        // it orders its colour attachment writes before its input attachment reads, by region
-        // (`VUID-VkSubpassDependency2-srcSubpass-06810`).
+        // Self-dependency on the drawing subpass:
+        // - For the own inputs form, orders colour attachment writes before input attachment reads
+        //   by region (`VUID-VkSubpassDependency2-srcSubpass-06810`).
+        // - When an attachment was moved into `ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT` on a device
+        //   combining render pass inputs with the feedback loop, includes `SHADER_READ` and
+        //   `VK_DEPENDENCY_FEEDBACK_LOOP_BIT_EXT`.
+        let feedback = self.feedback_loop && core.feedback_loop;
+        let mut dst_access = vk::AccessFlags::empty();
+        if self.inputs.is_some() {
+            dst_access |= vk::AccessFlags::INPUT_ATTACHMENT_READ;
+        }
+        if feedback {
+            dst_access |= vk::AccessFlags::SHADER_READ;
+        }
+        let mut dep_flags = vk::DependencyFlags::BY_REGION;
+        if feedback {
+            dep_flags |= vk::DependencyFlags::FEEDBACK_LOOP_EXT;
+        }
         let dependency = vk::SubpassDependency2::default()
             .src_subpass(active)
             .dst_subpass(active)
             .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
             .dst_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
             .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
-            .dst_access_mask(vk::AccessFlags::INPUT_ATTACHMENT_READ)
-            .dependency_flags(vk::DependencyFlags::BY_REGION);
+            .dst_access_mask(dst_access)
+            .dependency_flags(dep_flags);
         let mut subpasses = Vec::with_capacity(if two_subpasses { 2 } else { 1 });
         if two_subpasses {
             let mut load_subpass = vk::SubpassDescription2::default()
@@ -344,9 +365,9 @@ impl Shape {
         // Kept with the rasterization-order flag too, so a barrier the encoder records inside the
         // subpass stays legal (`VUID-vkCmdPipelineBarrier2-None-07889`); the flag orders the reads
         // without it.
-        let mut dependencies = match self.inputs {
-            Some(_) => vec![dependency],
-            None => Vec::new(),
+        let mut dependencies = match self.inputs.is_some() || feedback {
+            true => vec![dependency],
+            false => Vec::new(),
         };
         if two_subpasses {
             let mut src_stage = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
@@ -1010,15 +1031,16 @@ pub(crate) fn can_defer_own_inputs(core: &Core, pass: &Pass, desc: &RenderPassDe
         && desc.visibility_result_buffer.is_none()
 }
 
-/// What a pass's begins name, on `core`'s device without the feedback loop.
+/// What a pass's begins name, on `core`'s device using render pass input attachments.
 ///
 /// Err: [`Error::Vulkan`] where a render pass object or a framebuffer cannot be made.
 pub(crate) fn begun(core: &Arc<Core>, pass: &Pass) -> Result<Begun, Error> {
-    begun_form(core, pass, true, own_inputs(pass))
+    begun_form(core, pass, true, own_inputs(pass), false)
 }
 
 /// What a pass's begins name, in the explicit `inputs` form (`own_inputs` when true, `no_inputs`
-/// when false), with optional memoryless store discards when `allow_discard` is true.
+/// when false), with optional memoryless store discards when `allow_discard` is true and
+/// `feedback_loop` self-dependency state.
 ///
 /// Err: [`Error::Vulkan`] where a render pass object or a framebuffer cannot be made.
 pub(crate) fn begun_for(
@@ -1026,8 +1048,9 @@ pub(crate) fn begun_for(
     pass: &Pass,
     inputs: bool,
     allow_discard: bool,
+    feedback_loop: bool,
 ) -> Result<Begun, Error> {
-    begun_form(core, pass, allow_discard, inputs)
+    begun_form(core, pass, allow_discard, inputs, feedback_loop)
 }
 
 fn begun_form(
@@ -1035,6 +1058,7 @@ fn begun_form(
     pass: &Pass,
     allow_discard: bool,
     inputs: bool,
+    feedback_loop: bool,
 ) -> Result<Begun, Error> {
     let passes = &core.render_passes;
     let mut laid: Vec<Laid> = Vec::new();
@@ -1125,6 +1149,7 @@ fn begun_form(
         resolves,
         depth_stencil,
         depth_stencil_resolve,
+        feedback_loop,
     };
     let begin = kept.pass(core, &shape)?;
     let framebuffer = kept.framebuffer(core, &begin, pass, &laid)?;

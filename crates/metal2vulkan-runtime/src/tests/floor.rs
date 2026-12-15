@@ -3352,11 +3352,19 @@ fn fetch_elements_follows_available_descriptor_headroom() {
 
 /// A driver reporting both `ATTACHMENT_READ_EXTENSIONS` and
 /// `VK_EXT_rasterization_order_attachment_access` without coherent `VK_EXT_shader_tile_image`
-/// (such as Mesa Turnip on Adreno 6xx/7xx) takes ordered subpass input attachments instead of
-/// bare feedback-loop dynamic rendering, while coherent tile-image reads keep dynamic rendering.
+/// (such as Mesa Turnip on Adreno 6xx/7xx) selects ordered subpass input attachments
+/// (`Capabilities::render_pass_inputs()`) while keeping `feedback_loop` enabled as a fallback for
+/// passes whose planes exceed `IN_PLACE_COLORS` or cannot take input usage. Coherent tile-image
+/// reads and feedback-loop-only drivers keep dynamic rendering (`!render_pass_inputs()`).
 #[test]
 fn ordered_input_attachments_preferred_over_bare_feedback_loop() {
     use metal2vulkan::device::{VkExtension, VkFeature};
+    // Baseline device without feedback loop uses render pass inputs.
+    let no_loop = decide(&at_the_floor()).unwrap_or_else(|below| panic!("{below}"));
+    assert!(!no_loop.feedback_loop);
+    assert!(no_loop.render_pass_inputs());
+
+    // Feedback loop without raster_order takes dynamic rendering alone.
     let mut device = at_the_floor();
     device
         .extensions
@@ -3364,6 +3372,13 @@ fn ordered_input_attachments_preferred_over_bare_feedback_loop() {
     for feature in ATTACHMENT_READS {
         *(feature.field)(&mut device.features) = vk::TRUE;
     }
+    let loop_only = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+    assert!(loop_only.feedback_loop);
+    assert!(!loop_only.raster_order);
+    assert!(!loop_only.render_pass_inputs());
+
+    // Feedback loop + raster_order without coherent shader_tile_image: keeps feedback_loop
+    // enabled as a fallback while selecting ordered render-pass inputs.
     device
         .extensions
         .push(ash::ext::rasterization_order_attachment_access::NAME.to_owned());
@@ -3373,22 +3388,23 @@ fn ordered_input_attachments_preferred_over_bare_feedback_loop() {
         .rasterization_order_color_attachment_access = vk::TRUE;
 
     let caps = decide(&device).unwrap_or_else(|below| panic!("{below}"));
-    assert!(!caps.feedback_loop);
+    assert!(caps.feedback_loop);
     assert!(caps.raster_order);
     assert!(!caps.tile_image_color_read);
+    assert!(caps.render_pass_inputs());
     assert_eq!(
         caps.features.feedback_loop.attachment_feedback_loop_layout,
-        vk::FALSE
+        vk::TRUE
     );
     assert_eq!(
         caps.features
             .feedback_loop_dynamic
             .attachment_feedback_loop_dynamic_state,
-        vk::FALSE
+        vk::TRUE
     );
     assert_eq!(
         caps.features.local_read.dynamic_rendering_local_read,
-        vk::FALSE
+        vk::TRUE
     );
     assert_eq!(
         caps.features
@@ -3397,22 +3413,22 @@ fn ordered_input_attachments_preferred_over_bare_feedback_loop() {
         vk::TRUE
     );
     for ext in ATTACHMENT_READ_EXTENSIONS {
-        assert!(!caps.extensions.contains(ext));
+        assert!(caps.extensions.contains(ext));
     }
     assert!(caps
         .extensions
         .contains(&ash::ext::rasterization_order_attachment_access::NAME));
     let enables = crate::floor::shader_enables(&caps);
-    assert!(!enables
+    assert!(enables
         .features
         .contains(&VkFeature::AttachmentFeedbackLoopLayout));
-    assert!(!enables
+    assert!(enables
         .extensions
         .contains(&VkExtension::ExtAttachmentFeedbackLoopLayout));
-    assert!(!enables
+    assert!(enables
         .features
         .contains(&VkFeature::DynamicRenderingLocalRead));
-    assert!(!enables
+    assert!(enables
         .extensions
         .contains(&VkExtension::KhrDynamicRenderingLocalRead));
     assert!(enables
@@ -3422,7 +3438,7 @@ fn ordered_input_attachments_preferred_over_bare_feedback_loop() {
         .extensions
         .contains(&VkExtension::ExtRasterizationOrderAttachmentAccess));
 
-    // Unaccelerated shader_tile_image still prefers ordered input attachments.
+    // Unaccelerated shader_tile_image still prefers ordered input attachments with loop fallback.
     device
         .extensions
         .push(ash::ext::shader_tile_image::NAME.to_owned());
@@ -3432,9 +3448,10 @@ fn ordered_input_attachments_preferred_over_bare_feedback_loop() {
         .shader_tile_image_color_read_access = vk::TRUE;
     device.tile_image.shader_tile_image_coherent_read_accelerated = vk::FALSE;
     let unaccel = decide(&device).unwrap_or_else(|below| panic!("{below}"));
-    assert!(!unaccel.feedback_loop);
+    assert!(unaccel.feedback_loop);
     assert!(unaccel.raster_order);
     assert!(!unaccel.tile_image_color_read);
+    assert!(unaccel.render_pass_inputs());
 
     // Coherent accelerated shader_tile_image takes dynamic rendering with tile-image reads.
     device.tile_image.shader_tile_image_coherent_read_accelerated = vk::TRUE;
@@ -3442,6 +3459,7 @@ fn ordered_input_attachments_preferred_over_bare_feedback_loop() {
     assert!(tiled.feedback_loop);
     assert!(tiled.tile_image_color_read);
     assert!(!tiled.raster_order);
+    assert!(!tiled.render_pass_inputs());
     for ext in ATTACHMENT_READ_EXTENSIONS {
         assert!(tiled.extensions.contains(ext));
     }

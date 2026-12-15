@@ -79,7 +79,7 @@ mod on_device {
             ] {
                 let reading = state(name, &device, reading);
                 let color = readable(&device, PixelFormat::RGBA8Unorm, 1, index);
-                let inputs = !looped && color.takes_input();
+                let inputs = device.core().render_pass_inputs && color.takes_input();
                 // The upload that moves the new target to its home layout, in a submission apart.
                 let upload = queue.command_buffer().expect("a command buffer");
                 (upload.record_for_test(&[], |_, _| {})).expect("a command buffer's commands");
@@ -122,14 +122,14 @@ mod on_device {
                     after.first_use_waits - before.first_use_waits,
                     after.rendering_interrupts - before.rendering_interrupts,
                 ];
-                let (form, want) = match (looped, own_pixel, inputs && own_pixel) {
-                    (true, true, _) => (
+                let (form, want) = match (inputs && own_pixel, looped, own_pixel) {
+                    (true, _, _) => ("the input attachment, in place", [0, 2, 2, 0, 0, 0, 0]),
+                    (false, true, true) => (
                         "the feedback loop, ordered at its pixels",
                         [2, 0, 1, 0, 0, 0, 1],
                     ),
-                    (true, false, _) => ("the feedback loop", [2, 0, 0, 0, 0, 0, 2]),
-                    (false, _, true) => ("the input attachment, in place", [0, 2, 2, 0, 0, 0, 0]),
-                    (false, _, false) => ("its shadow", [0, 0, 0, 1, 0, 0, 1]),
+                    (false, true, false) => ("the feedback loop", [2, 0, 0, 0, 0, 0, 2]),
+                    (false, false, _) => ("its shadow", [0, 0, 0, 1, 0, 0, 1]),
                 };
                 assert_eq!(
                     counted, want,
@@ -490,7 +490,7 @@ mod on_device {
                 encoder.end_encoding();
                 run(name, &command_buffer);
                 let after = counters.metrics();
-                let in_place = !core.feedback_loop && color.takes_input() && other.takes_input();
+                let in_place = core.render_pass_inputs && color.takes_input() && other.takes_input();
                 if in_place && native_blend {
                     assert_eq!(
                         after.in_pass_barriers - before.in_pass_barriers,
@@ -514,7 +514,7 @@ mod on_device {
             println!(
                 "in_place_reads_blended: {name}: native R32Float blend {native_blend}, pass two \
                  colours of {WIDE}x{WIDE}, {ROUNDS} rounds, in place {}",
-                !core.feedback_loop && color.takes_input() && other.takes_input()
+                core.render_pass_inputs && color.takes_input() && other.takes_input()
             );
         });
     }

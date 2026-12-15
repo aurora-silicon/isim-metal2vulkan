@@ -338,7 +338,7 @@ mod on_device {
         let d = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
         let test = Label::RenderPassObjects;
         each_device(test, |name, _, device| {
-            let looped = device.core().feedback_loop;
+            let looped = !device.core().render_pass_inputs;
             let counters = device.counters();
             let drawn = state(name, &device, &d);
             let mut buffers = Buffers::new(&device);
@@ -411,7 +411,7 @@ mod on_device {
     fn every_device_without_the_loop_makes_one_framebuffer_for_two_hundred_passes_over_one_target()
     {
         each_device(Label::FramebuffersKept, |name, _, device| {
-            let looped = device.core().feedback_loop;
+            let looped = !device.core().render_pass_inputs;
             let counters = device.counters();
             let queue = device.new_command_queue(4).expect("a queue");
             let target = color(&device);
@@ -450,7 +450,7 @@ mod on_device {
     #[test]
     fn every_device_without_the_loop_makes_a_framebuffer_for_a_new_view_on_a_freed_handle() {
         each_device(Label::FramebuffersFreedHandles, |name, _, device| {
-            let looped = device.core().feedback_loop;
+            let looped = !device.core().render_pass_inputs;
             let counters = device.counters();
             let queue = device.new_command_queue(4).expect("a queue");
             let views = counters.gauges().attachment_views;
@@ -501,7 +501,7 @@ mod on_device {
     #[test]
     fn every_device_without_the_loop_keeps_64_framebuffers_and_one_in_flight_past_them() {
         each_device(Label::FramebuffersPastBound, |name, _, device| {
-            let looped = device.core().feedback_loop;
+            let looped = !device.core().render_pass_inputs;
             let counters = device.counters();
             let gauge = || counters.gauges().framebuffers;
             let queue = device.new_command_queue(4).expect("a queue");
@@ -614,7 +614,7 @@ mod on_device {
             Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
         storing.rasterization_enabled = false;
         each_device(Label::RenderPassTwin, |name, _, device| {
-            let looped = device.core().feedback_loop;
+            let looped = !device.core().render_pass_inputs;
             let counters = device.counters();
             let plain = state(name, &device, &plain);
             let storing = state(name, &device, &storing);
@@ -686,6 +686,7 @@ mod on_device {
         each_device(Label::LazyOwnInputs, |name, _, device| {
             let adreno = device.core().adreno_two_subpasses;
             let looped = device.core().feedback_loop;
+            let uses_passes = device.core().render_pass_inputs;
             (device.grant_indices(crate::IndexClass::Texture, 4096, 1))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let plain_state = state(name, &device, &plain);
@@ -703,7 +704,7 @@ mod on_device {
             let colors = buffers.of(&device, &crate::tests::draw::on_device::floats(&colors));
             let color =
                 crate::tests::draw::on_device::readable(&device, PixelFormat::RGBA8Unorm, 1, 4096);
-            let uses_own = !looped && color.takes_input();
+            let uses_own = uses_passes && color.takes_input();
             let queue = device.new_command_queue(4).expect("a queue");
             let counters = device.counters();
             let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));

@@ -128,7 +128,7 @@ mod on_device {
             pass.color_attachments[0].texture = Some(output.clone());
             pass.color_attachments[1].texture = Some(scratch);
             pass.color_attachments[1].store_action = StoreAction::DontCare;
-            if device.core().feedback_loop {
+            if !device.core().render_pass_inputs {
                 let mut clipped = pass.clone();
                 clipped.render_area_hint = Some([1, 2, 3, 4]);
                 clipped.color_attachments[0].load_action = LoadAction::Load;
