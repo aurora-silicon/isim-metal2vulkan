@@ -2506,6 +2506,38 @@ fn is_in_place_only_refusal(error: &Error) -> bool {
             ))
 }
 
+// The ordered input variant already linked. Without that input, BGR10_XR
+// falls back to fixed-function blending at link time and may need SRC1_COLOR.
+// Keep the ordered variant alone, just as for an input-only lowering.
+fn bare_needs_dual_source(error: &metal2vulkan::error::Error) -> bool {
+    use metal2vulkan::device::VkFeature;
+    use metal2vulkan::error::{Capability, Feature, Needs};
+    let metal2vulkan::error::Error::Unsupported(u) = error else {
+        return false;
+    };
+    u.attachment_format == Some(metal2vulkan::metal::PixelFormat::BGR10XR)
+        && u.feature == Feature::DualSourceBlending
+        && u.needs == Needs::AnyOf(vec![vec![Capability::Feature(VkFeature::DualSrcBlend)]])
+}
+
+#[test]
+fn bare_dual_source_is_specific_to_bgr10() {
+    use metal2vulkan::device::VkFeature;
+    use metal2vulkan::error::{Capability, Feature, Unsupported};
+    use metal2vulkan::metal::PixelFormat;
+    let mut refusal = Unsupported::needs(
+        Feature::DualSourceBlending,
+        Capability::Feature(VkFeature::DualSrcBlend),
+    );
+    assert!(!bare_needs_dual_source(&refusal.clone().into()));
+    refusal.attachment_format = Some(PixelFormat::BGRA10XR);
+    assert!(!bare_needs_dual_source(&refusal.clone().into()));
+    refusal.attachment_format = Some(PixelFormat::BGR10XR);
+    assert!(bare_needs_dual_source(&refusal.clone().into()));
+    refusal.feature = Feature::Format;
+    assert!(!bare_needs_dual_source(&refusal.into()));
+}
+
 impl RenderCompiled {
     /// The translation of `lowered`, a descriptor whose `Function` stages are lowered
     /// ([`lower_stages`], [`recorded`]) for `content` ([`content`](Self::content)), its fragment
@@ -2532,7 +2564,11 @@ impl RenderCompiled {
                     let compiled = translating(core, of, || {
                         translator.compile_render_pipeline(&bare, budget)
                     });
-                    Some(compiled.map_err(Error::translation)?)
+                    match compiled {
+                        Ok(pipeline) => Some(pipeline),
+                        Err(error) if bare_needs_dual_source(&error) => None,
+                        Err(error) => return Err(Error::translation(error)),
+                    }
                 }
                 Err(error) if is_in_place_only_refusal(&error) => None,
                 Err(error) => return Err(error),
