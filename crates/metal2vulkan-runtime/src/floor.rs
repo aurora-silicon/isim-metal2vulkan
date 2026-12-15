@@ -88,6 +88,7 @@ pub const OPTIONAL_EXTENSIONS: &[&CStr] = &[
     ash::ext::vertex_attribute_divisor::NAME,
     ash::ext::external_memory_host::NAME,
     ash::khr::external_memory_fd::NAME,
+    ash::khr::external_fence_fd::NAME,
     ash::ext::external_memory_dma_buf::NAME,
     ash::khr::external_memory_win32::NAME,
     ash::ext::queue_family_foreign::NAME,

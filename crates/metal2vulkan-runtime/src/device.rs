@@ -1235,6 +1235,8 @@ impl Device {
         );
         let submit_calls = Arc::new(SubmitCalls::new(counters.clone()));
         let reaper = Reaper::new(counters.clone());
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        done.init_sync_wait(vk_instance, raw, &device, &capabilities.extensions);
         let live = instance.teardowns().live();
         let core = Arc::new(Core {
             instance,

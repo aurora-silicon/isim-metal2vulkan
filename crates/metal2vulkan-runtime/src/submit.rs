@@ -3958,6 +3958,8 @@ fn submit(
             None => core.recorders.give_back(core, recorder),
         }
     }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let mut sync_fd = None;
     if ok.is_ok() {
         // The host's writes to the Shared memory its command buffers and copy-ins reach are the
         // GPU's before it runs, where the Shared type is not host-coherent (`crate::coherence`).
@@ -4005,12 +4007,13 @@ fn submit(
         // buffers and each copy-in ahead of the one that takes it: counted before the calls, as
         // each call is.
         (core.counters).runtime_command_buffers((uploads.len() + copy_ins.len()) as u64);
+        let mut sync_used = false;
         let mut lost = |result, timing| {
             timed = Some(timing);
             DeviceLoss::of("vkQueueSubmit2")(result)
         };
         match calls(core, &queue, &parts, 0) {
-            Ok(()) => {}
+            Ok(used) => sync_used = used,
             Err((_, result, timing)) if !short_of_memory(result) => ok = Err(lost(result, timing)),
             Err((from, _, _)) => {
                 core.counters.count(Metric::SubmitRetries);
@@ -4030,7 +4033,7 @@ fn submit(
                 (core.pool).free_idle_now(std::time::Instant::now() + complete::LOSS_POLL);
                 queue = lock(&core.queue);
                 match calls(core, &queue, &parts, from) {
-                    Ok(()) => {}
+                    Ok(used) => sync_used = used,
                     Err((_, result, timing)) if !short_of_memory(result) => {
                         ok = Err(lost(result, timing))
                     }
@@ -4045,14 +4048,21 @@ fn submit(
                         uploads.extend(settles);
                         queue = lock(&core.queue);
                         if ok.is_ok() {
-                            if let Err((_, result, timing)) = calls(core, &queue, &parts, from) {
-                                ok = Err(lost(result, timing));
+                            match calls(core, &queue, &parts, from) {
+                                Ok(used) => sync_used = used,
+                                Err((_, result, timing)) => ok = Err(lost(result, timing)),
                             }
                         }
                     }
                 }
             }
         }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if ok.is_ok() && sync_used {
+            sync_fd = core.done.export_sync_fd();
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let _ = sync_used;
         drop(queue);
     }
     // A command buffer withdrawn from the submission sent none of its commands, so its pair of
@@ -4091,7 +4101,12 @@ fn submit(
     }
     core.done.submitted(
         core,
-        complete::Sent { value, held },
+        complete::Sent {
+            value,
+            held,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            sync_fd,
+        },
         uploads,
         copy_ins,
         finished,
@@ -4126,11 +4141,13 @@ fn calls(
     queue: &vk::Queue,
     parts: &[(u64, Vec<Staged>)],
     from: usize,
-) -> Result<(), (usize, vk::Result, Timed)> {
+) -> Result<bool, (usize, vk::Result, Timed)> {
+    let mut sync_used = false;
     for (at, (_, part)) in parts.iter().enumerate().skip(from) {
-        call(core, queue, part).map_err(|(result, timed)| (at, result, timed))?;
+        let last = at + 1 == parts.len();
+        sync_used = call(core, queue, part, last).map_err(|(result, timed)| (at, result, timed))?;
     }
-    Ok(())
+    Ok(sync_used)
 }
 
 /// Whether a failed Vulkan call answered out of host or device memory: a `vkQueueSubmit2` that so
@@ -4151,7 +4168,12 @@ pub(crate) fn short_of_memory(result: vk::Result) -> bool {
 /// began beside as it returns. A failed call answers its result with its own time in the driver
 /// and whether it met a free, for a loss's timing (`LossTiming::call_nanos`), from the reads
 /// already made for the counts.
-fn call(core: &Core, queue: &vk::Queue, part: &[Staged]) -> Result<(), (vk::Result, Timed)> {
+fn call(
+    core: &Core,
+    queue: &vk::Queue,
+    part: &[Staged],
+    last: bool,
+) -> Result<bool, (vk::Result, Timed)> {
     let merged = infos(part);
     let infos: Vec<vk::SubmitInfo2<'_>> = merged
         .iter()
@@ -4187,13 +4209,24 @@ fn call(core: &Core, queue: &vk::Queue, part: &[Staged]) -> Result<(), (vk::Resu
     };
     #[cfg(not(all(test, any(m2v_gpu, m2v_cpu_icd))))]
     let failed = false;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let fence = if last {
+        core.done
+            .sync_fence(&core.device)
+            .unwrap_or(vk::Fence::null())
+    } else {
+        vk::Fence::null()
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let (fence, _) = (vk::Fence::null(), last);
     let result = match failed {
         true => Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY),
         // SAFETY: every command buffer is executable and in no other pending submission; each
         // wait is a sparse bind's, on a signal submitted earlier, or an exported surface's
         // release point, a sync file imported into its own binary semaphore for this one wait
-        // (`crate::release`), and every signal raises its semaphore; the queue is held.
-        false => unsafe { core.device.queue_submit2(*queue, &infos, vk::Fence::null()) },
+        // (`crate::release`), and every signal raises its semaphore; the queue is held. The last
+        // part alone can take an unsignaled fence with no outstanding submission.
+        false => unsafe { core.device.queue_submit2(*queue, &infos, fence) },
     };
     let nanos = times::host_time().saturating_sub(began);
     core.counters.submit_call(nanos);
@@ -4205,7 +4238,9 @@ fn call(core: &Core, queue: &vk::Queue, part: &[Staged]) -> Result<(), (vk::Resu
         core.counters.submit_call_during_free(nanos);
     }
     let met_free = Some(met_free);
-    result.map_err(|result| (result, Timed { nanos, met_free }))
+    result
+        .map(|()| fence != vk::Fence::null())
+        .map_err(|result| (result, Timed { nanos, met_free }))
 }
 
 /// Withdraws the command buffers of the guest's from `parts`, the parts of a submission whose

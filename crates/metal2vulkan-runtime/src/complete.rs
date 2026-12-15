@@ -37,6 +37,10 @@ use crate::submit::{Ended, Finished, Upload};
 use crate::times::{self, Calibration, OwnEnd, Spans, Spent};
 use ash::vk;
 use std::collections::VecDeque;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -83,6 +87,10 @@ pub(crate) struct Done {
     pub(crate) progress: vk::Semaphore,
     /// The host signals it to wake the completion thread from a GPU wait.
     wake: vk::Semaphore,
+    /// Optional `SYNC_FD` + `eventfd` waiter used on Linux/Android to avoid busy-spinning inside
+    /// Mesa's `VK_SEMAPHORE_WAIT_ANY_BIT` fallback across timeline semaphores.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    sync_wait: std::sync::OnceLock<SyncWait>,
     /// The highest progress value the completion thread has seen reached, or, at a loss, that
     /// the lost device's idle wait covered.
     completed: AtomicU64,
@@ -95,6 +103,10 @@ pub(crate) struct Done {
 struct DoneState {
     /// Work submitted, by progress value: each retires once the progress semaphore reaches it.
     flight: VecDeque<Retiree>,
+    /// Exported `SYNC_FD` fences keyed by their submission's progress value (`Sent::value`), kept
+    /// until retired or consumed.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    syncs: VecDeque<(u64, Arc<OwnedFd>)>,
     /// Command buffers that ended without anything in flight: they retire at once.
     ended: Vec<Retiree>,
     /// Events with submitted signals the completion thread has not yet seen.
@@ -157,6 +169,89 @@ struct Retiree {
 pub(crate) struct Sent {
     pub(crate) value: u64,
     pub(crate) held: bool,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) sync_fd: Option<OwnedFd>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+struct SyncWait {
+    loader: ash::khr::external_fence_fd::Device,
+    // Queue submissions use this fence under core.queue. Teardown waits for the device.
+    fence: vk::Fence,
+    fence_pending: AtomicBool,
+    wake_fd: OwnedFd,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn drain_eventfd(fd: &OwnedFd) {
+    let mut buf = 0u64;
+    loop {
+        // SAFETY: `buf` points to 8 writable bytes; `fd` is a non-blocking eventfd.
+        let n = unsafe {
+            libc::read(
+                fd.as_raw_fd(),
+                (&raw mut buf).cast::<libc::c_void>(),
+                std::mem::size_of::<u64>(),
+            )
+        };
+        if n < 0 {
+            let err = std::io::Error::last_os_error().raw_os_error();
+            if err == Some(libc::EINTR) {
+                continue;
+            }
+            break;
+        }
+        if n == 0 {
+            break;
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn signal_eventfd(fd: &OwnedFd) {
+    let val = 1u64;
+    loop {
+        // SAFETY: `val` points to 8 readable bytes; `fd` is an eventfd.
+        let n = unsafe {
+            libc::write(
+                fd.as_raw_fd(),
+                (&raw const val).cast::<libc::c_void>(),
+                std::mem::size_of::<u64>(),
+            )
+        };
+        if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        break;
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn poll_sync_or_wake(sync_fd: &OwnedFd, wake_fd: &OwnedFd) -> bool {
+    let mut fds = [
+        libc::pollfd {
+            fd: sync_fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: wake_fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    loop {
+        // SAFETY: `fds` points to 2 valid `pollfd` entries.
+        let ret = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+        if ret < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return true;
+        }
+        return (fds[0].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP | libc::POLLNVAL))
+            != 0;
+    }
 }
 
 enum Item {
@@ -241,6 +336,8 @@ impl Done {
         Ok(Done {
             state: Mutex::new(DoneState {
                 flight: VecDeque::new(),
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                syncs: VecDeque::new(),
                 ended: Vec::new(),
                 watched: Vec::new(),
                 fire: Vec::new(),
@@ -258,10 +355,109 @@ impl Done {
             changed: Condvar::new(),
             progress,
             wake,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            sync_wait: std::sync::OnceLock::new(),
             completed: AtomicU64::new(0),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             step: Mutex::new("none yet".to_owned()),
         })
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) fn init_sync_wait(
+        &self,
+        instance: &ash::Instance,
+        physical: vk::PhysicalDevice,
+        device: &ash::Device,
+        extensions: &[&'static std::ffi::CStr],
+    ) {
+        if !extensions.contains(&ash::khr::external_fence_fd::NAME) {
+            return;
+        }
+        let info = vk::PhysicalDeviceExternalFenceInfo::default()
+            .handle_type(vk::ExternalFenceHandleTypeFlags::SYNC_FD);
+        let mut props = vk::ExternalFenceProperties::default();
+        // SAFETY: physical device is valid and Vulkan 1.1+ provides this call.
+        unsafe {
+            instance.get_physical_device_external_fence_properties(physical, &info, &mut props)
+        };
+        if !props
+            .external_fence_features
+            .contains(vk::ExternalFenceFeatureFlags::EXPORTABLE)
+        {
+            return;
+        }
+        // SAFETY: `eventfd` creates a new non-blocking cloexec fd.
+        let wake_raw = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        if wake_raw < 0 {
+            return;
+        }
+        // SAFETY: `wake_raw` is a freshly opened valid fd.
+        let wake_fd = unsafe { OwnedFd::from_raw_fd(wake_raw) };
+        let mut export = vk::ExportFenceCreateInfo::default()
+            .handle_types(vk::ExternalFenceHandleTypeFlags::SYNC_FD);
+        let fence_info = vk::FenceCreateInfo::default().push_next(&mut export);
+        // SAFETY: `device` is live and `export` lives through the call.
+        let Ok(fence) = (unsafe { device.create_fence(&fence_info, None) }) else {
+            return;
+        };
+        let loader = ash::khr::external_fence_fd::Device::new(instance, device);
+        if self
+            .sync_wait
+            .set(SyncWait {
+                loader,
+                fence,
+                fence_pending: AtomicBool::new(false),
+                wake_fd,
+            })
+            .is_err()
+        {
+            // SAFETY: `fence` was just created and never submitted.
+            unsafe { device.destroy_fence(fence, None) };
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) fn sync_fence(&self, device: &ash::Device) -> Option<vk::Fence> {
+        let sync = self.sync_wait.get()?;
+        if sync.fence_pending.load(Ordering::Acquire) {
+            // Previous `get_fence_fd` failed, so `fence` stayed attached to that submission.
+            // Reset only once Vulkan reports it signaled (VUID-vkResetFences-pFences-01123).
+            // SAFETY: `sync.fence` is held exclusively under the queue lock.
+            match unsafe { device.get_fence_status(sync.fence) } {
+                Ok(true) => {
+                    // SAFETY: `sync.fence` just returned signaled and is not in any pending submit.
+                    if unsafe { device.reset_fences(&[sync.fence]) }.is_err() {
+                        return None;
+                    }
+                    sync.fence_pending.store(false, Ordering::Release);
+                }
+                Ok(false) | Err(_) => return None,
+            }
+        }
+        Some(sync.fence)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) fn export_sync_fd(&self) -> Option<OwnedFd> {
+        let sync = self.sync_wait.get()?;
+        let info = vk::FenceGetFdInfoKHR::default()
+            .fence(sync.fence)
+            .handle_type(vk::ExternalFenceHandleTypeFlags::SYNC_FD);
+        // SAFETY: `sync.fence` was just submitted in `queue_submit2` under the queue lock.
+        match unsafe { sync.loader.get_fence_fd(&info) } {
+            Ok(fd) if fd >= 0 => {
+                // SAFETY: Vulkan transferred ownership of `fd` to us and reset `sync.fence`.
+                Some(unsafe { OwnedFd::from_raw_fd(fd) })
+            }
+            Ok(_) => None,
+            Err(_) => {
+                // `sync.fence` remains attached to the in-flight submission until signaled; defer
+                // resetting until `sync_fence()` observes `get_fence_status() == Ok(true)`.
+                sync.fence_pending.store(true, Ordering::Release);
+                None
+            }
+        }
     }
 
     /// Destroys the semaphores.
@@ -272,6 +468,10 @@ impl Done {
     pub(crate) unsafe fn destroy(&mut self, device: &ash::Device) {
         // SAFETY: the caller's contract.
         unsafe {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if let Some(sync) = self.sync_wait.take() {
+                device.destroy_fence(sync.fence, None);
+            }
             device.destroy_semaphore(self.progress, None);
             device.destroy_semaphore(self.wake, None);
         }
@@ -432,6 +632,10 @@ impl Done {
                 if state.owed {
                     return;
                 }
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                if let Some(sync) = self.sync_wait.get() {
+                    signal_eventfd(&sync.wake_fd);
+                }
             }
         }
         state.waiting = Waiting::Not;
@@ -470,10 +674,21 @@ impl Done {
         finished: Vec<Finished>,
         watch: Vec<Arc<EventInner>>,
     ) {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let Sent {
+            value,
+            held,
+            sync_fd,
+        } = sent;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let Sent { value, held } = sent;
         let (held, last) = (held.then_some(value), value);
         let part = uploads.is_empty() && copy_ins.is_empty() && finished.is_empty();
         let mut state = self.lock();
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Some(fd) = sync_fd {
+            state.syncs.push_back((value, Arc::new(fd)));
+        }
         let flight_only = watch.is_empty();
         state.cbs_in_flight += finished.len() as u64;
         if part {
@@ -888,6 +1103,8 @@ pub(crate) fn run(core: Arc<Core>) {
                 state.cbs_in_flight -= commands as u64;
                 retire.extend(state.flight.drain(..idle).map(Retiree::lost));
             }
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            state.syncs.clear();
         } else {
             if let (Some(front), Some(back)) = (state.flight.front(), state.flight.back()) {
                 // A retirement tells the guest its command buffer completed and lets it read
@@ -929,6 +1146,14 @@ pub(crate) fn run(core: Arc<Core>) {
                             .is_some_and(|retiree| retiree.value <= reached)
                         {
                             retire.extend(state.flight.pop_front());
+                        }
+                        #[cfg(any(target_os = "linux", target_os = "android"))]
+                        while state
+                            .syncs
+                            .front()
+                            .is_some_and(|(value, _)| *value <= reached)
+                        {
+                            state.syncs.pop_front();
                         }
                         // A round that took work: its time, with the command buffers still in
                         // flight, for a loss's timing (`Done::loss_timing`).
@@ -1146,19 +1371,39 @@ pub(crate) fn run(core: Arc<Core>) {
         };
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         state.waits_for.clone_from(&values);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let sync_target = state
+            .watched
+            .is_empty()
+            .then_some(target)
+            .flatten()
+            .and_then(|t| {
+                let sync = done.sync_wait.get()?;
+                let (_, fd) = state.syncs.iter().find(|(v, _)| *v == t)?;
+                drain_eventfd(&sync.wake_fd);
+                Some((sync, Arc::clone(fd)))
+            });
         drop(state);
-        let wait = vk::SemaphoreWaitInfo::default()
-            .flags(vk::SemaphoreWaitFlags::ANY)
-            .semaphores(&semaphores)
-            .values(&values);
-        // The wait's start, which a loss at it names: how long the failing wait was in the driver
-        // (`LossTiming::call_nanos`), a read at the loss alone giving its end.
+        let wait_timelines = || {
+            let wait = vk::SemaphoreWaitInfo::default()
+                .flags(vk::SemaphoreWaitFlags::ANY)
+                .semaphores(&semaphores)
+                .values(&values);
+            // SAFETY: each timeline semaphore belongs to the device and stays live
+            // while the state holds its event or the core lives.
+            unsafe { device.wait_semaphores(&wait, u64::MAX) }
+        };
         let began = times::host_time();
-        // SAFETY: every semaphore is a timeline semaphore of the device, live while the state
-        // holds its event or the core lives.
-        let result = unsafe { device.wait_semaphores(&wait, u64::MAX) };
-        // For the device tests: the wait fails as out of host memory once the driver's call
-        // returned (`Core::fail_gpu_waits`).
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let (result, consumed_fd) = if let Some((sync, sync_fd)) = sync_target {
+            let sync_ready = poll_sync_or_wake(&sync_fd, &sync.wake_fd);
+            (Ok(()), sync_ready.then_some(sync_fd))
+        } else {
+            (wait_timelines(), None)
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let result = wait_timelines();
+        // Apply the device tests' failure after either wait returns.
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         let result =
             match (core.fail_gpu_waits).try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
@@ -1173,6 +1418,16 @@ pub(crate) fn run(core: Arc<Core>) {
         state.waiting = Waiting::Not;
         // The round reads every change, an owed wake's among them.
         state.owed = false;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Some(sync_fd) = consumed_fd {
+            if let Some(pos) = state
+                .syncs
+                .iter()
+                .position(|(_, fd)| Arc::ptr_eq(fd, &sync_fd))
+            {
+                state.syncs.remove(pos);
+            }
+        }
         match result {
             Err(vk::Result::TIMEOUT) | Ok(()) => {}
             Err(result) => {
@@ -1190,6 +1445,8 @@ pub(crate) fn run(core: Arc<Core>) {
     }
     let watched = std::mem::take(&mut state.watched);
     let fired = std::mem::take(&mut state.fire);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    state.syncs.clear();
     drop(state);
     drop((watched, fired));
 }
@@ -1213,5 +1470,65 @@ impl Core {
         // SAFETY: the progress semaphore is the device's.
         let result = unsafe { self.device.wait_semaphores(&wait, nanos) };
         result != Err(vk::Result::TIMEOUT)
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+mod tests {
+    use super::*;
+
+    fn pipe_fds() -> (OwnedFd, OwnedFd) {
+        let mut fds = [-1; 2];
+        // SAFETY: `fds` points to 2 writable `c_int` entries.
+        assert_eq!(
+            unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) },
+            0
+        );
+        // SAFETY: `pipe2` returned 0, yielding two valid open file descriptors.
+        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+    }
+
+    fn nonblocking_eventfd() -> OwnedFd {
+        // SAFETY: valid flags for `eventfd`.
+        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        assert!(fd >= 0);
+        // SAFETY: `fd >= 0` is a freshly created eventfd.
+        unsafe { OwnedFd::from_raw_fd(fd) }
+    }
+
+    #[test]
+    fn poll_sync_or_wake_prefers_ready_sync_fd() {
+        let (sync_read, sync_write) = pipe_fds();
+        let wake_fd = nonblocking_eventfd();
+        let byte = 1u8;
+        // SAFETY: `byte` is 1 readable byte and `sync_write` is an open pipe write end.
+        assert_eq!(
+            unsafe { libc::write(sync_write.as_raw_fd(), (&raw const byte).cast(), 1) },
+            1
+        );
+        assert!(poll_sync_or_wake(&sync_read, &wake_fd));
+    }
+
+    #[test]
+    fn poll_sync_or_wake_returns_false_on_wake_eventfd_and_drains() {
+        let (sync_read, _sync_write) = pipe_fds();
+        let wake_fd = nonblocking_eventfd();
+        signal_eventfd(&wake_fd);
+        assert!(!poll_sync_or_wake(&sync_read, &wake_fd));
+        drain_eventfd(&wake_fd);
+        let mut buf = 0u64;
+        // SAFETY: `buf` is 8 writable bytes and `wake_fd` is non-blocking.
+        let n = unsafe {
+            libc::read(
+                wake_fd.as_raw_fd(),
+                (&raw mut buf).cast(),
+                std::mem::size_of::<u64>(),
+            )
+        };
+        assert_eq!(n, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EAGAIN)
+        );
     }
 }
