@@ -128,8 +128,7 @@ fn refused_blend(e: ExtendedUnormColor) -> Error {
 }
 
 /// Plan a shader-emulated RGB blend for color attachment `color` (`RGB10A8_2P_XR10` or
-/// `BGR10_XR`) strictly over the ordered in-place input-attachment path
-/// (`VK_EXT_rasterization_order_attachment_access` + `LoweringInputs::input_attachments`).
+/// `BGR10_XR`) through ordered subpass inputs or coherent tile images.
 /// Retains the pipeline refusal whenever primitive-order reads of every destination plane the
 /// blend uses cannot be guaranteed (e.g. feedback-loop / dynamic-rendering paths, `bare` passes
 /// without input attachments, devices without rasterization-order color attachment access,
@@ -146,7 +145,11 @@ fn plan_shader_blend(
     if e.plane.is_some() && cx.inputs.multisampled {
         return Err(Unsupported::format_use(FormatCause::TwoPlaneSamples).into());
     }
-    let ordered = VkFeature::RasterizationOrderColorAttachmentAccess;
+    let ordered = if cx.inputs.tile_image_attachments {
+        VkFeature::ShaderTileImageColorReadAccess
+    } else {
+        VkFeature::RasterizationOrderColorAttachmentAccess
+    };
     if !cx.profile.fields().enabled.features.contains(&ordered) {
         return Err(refused_blend(e));
     }

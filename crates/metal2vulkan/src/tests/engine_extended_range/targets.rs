@@ -1566,3 +1566,47 @@ fn ordered_r32_add_reads_the_input_only_without_native_blend() {
         check_words_valid(&words, &f.requirements, p).unwrap();
     }
 }
+
+/// watchOS backboardd uses SourceIn with a separate destination alpha plane.
+#[test]
+fn tile_image_source_in_reads_both_planes_without_subpass_descriptors() {
+    use crate::device::{Device, VkExtension, VkFeature};
+    use crate::metal::BlendFactor;
+    use crate::pipeline::sym::ResourceKind;
+
+    let Some(bc) = fixture() else { return };
+    let mut desc = crate::pipeline::testing::description("lavapipe").expect("profile");
+    desc.features
+        .remove(&VkFeature::RasterizationOrderColorAttachmentAccess);
+    desc.extensions.insert(VkExtension::ExtShaderTileImage);
+    desc.features
+        .insert(VkFeature::ShaderTileImageColorReadAccess);
+    let device = Device::from_queries(desc).expect("tile image device");
+    let p = device.profile();
+    let mut r = RenderLinkInputs::new();
+    let mut c = ColorAttachmentDescriptor::new(PixelFormat::RGB10A82PXR10);
+    c.blending_enabled = true;
+    c.source_rgb_blend_factor = BlendFactor::DestinationAlpha;
+    c.source_alpha_blend_factor = BlendFactor::DestinationAlpha;
+    r.color_attachments[0] = Some(c);
+    r.color_attachments[1] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA16Float));
+    let mut inputs = fragment_inputs(&r, p);
+    inputs.input_attachments =
+        crate::pipeline::color_writes::input_attachments(&r.color_attachments, false, p);
+    inputs.tile_image_attachments = true;
+    let v = compile(&bc, "rt6_fill_vertex", p).expect("vertex");
+    let f = compile_with(&bc, "rt6_fill_rgba16float", p, &inputs).expect("tile blend");
+    assert!(!f
+        .interface
+        .descriptors
+        .iter()
+        .any(|d| matches!(d.slot.kind, ResourceKind::InputAttachment(_))));
+    let linked = link(&[&v, &f], &render(&r), p).expect("tile link");
+    let colors = &linked.graphics.as_ref().unwrap().color_attachments;
+    assert!(colors[0].unwrap().blend.is_none());
+    assert!(colors[2].unwrap().blend.is_some());
+    let words = relocate(&f, &linked.table).expect("relocate");
+    check_words_valid(&words, &f.requirements, p).expect("valid SPIR-V");
+    inputs.input_attachments.remove(&2);
+    assert!(compile_with(&bc, "rt6_fill_rgba16float", p, &inputs).is_err());
+}

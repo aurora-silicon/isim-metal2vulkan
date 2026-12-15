@@ -423,9 +423,7 @@ pub fn graphics_state(
                                 if !crate::pipeline::extended_blend::shader_blend_supported(
                                     a.pixel_format,
                                     &b,
-                                ) || !p.fields().enabled.features.contains(
-                                    &crate::device::requirements::VkFeature::RasterizationOrderColorAttachmentAccess,
-                                ) {
+                                ) || !f.in_place_colors.contains(&color) {
                                     return false;
                                 }
                                 let has_input = |slot: u32| {
@@ -436,7 +434,15 @@ pub fn graphics_state(
                                             )
                                     })
                                 };
-                                if !f.in_place_colors.contains(&color) || !has_input(color) {
+                                let features = &p.fields().enabled.features;
+                                if !has_input(color) {
+                                    // Tile images are addressed by Location, not descriptors.
+                                    // Lowering checked every required plane. An ordinary color
+                                    // fetch can also be in place, so preserve native blends.
+                                    return features.contains(&VkFeature::ShaderTileImageColorReadAccess)
+                                        && !crate::pipeline::extended_blend::covered(a.pixel_format, &b, p);
+                                }
+                                if !features.contains(&VkFeature::RasterizationOrderColorAttachmentAccess) {
                                     return false;
                                 }
                                 if metal::format::second_plane(a.pixel_format).is_some()
