@@ -3505,7 +3505,6 @@ impl RenderCommandEncoder {
                     &self.pass,
                     own,
                     self.discard_allowed,
-                    true,
                 )?
             };
             let building = (self.building.as_mut())
@@ -6442,7 +6441,6 @@ impl RenderCommandEncoder {
                 &self.pass,
                 false,
                 self.discard_allowed,
-                !self.moved.is_empty(),
             )?;
             building.keep_render_pass(objects.held());
             self.pass.objects = Some(objects);
@@ -6628,7 +6626,6 @@ impl RenderCommandEncoder {
                 &self.pass,
                 true,
                 allow_discard,
-                !self.moved.is_empty(),
             )?
         };
         if !self.begun {

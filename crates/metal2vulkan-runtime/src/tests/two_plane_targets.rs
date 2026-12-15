@@ -1162,7 +1162,6 @@ mod on_device {
         d.fragment = Some(function(&blend, "exf_fetch_blend"));
         d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(TWO));
         each_device(Label::TwoPlaneSurfaceFetch, |name, _, device| {
-            let looped = device.core().feedback_loop;
             let state = state(name, &device, &d);
             let _textures = (device.grant_indices(IndexClass::Texture, 1, 2))
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -1171,7 +1170,9 @@ mod on_device {
                 let (buffer, surfaced, at, rows) =
                     surface_texture(name, &device, TextureUsage::RENDER_TARGET, form);
                 let alpha = surfaced.object().alpha_plane().expect("its alpha plane");
-                let inputs = !looped && surfaced.takes_input() && alpha.takes_input();
+                let inputs = device.core().render_pass_inputs
+                    && surfaced.takes_input()
+                    && alpha.takes_input();
                 let command_buffer = queue.command_buffer().expect("a command buffer");
                 let mut encoder = (command_buffer
                     .render_command_encoder(&pass(&[Some(&surfaced)], None)))
@@ -1222,6 +1223,119 @@ mod on_device {
                 drop((command_buffer, surfaced, buffer));
             }
             drop((state, queue));
+        });
+    }
+
+    /// A four-colour-attachment pass (`[RGB10A8_2P_XR10, RGBA16Float, R32Float, RGBA8Unorm]`)
+    /// places the `RGB10A8_2P_XR10` alpha plane at Vulkan attachment 4, past `IN_PLACE_COLORS`.
+    /// On devices with `feedback_loop` — including mixed-capability devices that also set
+    /// `render_pass_inputs` — `exf_fetch_blend` falls back through `FetchedPlane` and
+    /// `feedback_moves` while keeping active and compatibility render passes compatible under
+    /// Vulkan validation (`VUID-vkCmdDraw-renderPass-02684`), both on a loaded pass and on a
+    /// cleared pass interrupted mid-rendering.
+    #[test]
+    fn every_device_fetches_four_colour_two_plane_alpha_through_feedback_fallback() {
+        let Some(groups) = library(&engine_dir().join("color_groups.ll")) else {
+            return;
+        };
+        let Some(blend) = library(&engine_dir().join("exf_fetch_blend.ll")) else {
+            return;
+        };
+        let Some(reads) = library(&engine_dir().join("fpv_swizzled_reads.ll")) else {
+            return;
+        };
+        let function = |library: &Library, name| {
+            StageSource::Function(FunctionDescriptor::new(
+                library.function(name).expect("the function"),
+            ))
+        };
+        let mut d = RenderPipelineDescriptor::new(function(&groups, "cg_cover"));
+        d.fragment = Some(function(&blend, "exf_fetch_blend"));
+        d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(TWO));
+        d.color_attachments[1] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA16Float));
+        d.color_attachments[2] = Some(ColorAttachmentDescriptor::new(PixelFormat::R32Float));
+        d.color_attachments[3] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
+        let (d_rgb, da) = codes(CLEAR.map(|v| through_half(v as f32)));
+        let [r, g, b] = d_rgb.map(|c| (c as f32 - 384.0) / 510.0);
+        let alpha_in = da as f32 / 255.0;
+        each_device(Label::TwoPlaneFourColorFetch, |name, _, device| {
+            if !device.core().feedback_loop {
+                match device.new_render_pipeline_state(&d, crate::tests::no_constexpr_samplers) {
+                    Err(Error::Translation { .. }) => {}
+                    Err(other) => {
+                        panic!("{name}: unexpected refusal without feedback_loop: {other:?}")
+                    }
+                    Ok(_) => panic!(
+                        "{name}: slot-4 two-plane alpha fetch requires AttachmentFeedbackLoopLayout"
+                    ),
+                }
+                return;
+            }
+            let state = state(name, &device, &d);
+            let _textures = (device.grant_indices(IndexClass::Texture, 1, 2))
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let color0 = target(&device, 1);
+            let usage = TextureUsage::RENDER_TARGET;
+            let c1 = texture(&device, PixelFormat::RGBA16Float, usage);
+            let c2 = texture(&device, PixelFormat::R32Float, usage);
+            let c3 = texture(&device, PixelFormat::RGBA8Unorm, usage);
+            let colors = [Some(&color0), Some(&c1), Some(&c2), Some(&c3)];
+            let queue = device.new_command_queue(4).expect("a queue");
+            let counters = device.counters();
+
+            for (case, same_pass_clear) in [("load-pass", false), ("clear-pass", true)] {
+                let before = counters.metrics();
+                if !same_pass_clear {
+                    let cb = queue.command_buffer().expect("a clear command buffer");
+                    let encoder = cb
+                        .render_command_encoder(&pass(&colors, Some(CLEAR)))
+                        .unwrap_or_else(|e| panic!("{name} {case} clear: {e}"));
+                    encoder.end_encoding();
+                    run(name, &cb);
+                }
+                let cb = queue.command_buffer().expect("a draw command buffer");
+                let clear = same_pass_clear.then_some(CLEAR);
+                let mut encoder = cb
+                    .render_command_encoder(&pass(&colors, clear))
+                    .unwrap_or_else(|e| panic!("{name} {case}: {e}"));
+                encoder
+                    .set_render_pipeline_state(&state)
+                    .unwrap_or_else(|e| panic!("{name} {case}: {e}"));
+                encoder
+                    .draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
+                    .unwrap_or_else(|e| panic!("{name} {case} draw: {e}"));
+                encoder.end_encoding();
+                run(name, &cb);
+                let after = counters.metrics();
+                assert!(
+                    after.attachment_loop_reads > before.attachment_loop_reads,
+                    "{name} {case}: expected feedback-loop fallback draw"
+                );
+
+                let words = read(&color0, 4);
+                let bytes = plane_bytes(name, &device, &reads, &color0);
+                for (i, &byte) in bytes.iter().enumerate() {
+                    let (x, y) = (i as u32 % SIDE, i as u32 / SIDE);
+                    let (color, top) = word(&words, i);
+                    assert_eq!(top, 0, "{name} {case}: high bits at ({x}, {y})");
+                    let got = (color, u32::from(byte));
+                    let want = codes([
+                        (x as f32 + 0.5 + r) * 0.5,
+                        (y as f32 + 0.5 + g) * 0.5,
+                        (1.0 + b) * 0.5,
+                        (alpha_in - 0.5) * 0.5,
+                    ]);
+                    assert!(
+                        near(got, want),
+                        "{name} {case}: ({x}, {y}): {got:?} vs {want:?}"
+                    );
+                }
+            }
+            println!(
+                "two_plane_four_color_fetch: {name}: render_pass_inputs={}, both planes exact",
+                device.core().render_pass_inputs
+            );
+            drop((color0, c1, c2, c3, state, queue));
         });
     }
 }

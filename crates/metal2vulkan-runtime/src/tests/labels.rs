@@ -1061,6 +1061,7 @@ labels! {
     TextureFactsSweep = "texture_facts_sweep",
     TextureViews = "texture_views",
     TextureViewsOfCubes = "texture_views_of_cubes",
+    TwoPlaneFourColorFetch = "two_plane_four_color_fetch",
     TwoPlaneHandleEdge = "two_plane_handle_edge",
     TwoPlaneHeapAlias = "two_plane_heap_alias",
     TwoPlaneHeapTarget = "two_plane_heap_target",

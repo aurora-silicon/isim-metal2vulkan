@@ -81,6 +81,72 @@ fn the_no_inputs_form_takes_no_input() {
 }
 
 #[test]
+fn compatibility_and_active_render_passes_share_self_dependency() {
+    let colour = form(&[A, B], 0, D, D);
+    let depth_only = form(&[], 0, D, NONE);
+
+    // Without feedback_loop: only own-inputs carries the INPUT_ATTACHMENT_READ self-dependency.
+    assert!(
+        Shape::of(&colour, true).self_dependency(false)
+            == Some((
+                vk::AccessFlags::INPUT_ATTACHMENT_READ,
+                vk::DependencyFlags::BY_REGION,
+            ))
+    );
+    assert!(Shape::of(&colour, false).self_dependency(false).is_none());
+    assert!(
+        Shape::of(&depth_only, true).self_dependency(false)
+            == Some((
+                vk::AccessFlags::INPUT_ATTACHMENT_READ,
+                vk::DependencyFlags::BY_REGION,
+            ))
+    );
+    assert!(Shape::of(&depth_only, false)
+        .self_dependency(false)
+        .is_none());
+
+    // With feedback_loop on mixed-capability devices: compatibility and active shapes emit the
+    // exact same feedback-capable self-dependency so `feedback_moves` preserves compatibility
+    // (`VUID-vkCmdDraw-renderPass-02684`).
+    let own = Shape::of(&colour, true);
+    let want_own = Some((
+        vk::AccessFlags::INPUT_ATTACHMENT_READ | vk::AccessFlags::SHADER_READ,
+        vk::DependencyFlags::BY_REGION | vk::DependencyFlags::FEEDBACK_LOOP_EXT,
+    ));
+    assert!(own.self_dependency(true) == want_own);
+    assert!(own.resumed().self_dependency(true) == want_own);
+    assert!(
+        own.discarding(DiscardMask {
+            colors: 0b1,
+            depth: false,
+            stencil: false,
+        })
+        .self_dependency(true)
+            == want_own
+    );
+
+    let bare = Shape::of(&colour, false);
+    let want_bare = Some((
+        vk::AccessFlags::SHADER_READ,
+        vk::DependencyFlags::BY_REGION | vk::DependencyFlags::FEEDBACK_LOOP_EXT,
+    ));
+    assert!(bare.self_dependency(true) == want_bare);
+    assert!(bare.resumed().self_dependency(true) == want_bare);
+
+    // Depth-only passes have no colour attachments and take no feedback-loop dependency.
+    assert!(Shape::of(&depth_only, false)
+        .self_dependency(true)
+        .is_none());
+    assert!(
+        Shape::of(&depth_only, true).self_dependency(true)
+            == Some((
+                vk::AccessFlags::INPUT_ATTACHMENT_READ,
+                vk::DependencyFlags::BY_REGION,
+            ))
+    );
+}
+
+#[test]
 fn single_sample_colour_own_inputs_takes_two_subpasses() {
     let one = |colors: &[vk::Format]| Form {
         colors: colors.to_vec(),
