@@ -8791,16 +8791,18 @@ pub(crate) trait TextureObject {
     }
 
     /// Whether its bytes are reached through it and its views alone, by its
-    /// [`hazard_id`](Self::hazard_id) (`crate::unseen`): it lies over no buffer, in no surface's
-    /// memory, which every texture of the surface reaches, and, where `aliased`, placements of the
-    /// device's heaps sharing memory (`crate::alias`), in no heap.
-    fn bytes_alone(&self, aliased: bool) -> bool {
-        self.object().named.is_none()
-            && (self.object().image_of()).is_some_and(|image| match &image._under {
-                None => true,
-                Some(Under::Heap { .. }) => !aliased,
-                Some(Under::Buffer { .. } | Under::Surface { .. }) => false,
-            })
+    /// [`hazard_id`](Self::hazard_id) (`crate::unseen`), and whether they lie in a heap, where
+    /// another placement's may meet them (`crate::alias`): `None` for one over a buffer or in a
+    /// surface's memory, which every texture of the surface reaches.
+    fn bytes_alone(&self) -> Option<bool> {
+        if self.object().named.is_some() {
+            return None;
+        }
+        match &self.object().image_of()?._under {
+            None => Some(false),
+            Some(Under::Heap { .. }) => Some(true),
+            Some(Under::Buffer { .. } | Under::Surface { .. }) => None,
+        }
     }
 
     /// Of a texture in place over a buffer, the memory a command reaches through it, as the

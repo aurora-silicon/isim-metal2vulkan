@@ -1075,6 +1075,7 @@ labels! {
     VertexLoopEnables = "vertex_loop_enables",
     VertexStrides = "vertex_strides",
     VertexWaits = "vertex_waits",
+    VertexWaitsHeap = "vertex_waits_heap",
     VertexWaitsPlanes = "vertex_waits_planes",
     VertexWaitsResolve = "vertex_waits_resolve",
     ViewLoopReads = "view_loop_reads",

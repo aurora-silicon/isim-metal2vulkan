@@ -2747,7 +2747,6 @@ impl Building {
     /// barrier (`crate::unseen`): the textures at its slots by name, and anything else, a resource
     /// declared beside them or one reached through an address among it, as memory.
     fn unseen_dispatch(&mut self, interface: &Interface, accesses: &Accesses<'_>) {
-        let aliased = self.aliased();
         let memory = interface.writes_unbound
             || (interface.buffers.iter()).any(|(_, access)| access.writes())
             || (accesses.declared.iter()).any(|(_, access, ..)| access.writes());
@@ -2759,9 +2758,9 @@ impl Building {
             let Some(Some(texture)) = accesses.textures.get(slot as usize) else {
                 continue;
             };
-            match texture.bytes_alone(aliased) {
-                true => self.unseen.texture(texture.hazard_id()),
-                false => self.unseen.memory(),
+            match texture.bytes_alone() {
+                Some(placed) => self.unseen.texture(texture.hazard_id(), placed),
+                None => self.unseen.memory(),
             }
         }
     }

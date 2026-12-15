@@ -127,7 +127,7 @@
 //! are the device's ([`PrecisionNote::DeviceDepthBias`]); a state that tests or writes depth
 //! carries [`PrecisionNote::DepthDenormals`].
 
-use crate::alias;
+use crate::alias::{self, Placement};
 use crate::buffer::{Buffer, BufferInner, BufferObject};
 use crate::command::{Building, CommandBuffer, Unbound};
 use crate::counters::{home_moves, Gauge, Metric};
@@ -4883,14 +4883,12 @@ impl RenderCommandEncoder {
             || factors.is_some_and(|(buffer, _)| buffer.managed_overs().is_some())
             || (patch_buffers.iter().flatten()).any(|buffer| buffer.managed_overs().is_some())
             || overs;
-        self.vertex_waits(commands)?;
+        let [patch_indices, control_points] = patch_buffers;
+        let read = [index_buffer, arguments, patch_indices, control_points];
+        self.vertex_waits(commands, read)?;
         self.draw_aliases()?;
         match each {
-            true => {
-                let [patch_indices, control_points] = patch_buffers;
-                let index = [index_buffer, arguments, patch_indices, control_points];
-                self.draw_reaches(reads, index, overs, commands)?
-            }
+            true => self.draw_reaches(reads, read, overs, commands)?,
             false => {
                 self.clear_attachment_reads();
                 self.overs_after(commands);
@@ -6695,12 +6693,11 @@ impl RenderCommandEncoder {
             building.unseen.memory();
             return;
         }
-        let aliased = building.aliased();
         let resolves = pass.resolving.then(|| pass.resolves()).into_iter().flatten();
         for texture in (pass.targets().map(|t| &t.texture)).chain(resolves.map(|r| &r.texture)) {
-            match texture.bytes_alone(aliased) {
-                true => building.unseen.texture(texture.hazard_id()),
-                false => building.unseen.memory(),
+            match texture.bytes_alone() {
+                Some(placed) => building.unseen.texture(texture.hazard_id(), placed),
+                None => building.unseen.memory(),
             }
         }
     }
@@ -6711,16 +6708,36 @@ impl RenderCommandEncoder {
     /// One may where it writes
     /// (`Draws::vertex_writes`), as the command may still read what it writes over; where the
     /// state's vertex stages read textures at all (`Draws::vertex_textures`) and one of those at
-    /// its slots was written since the last barrier that did, or it reads beyond its slots; and
-    /// any may of the `commands` of an indirect command buffer, whose states the encoder does not
-    /// see.
-    fn vertex_waits(&mut self, commands: bool) -> Result<(), Error> {
+    /// its slots was written since the last barrier that did, or it reads beyond its slots; where
+    /// such a texture is placed in a heap ([`Unseen::placed`](crate::unseen::Unseen::placed)) and
+    /// the draw may read a placement whose bytes another's meet before its fragments, through a
+    /// slot, a vertex or tessellation factor buffer, one of `read` (its indices, arguments and
+    /// patches) or beyond them; and any may of the `commands` of an indirect command buffer, whose
+    /// states the encoder does not see.
+    fn vertex_waits(&mut self, commands: bool, read: [Option<&Buffer>; 4]) -> Result<(), Error> {
         let building = (self.building.as_ref())
             .expect("an encoder holds its command buffer's recording until it ends");
         let unseen = &building.unseen;
         if unseen.vertices_wait() {
             return Ok(());
         }
+        let met = |place: Option<&Arc<Placement>>| place.is_some_and(|place| place.linked());
+        let placed = |draws: &Draws| {
+            let vertex =
+                |&&(at, _, access): &&(usize, u32, Access)| at != FRAGMENT && access.reads();
+            let slots = (draws.buffers.iter().filter(vertex))
+                .filter_map(|&(at, slot, _)| self.tables[at].buffer(slot));
+            let inputs = (draws.bindings.iter())
+                .filter_map(|binding| self.tables[VERTEX].buffer(binding.index));
+            let factors = self.factors.as_ref().map(|(buffer, _)| &**buffer);
+            let read = read.into_iter().flatten().map(BufferObject::object);
+            (draws.reads_unbound && building.aliased())
+                || (slots.chain(inputs).chain(factors).chain(read))
+                    .any(|buffer| met(buffer.placement()))
+                || (draws.textures.iter().filter(vertex))
+                    .filter_map(|&(at, slot, _)| self.tables[at].texture(slot))
+                    .any(|texture| met(texture.placement()))
+        };
         let waits = commands
             || self.pipeline.as_ref().is_some_and(|state| {
                 let draws = &state.inner.compiled.draws;
@@ -6732,6 +6749,7 @@ impl RenderCommandEncoder {
                 };
                 draws.vertex_writes
                     || (draws.vertex_textures && (draws.reads_unbound || written()))
+                    || (unseen.placed() && placed(draws))
             });
         match waits {
             true => self.ordered(),

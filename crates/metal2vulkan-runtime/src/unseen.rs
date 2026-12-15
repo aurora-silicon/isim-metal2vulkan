@@ -20,10 +20,13 @@
 //! (`RenderCommandEncoder::vertex_waits`). What else a vertex stage reads, its buffers, indices and
 //! indirect arguments, is memory no such command wrote.
 //!
-//! Only a texture of memory of its own is kept by name: one over a buffer, or placed in a heap
-//! while placements there share memory (`crate::alias`), counts as memory. A barrier that reaches
-//! every command, a segment's end among them, starts over, so nothing is here at a command
-//! buffer's start.
+//! A texture over a buffer, or in a surface's memory, counts as memory: what else lies there is
+//! read under another name. One placed in a heap is kept by name, though another placement may lie
+//! over its bytes (`crate::alias`). What a command wrote there is nothing to that one, which holds
+//! undefined contents until a write of its own, kept here in its turn; but a program may read it
+//! all the same, so while a placed texture is here a draw whose vertex stages read a placement
+//! whose bytes another's meet waits too ([`Unseen::placed`]). A barrier that reaches every command,
+//! a segment's end among them, starts over, so nothing is here at a command buffer's start.
 
 use crate::command::Owed;
 use crate::record::Reach;
@@ -37,6 +40,8 @@ const MOST: usize = 64;
 pub(crate) struct Unseen {
     /// The hazard id (`Texture::hazard_id`) of each texture written.
     textures: Vec<u32>,
+    /// One of them is placed in a heap.
+    placed: bool,
     /// Something else was.
     memory: bool,
     /// A render pass's first barrier since then left its vertex stages out.
@@ -47,7 +52,7 @@ impl Unseen {
     /// A barrier reached every command: every write before it is seen.
     pub(crate) fn seen(&mut self) {
         self.textures.clear();
-        (self.memory, self.narrowed) = (false, false);
+        (self.placed, self.memory, self.narrowed) = (false, false, false);
     }
 
     /// A render pass's first barrier reaches its fragments alone.
@@ -55,9 +60,10 @@ impl Unseen {
         self.narrowed = true;
     }
 
-    /// A command wrote the texture of hazard id `texture`: memory of its own, which is reached as
-    /// a texture alone.
-    pub(crate) fn texture(&mut self, texture: u32) {
+    /// A command wrote the texture of hazard id `texture`: memory that is reached as a texture
+    /// alone, its own or, where `placed`, its heap's.
+    pub(crate) fn texture(&mut self, texture: u32, placed: bool) {
+        self.placed |= placed;
         if self.textures.contains(&texture) {
             return;
         }
@@ -81,6 +87,11 @@ impl Unseen {
     /// barrier left them out since the last one that reached every command.
     pub(crate) fn vertices_wait(&self) -> bool {
         !self.narrowed
+    }
+
+    /// Whether one of the textures is placed in a heap, whose bytes another placement's may meet.
+    pub(crate) fn placed(&self) -> bool {
+        self.placed
     }
 
     /// Whether the texture of hazard id `texture` is.
@@ -126,12 +137,12 @@ mod tests {
         let mut unseen = Unseen::default();
         for owed in [Owed::PassEnd, Owed::EncoderEnd] {
             unseen.seen();
-            unseen.texture(7);
+            unseen.texture(7, false);
             assert!(matches!(unseen.pass(Some(owed)), Reach::Fragments));
             unseen.memory();
             assert!(matches!(unseen.pass(Some(owed)), Reach::Commands));
             // A texture written after it takes nothing back.
-            unseen.texture(8);
+            unseen.texture(8, false);
             assert!(matches!(unseen.pass(Some(owed)), Reach::Commands));
         }
         unseen.seen();
@@ -158,14 +169,29 @@ mod tests {
         let mut unseen = Unseen::default();
         assert!(unseen.vertices_wait());
         for id in (0..MOST as u32).chain(0..4) {
-            unseen.texture(id);
+            unseen.texture(id, false);
         }
         unseen.narrowed();
         assert!(!unseen.vertices_wait() && unseen.textures_alone());
         assert!(unseen.holds(0) && unseen.holds(MOST as u32 - 1) && !unseen.holds(MOST as u32));
-        unseen.texture(MOST as u32);
+        unseen.texture(MOST as u32, false);
         assert!(!unseen.textures_alone());
         unseen.seen();
         assert!(unseen.textures_alone() && unseen.vertices_wait() && !unseen.holds(0));
+    }
+
+    /// A placed texture narrows a barrier as another does, and is known for one until every
+    /// command sees it, kept by name before or not.
+    #[test]
+    fn a_placed_texture_is_known_until_every_command_sees_it() {
+        let mut unseen = Unseen::default();
+        unseen.texture(7, false);
+        assert!(!unseen.placed());
+        unseen.texture(7, true);
+        unseen.texture(8, false);
+        assert!(unseen.placed() && unseen.textures_alone());
+        assert!(matches!(unseen.pass(Some(Owed::PassEnd)), Reach::Fragments));
+        unseen.seen();
+        assert!(!unseen.placed());
     }
 }

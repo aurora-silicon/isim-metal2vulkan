@@ -5,6 +5,9 @@
 //! renderings, and the draw reads what the pass rendered; a draw that reads no such texture has
 //! none.
 //!
+//! A texture placed in a heap is known by name as another is, and a draw whose vertex function
+//! reads a placement that shares its memory with another waits too.
+//!
 //! What a pass's end copies, after the barrier that moves its attachments home, is memory that the
 //! vertex stages after the pass wait for: a two-plane target's store and a resolve's copy into a
 //! buffer.
@@ -19,9 +22,10 @@ use crate::tests::draw::on_device::{library, pass, read, readable, run, state, S
 use crate::tests::labels::Label;
 use crate::texture::TextureObject;
 use crate::{
-    ClearColor, ColorAttachmentDescriptor, Error, FunctionDescriptor, HostBytes, IndexClass,
-    LoadAction, MemoryClass, PixelFormat, PrimitiveType, Region, RenderPipelineDescriptor,
-    StageSource, StorageMode, StoreAction, Texture, TextureDescriptor, TextureType, TextureUsage,
+    ClearColor, ColorAttachmentDescriptor, CommandBuffer, Error, FunctionDescriptor, HeapRange,
+    HostBytes, IndexClass, LoadAction, MemoryClass, PixelFormat, PrimitiveType, Region,
+    RenderPipelineDescriptor, StageSource, StorageMode, StoreAction, Texture, TextureDescriptor,
+    TextureType, TextureUsage,
 };
 use metal2vulkan_devtools::fixtures_dir;
 
@@ -120,6 +124,102 @@ fn every_device_draws_what_an_earlier_pass_rendered_through_a_vertex_texture() {
             "{name}: barriers, one for each pass that reads what the pass before it rendered, and \
              renderings ended for one, where the passes render at home"
         );
+    });
+}
+
+/// The same of textures placed in a heap: a pass after one that rendered `alone`, whose bytes no
+/// other placement's meet, leaves its vertex stages out of its first barrier, and has another
+/// where its draw's vertex function reads `alone`, or `shared`, whose memory another placement
+/// shares; a pass whose draws read a texture of memory of its own has none.
+#[test]
+fn every_device_waits_for_a_placed_texture_where_a_vertex_function_may_read_it() {
+    let Some(library) = library(&fixtures_dir().join("examples/icb_direct_arguments.ll")) else {
+        return;
+    };
+    let function = |name| {
+        StageSource::Function(FunctionDescriptor::new(
+            library.function(name).expect("the function"),
+        ))
+    };
+    let mut d = RenderPipelineDescriptor::new(function("texture_vertex"));
+    d.fragment = Some(function("plain_fragment"));
+    d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
+    each_device(Label::VertexWaitsHeap, |name, _, device| {
+        (device.grant_indices(IndexClass::Texture, 4096, 8))
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        let reading = state(name, &device, &d);
+        let len = MemoryClass::Private.block_len();
+        let block = (device.take_block(MemoryClass::Private, len))
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        let heap = HeapRange {
+            block: block.id,
+            offset: 0,
+            len,
+        };
+        let mut t =
+            TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, SIDE, SIDE);
+        t.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
+        t.storage_mode = StorageMode::Private;
+        let fit = (device.heap_texture_size_and_align(&t))
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        let stride = fit.size.next_multiple_of(fit.align);
+        let place = |at: u64, index| {
+            (device.new_heap_texture(&t, Some(index), heap, at * stride))
+                .unwrap_or_else(|error| panic!("{name}: {error}"))
+        };
+        let [alone, shared, over] = [(0, 4096), (1, 4097), (1, 4098)].map(|(at, i)| place(at, i));
+        let targets: Vec<Texture> = (0..3)
+            .map(|i| readable(&device, PixelFormat::RGBA8Unorm, 1, 4099 + i))
+            .collect();
+        let ok = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
+        let clear = |commands: &CommandBuffer, texture: &Texture, color| {
+            let mut cleared = pass(texture, None);
+            cleared.color_attachments[0].load_action = LoadAction::Clear;
+            cleared.color_attachments[0].clear_color = color;
+            (commands.render_command_encoder(&cleared))
+                .unwrap_or_else(|error| panic!("{name}: {error}"))
+                .end_encoding();
+        };
+        let queue = device.new_command_queue(4).expect("a queue");
+        let before = queue.command_buffer().expect("a command buffer");
+        clear(&before, &shared, ClearColor::new(0.0, 0.0, 1.0, 1.0));
+        clear(&before, &targets[2], ClearColor::new(0.0, 1.0, 0.0, 1.0));
+        run(name, &before);
+        let counters = device.counters();
+        settled(&device);
+        let before = counters.metrics();
+        let command_buffer = queue.command_buffer().expect("a command buffer");
+        let draw = |source: &Texture, target: &Texture| {
+            let mut encoder = (command_buffer.render_command_encoder(&pass(target, None)))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            ok(encoder.set_vertex_texture(Some(source), 0));
+            ok(encoder.set_render_pipeline_state(&reading));
+            ok(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+            ok(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+            encoder.end_encoding();
+        };
+        clear(&command_buffer, &alone, ClearColor::new(1.0, 0.0, 0.0, 1.0));
+        draw(&alone, &targets[0]);
+        clear(&command_buffer, &alone, ClearColor::new(0.0, 0.0, 0.0, 1.0));
+        // Green, which the command buffer before rendered.
+        draw(&targets[2], &targets[1]);
+        clear(&command_buffer, &alone, ClearColor::new(0.0, 0.0, 0.0, 1.0));
+        draw(&shared, &targets[2]);
+        run(name, &command_buffer);
+        let after = counters.metrics();
+        let [red, green, blue] = [[255u8, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]]
+            .map(|texel| texel.repeat((SIDE * SIDE) as usize));
+        for (at, (target, want)) in targets.iter().zip([red, green, blue]).enumerate() {
+            assert!(read(target, 4) == want, "{name}: target {at}'s texels");
+        }
+        let home = targets[0].renders_at_home() && alone.renders_at_home();
+        assert_eq!(
+            after.other_barriers - before.other_barriers,
+            if home { 2 } else { 0 },
+            "{name}: barriers for the reads of `alone` and `shared`"
+        );
+        drop((alone, shared, over, targets, command_buffer, queue));
+        (device.release_block(block)).unwrap_or_else(|error| panic!("{name}: {error}"));
     });
 }
 
