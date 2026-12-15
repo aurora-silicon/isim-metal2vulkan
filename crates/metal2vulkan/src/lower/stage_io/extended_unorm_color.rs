@@ -190,7 +190,11 @@ fn plan_shader_blend(
     if let Some(slot) = plane_input {
         cx.families.fragment.inputs.insert(slot, SampledType::Float);
     }
-    cx.families.fragment.in_place_colors.insert(color, false);
+    let swizzle = match e.pixel_format == PixelFormat::BGRA10XR {
+        true => crate::lower::fragment::InPlaceSwizzle::SwapRb,
+        false => crate::lower::fragment::InPlaceSwizzle::Identity,
+    };
+    cx.families.fragment.in_place_colors.insert(color, swizzle);
     cx.facts.insert(RuntimeFact::FramebufferFetch { color });
     crate::lower::fragment::fetch::plan_sample(cx)?;
     cx.precision.insert(PrecisionNote::ExtendedRangeFetch);

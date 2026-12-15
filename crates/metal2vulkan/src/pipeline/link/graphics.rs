@@ -733,12 +733,13 @@ pub fn graphics_state(
     };
     let textured = textured_fetches(r, fs)?;
     let reads_input = fs.is_some_and(|f| {
-        f.descriptors.iter().any(|d| {
-            matches!(
-                d.slot.kind,
-                crate::pipeline::sym::ResourceKind::InputAttachment(_)
-            )
-        })
+        !f.in_place_colors.is_empty()
+            || f.descriptors.iter().any(|d| {
+                matches!(
+                    d.slot.kind,
+                    crate::pipeline::sym::ResourceKind::InputAttachment(_)
+                )
+            })
     });
     let rasterization_samples = samples(r.raster_sample_count)?;
     // A fetched attachment or input attachment is read at the invocation's own

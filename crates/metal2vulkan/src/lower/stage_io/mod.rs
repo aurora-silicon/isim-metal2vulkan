@@ -431,8 +431,8 @@ pub struct StageIoPlan {
     /// output each return stores as the codes' fractions, or the corrected source of their blend
     /// (`extended_unorm_color::encode`).
     pub extended_unorm: BTreeMap<u32, crate::pipeline::lower_inputs::ExtendedUnormColor>,
-    /// The `RGB10A8_2P_XR10` and `BGR10_XR` attachments whose RGB blend is computed in the
-    /// fragment shader over ordered in-place input attachment reads
+    /// The `RGB10A8_2P_XR10`, `BGR10_XR` and `BGRA10_XR` attachments whose blend is computed in
+    /// the fragment shader over in-place input attachment or coherent tile image reads
     /// (`extended_unorm_color::ShaderBlend`), leaving Vulkan's color-plane blend off.
     pub extended_unorm_shader_blends: BTreeMap<u32, extended_unorm_color::ShaderBlend>,
     /// The word attachments whose `float` or `half` output each return stores as the word Metal

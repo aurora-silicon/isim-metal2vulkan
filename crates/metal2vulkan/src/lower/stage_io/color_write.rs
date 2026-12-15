@@ -90,7 +90,7 @@ pub(crate) fn plan(
             .fragment
             .in_place_colors
             .entry(color)
-            .or_insert(false);
+            .or_insert(crate::lower::fragment::InPlaceSwizzle::Identity);
         cx.facts
             .insert(crate::pipeline::facts::RuntimeFact::FramebufferFetch { color });
         crate::lower::fragment::fetch::plan_sample(cx)?;

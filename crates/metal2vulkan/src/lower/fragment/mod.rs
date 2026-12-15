@@ -145,6 +145,18 @@ impl FamilyStrategy for FragmentStrategy {
     }
 }
 
+/// Channel remapping applied when a color attachment is read in place through its identity-swizzled
+/// input attachment or tile image (`FragmentPlan::in_place_colors`, `input::color_texel`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InPlaceSwizzle {
+    /// Image channels match Metal's RGBA order.
+    Identity,
+    /// `A8Unorm` held in `R8_UNORM`: move image red to alpha `(0, 0, 0, r)`.
+    AlphaInRed,
+    /// `BGRA10_XR` held in `R16G16B16A16_UNORM`: swap red and blue `[2, 1, 0, 3]`.
+    SwapRb,
+}
+
 /// The fragment family's part of the per-function plan (`select::FamilyPlans`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FragmentPlan {
@@ -176,12 +188,10 @@ pub struct FragmentPlan {
     /// plane (`RGB10A8_2P_XR10`), through the second-plane array's element the consumer pushes
     /// for each (`PushField::FetchedPlane`), whose array the texture family declares.
     pub plane_fetches: BTreeSet<u32>,
-    /// The colors of `texture_fetches` the function reads in place through their input
-    /// attachments where bit 31 of the pushed word is set (`LoweringInputs::input_attachments`,
-    /// `color`), each with whether its image holds an `A8Unorm` attachment's alpha in red
-    /// (`LoweringInputs::alpha_in_red_colors`), which the read moves to alpha itself, as the
-    /// element's view's components do.
-    pub in_place_colors: BTreeMap<u32, bool>,
+    /// The colors the function reads in place through their input attachments or tile images
+    /// (`LoweringInputs::input_attachments`, `color`, `extended_unorm_color`), each with the
+    /// channel remapping needed from the identity-swizzled attachment view to Metal's RGBA order.
+    pub in_place_colors: BTreeMap<u32, InPlaceSwizzle>,
     /// Every input attachment the function declares, by color, with its image's numeric class:
     /// those of `in_place_colors` and those its in-place texture slots may read
     /// (`TexturePlan::in_place`), whose variables the texture family declares (`input`).

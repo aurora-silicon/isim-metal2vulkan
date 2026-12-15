@@ -238,11 +238,19 @@ pub(super) fn select_param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<Co
         // A two-plane colour can read in place only when its alpha is an input too.
         // With the feedback loop the alpha comes from the second-plane array instead.
         if !class.arrayed && (!plane || plane_input.is_some()) && class.sampled_type == input {
-            let alpha_in_red = cx.inputs.alpha_in_red_colors.contains(&color);
-            cx.families
-                .fragment
-                .in_place_colors
-                .insert(color, alpha_in_red);
+            let swizzle = if cx.inputs.alpha_in_red_colors.contains(&color) {
+                super::InPlaceSwizzle::AlphaInRed
+            } else if cx
+                .inputs
+                .extended_unorm_colors
+                .get(&color)
+                .is_some_and(|e| e.pixel_format == crate::metal::PixelFormat::BGRA10XR)
+            {
+                super::InPlaceSwizzle::SwapRb
+            } else {
+                super::InPlaceSwizzle::Identity
+            };
+            cx.families.fragment.in_place_colors.insert(color, swizzle);
             cx.families.fragment.inputs.insert(color, input);
         }
     }
@@ -550,7 +558,7 @@ pub(super) fn input_texel<'c>(
     else {
         return Err(cx.fail(format!("fetched color {color} is not planned")));
     };
-    let Some(&alpha_in_red) = cx.plan.families.fragment.in_place_colors.get(&color) else {
+    let Some(&swizzle) = cx.plan.families.fragment.in_place_colors.get(&color) else {
         return pushed_texel(cx, fb, color, class);
     };
     let texels = class.sampled_type;
@@ -561,7 +569,7 @@ pub(super) fn input_texel<'c>(
             cx, fb, color, class,
         )?]))
     });
-    super::input::color_texel(cx, fb, (color, word), (alpha_in_red, signed), pushed)
+    super::input::color_texel(cx, fb, (color, word), (swizzle, signed), pushed)
 }
 
 /// The texel of color `color` read through the sampled-texture array's element the consumer pushes

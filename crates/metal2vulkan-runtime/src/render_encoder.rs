@@ -5897,19 +5897,18 @@ impl RenderCommandEncoder {
             // Without the loop, a colour the pass renders as its own input attachment, which the
             // function reads through that input where its word says so, is read in place: where
             // its image holds the format itself, so the input, an attachment view, reads what the
-            // element reads (or its alpha in red, which the read moves to alpha, or `BGR10_XR` /
-            // `RGB10A8_2P_XR10`'s identity-ordered 10-bit UNORM codes, with `RGB10A8_2P_XR10`'s
-            // alpha plane read from its own input attachment).
+            // element reads (or its alpha in red, which the read moves to alpha, or `BGR10_XR`,
+            // `BGRA10_XR` and `RGB10A8_2P_XR10`'s UNORM codes, with `BGRA10_XR`'s red and blue
+            // swapped in the shader and `RGB10A8_2P_XR10`'s alpha plane read from its own input
+            // attachment).
             // A supported tile image can also supply the value without a layout change.
             let held = target.texture.emulation();
-            let pf = target.texture.descriptor().pixel_format;
-            let in_place_emulation =
-                matches!(held, FormatEmulation::Direct | FormatEmulation::AlphaInRed)
-                    || (held == FormatEmulation::ExtendedRangeUnorm
-                        && matches!(
-                            pf,
-                            crate::PixelFormat::BGR10XR | crate::PixelFormat::RGB10A82PXR10
-                        ));
+            let in_place_emulation = matches!(
+                held,
+                FormatEmulation::Direct
+                    | FormatEmulation::AlphaInRed
+                    | FormatEmulation::ExtendedRangeUnorm
+            );
             let in_place_pass = (self.own_inputs() && crate::render_pass::own_input(target))
                 || (self.core.tile_image_color_read
                     && target.stand_in.is_none()
