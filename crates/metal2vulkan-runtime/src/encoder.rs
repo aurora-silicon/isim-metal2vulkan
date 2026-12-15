@@ -2,7 +2,7 @@
 
 use crate::alias::Placement;
 use crate::arena;
-use crate::bound::{null, Descriptor};
+use crate::bound::{Descriptor, null};
 use crate::buffer::{Buffer, BufferInner, BufferObject};
 use crate::command::{Building, CommandBuffer, Owed, Unbound};
 use crate::counters::{Gauge, Metric};
@@ -20,22 +20,22 @@ use crate::kernel_map::{Aliases, Chroma};
 use crate::memory::BlockId;
 use crate::over::{self, Reached, Span};
 use crate::pipeline::{
-    address_word, Compiled, ComputePipelineState, FieldValue, Form, Interface, Kernel, Need, Place,
-    VariantRefusal, Which, PUSH_STAGES, SQUARE,
+    Compiled, ComputePipelineState, FieldValue, Form, Interface, Kernel, Need, PUSH_STAGES, Place,
+    SQUARE, VariantRefusal, Which, address_word,
 };
 use crate::record::Reach;
-use crate::ring::{Placed, CHUNK};
+use crate::ring::{CHUNK, Placed};
 use crate::sampler::SamplerState;
 use crate::texture::{Region, StorageGap, Texture, TextureObject};
 use ash::vk;
-use metal2vulkan::metal::format::{integer_channels_word, BICUBIC_TEXELS_UNBOUND};
 use metal2vulkan::metal::TextureUsage;
+use metal2vulkan::metal::format::{BICUBIC_TEXELS_UNBOUND, integer_channels_word};
 use metal2vulkan::pipeline::{
-    grid_tile, nonuniform_region_bytes, region_bytes, Stage, DEEP_THREADGROUP, GRID_TILE_THREADS,
+    DEEP_THREADGROUP, GRID_TILE_THREADS, Stage, grid_tile, nonuniform_region_bytes, region_bytes,
 };
 use std::ops::BitOr;
-use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
 
 /// Metal's count of buffer argument table entries per stage.
 pub(crate) const BUFFER_SLOTS: u32 = 31;
@@ -2739,6 +2739,22 @@ impl Building {
         if wrote {
             self.wrote();
             self.unseen_dispatch(interface, accesses);
+            // Only buffer writes (bound buffer slots, declared buffer resources, or unbound BDA
+            // stores) can race with subsequent BDA vertex reads on Qualcomm proprietary drivers.
+            // Texture-only compute passes (e.g. CoreAnimation blur/backdrop/compositing) do not
+            // need a full vkQueueWaitIdle drain.
+            let wrote_buffer = interface.writes_unbound
+                || interface.buffers.iter().any(|&(slot, access)| {
+                    access.writes()
+                        && matches!(accesses.slots.get(slot as usize), Some(Slot::Buffer { .. }))
+                })
+                || accesses
+                    .declared
+                    .iter()
+                    .any(|(_, access, texture, ..)| access.writes() && texture.is_none());
+            if wrote_buffer {
+                self.note_compute_write();
+            }
         }
         wrote
     }

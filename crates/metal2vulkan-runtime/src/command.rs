@@ -577,6 +577,9 @@ pub(crate) struct Segment {
     /// What its commands did to textures over a buffer in an image of their own; once it ends,
     /// what the submit thread needs of that (`crate::over`).
     pub(crate) overs: Overs,
+    /// True when a compute dispatch in this segment wrote buffer memory on a Qualcomm proprietary
+    /// driver that needs a queue drain before subsequent graphics/compute work reads its BDA writes.
+    pub(crate) compute_wrote: bool,
     /// The Managed buffers with textures over their device copies that its commands wrote: each
     /// such texture owes its copy in from the next submission (`crate::over::ManagedOvers`).
     pub(crate) managed_written: Vec<Arc<BufferInner>>,
@@ -2035,6 +2038,26 @@ impl Building {
     /// argument read.
     pub(crate) fn wrote(&mut self) {
         self.args_unordered = true;
+    }
+
+    /// Marks the current segment as having executed a compute dispatch that writes buffer memory.
+    pub(crate) fn note_compute_write(&mut self) {
+        if self.device.core().adreno_drain_compute_bda {
+            self.last().compute_wrote = true;
+        }
+    }
+
+    /// On Qualcomm proprietary Adreno drivers, split the current segment before starting a render
+    /// pass when an earlier compute dispatch in the same command buffer wrote buffer memory, so
+    /// the submit thread can drain the queue before the vertex/binning pass reads the buffer.
+    pub(crate) fn split_after_compute_write(&mut self) -> Result<(), Error> {
+        if self.device.core().adreno_drain_compute_bda
+            && self.last().compute_wrote
+            && self.last().command.is_some()
+        {
+            self.split()?;
+        }
+        Ok(())
     }
 
     /// Whether a dispatch wrote since the last barrier that reached indirect argument reads.

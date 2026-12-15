@@ -1432,6 +1432,7 @@ fn begin(
                 && (t.attachment.image == image || planes.iter().any(|p| p.image == image))
         })
     };
+    building.split_after_compute_write()?;
     building.overs_before_pass(overs_before(), whole)?;
     let opens = building.opens_command_buffer();
     let full_area = pass.render_area.offset == vk::Offset2D { x: 0, y: 0 }

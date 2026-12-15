@@ -290,6 +290,9 @@ pub(crate) struct Core {
     /// bind, the image of a texture since released; bound again before the draw, it sampled its
     /// texture.
     pub(crate) rebinds_arrays: bool,
+    /// Whether the queue must drain after compute buffer writes so subsequent BDA vertex reads
+    /// observe them (`VK_DRIVER_ID_QUALCOMM_PROPRIETARY`).
+    pub(crate) adreno_drain_compute_bda: bool,
     pub(crate) counters: Counters,
     /// What the device's timestamps count.
     pub(crate) ticks: Ticks,
@@ -1196,6 +1199,7 @@ impl Device {
         let qualcomm = vulkan12.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY;
         let adreno_two_subpasses = qualcomm;
         let rebinds_arrays = qualcomm;
+        let adreno_drain_compute_bda = qualcomm;
         let driver_id = vulkan12.driver_id.as_raw();
         if std::env::var_os("M2V_DUMP_SPIRV").is_some() {
             eprintln!(
@@ -1264,6 +1268,7 @@ impl Device {
             unified_memory,
             adreno_two_subpasses,
             rebinds_arrays,
+            adreno_drain_compute_bda,
             counters,
             ticks,
             calibrated,

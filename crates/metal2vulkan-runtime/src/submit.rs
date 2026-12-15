@@ -76,18 +76,18 @@ use crate::capture::{self, Changes, CopyIn, Modified};
 use crate::coherence::{self, Point, Range, Ranges};
 use crate::command::{self, CbInner, CommandBufferError, DeviceLoss, Handler, Pending, Segment};
 use crate::complete;
-use crate::counters::{home_moves, Counters, Gauge, Metric, Part, Site};
-use crate::device::{lock, Core};
+use crate::counters::{Counters, Gauge, Metric, Part, Site, home_moves};
+use crate::device::{Core, lock};
 use crate::error::Error;
 use crate::event::EventInner;
 use crate::fault::{self, Timed};
 use crate::fill;
 use crate::handed::{self, Hand, Handed, HandedList, Owed};
-use crate::memory::{Block, BlockId, Due, Pass, Wake, QUIET_NANOS};
+use crate::memory::{Block, BlockId, Due, Pass, QUIET_NANOS, Wake};
 use crate::over::{self, Leans, PrivateOvers};
 use crate::queue::QueueInner;
 use crate::record::{self, Reach, Recorder};
-use crate::staging::{At, Oldest, Region, Stage, BAND_LEN, REGIONS, REGION_LEN};
+use crate::staging::{At, BAND_LEN, Oldest, REGION_LEN, REGIONS, Region, Stage};
 use crate::texture::{Homing, Image, OverCopy, Restoring, TextureInner, TextureObject, Zeroing};
 use crate::times;
 use ash::vk;
@@ -909,13 +909,13 @@ struct Batch {
     /// meet those, for writes already submitted, with their images, which the upload keeps.
     backs: Vec<over::Back>,
     /// The Managed buffers its segments wrote whose textures over their device copies owe their
-    /// copies in once it is submitted, each once for each command buffer that wrote it, with that
-    /// command buffer's commit number.
-    written: Vec<(Arc<BufferInner>, u64)>,
+    /// copies in once it is submitted, each tagged with its originating `(seq, segment_index)` so
+    /// partial OOM withdrawal settles only segments whose guest commands ran.
+    written: Vec<(Arc<BufferInner>, (u64, usize))>,
     /// The textures over a Managed buffer's device copy its segments wrote, one for each segment
     /// that wrote one, whose copies back its submission settles, each with whether its copy back
-    /// is owed (`crate::command::Segment::managed_wrote`) and its command buffer's commit number.
-    wrote: Vec<(Arc<TextureInner>, bool, u64)>,
+    /// is owed (`crate::command::Segment::managed_wrote`) and its originating `(seq, segment_index)`.
+    wrote: Vec<(Arc<TextureInner>, bool, (u64, usize))>,
     /// The Managed buffers with textures over their device copies its segments reach, to which
     /// its upload takes the copies back owed by writes submitted before (`crate::over`).
     reached: Vec<Arc<BufferInner>>,
@@ -958,8 +958,27 @@ pub(crate) struct Staged {
     pub(crate) command: Option<vk::CommandBufferSubmitInfo<'static>>,
     pub(crate) signals: Vec<vk::SemaphoreSubmitInfo<'static>>,
     pub(crate) seq: Option<u64>,
+    /// Originating guest `(seq, segment_index)`, cleared on OOM withdrawal before any replacement
+    /// runtime layout-transition upload command is attached.
+    pub(crate) segment: Option<(u64, usize)>,
     pub(crate) counted: Vec<(Arc<EventInner>, u64)>,
     pub(crate) moves: Vec<vk::ImageMemoryBarrier2<'static>>,
+    /// Drain the queue after submitting this segment (Qualcomm Adreno compute->vertex BDA sync).
+    pub(crate) drain_after: bool,
+}
+
+impl Staged {
+    /// Clears the guest command buffer, originating guest segment identity, and drain marker when
+    /// withdrawing this segment after OOM, returning its command buffer's commit number if it was a
+    /// guest segment. Any replacement runtime layout-transition command attached afterwards leaves
+    /// `segment` as `None`.
+    pub(crate) fn withdraw_guest(&mut self) -> Option<u64> {
+        let seq = self.seq?;
+        self.command = None;
+        self.segment = None;
+        self.drain_after = false;
+        Some(seq)
+    }
 }
 
 /// One `VkSubmitInfo2` of a submission: the waits of its first segment, the commands of each of
@@ -968,6 +987,7 @@ pub(crate) struct Info<'a> {
     pub(crate) waits: &'a [vk::SemaphoreSubmitInfo<'static>],
     pub(crate) commands: Vec<vk::CommandBufferSubmitInfo<'static>>,
     pub(crate) signals: &'a [vk::SemaphoreSubmitInfo<'static>],
+    pub(crate) drain_after: bool,
 }
 
 /// The submit infos of a submission's segments, in order: a segment that waits on nothing joins
@@ -979,18 +999,56 @@ pub(crate) fn infos(segments: &[Staged]) -> Vec<Info<'_>> {
     let mut infos: Vec<Info<'_>> = Vec::with_capacity(1);
     for staged in segments {
         match infos.last_mut() {
-            Some(last) if staged.waits.is_empty() && last.signals.is_empty() => {
+            Some(last)
+                if staged.waits.is_empty() && last.signals.is_empty() && !last.drain_after =>
+            {
                 last.commands.extend(staged.command);
                 last.signals = &staged.signals;
+                last.drain_after = staged.drain_after;
             }
             _ => infos.push(Info {
                 waits: &staged.waits,
                 commands: staged.command.into_iter().collect(),
                 signals: &staged.signals,
+                drain_after: staged.drain_after,
             }),
         }
     }
     infos
+}
+
+/// Splits any submission part that contains an intermediate `drain_after` segment so each
+/// drained chunk is its own atomic `vkQueueSubmit2` + `vkQueueWaitIdle` unit for OOM retries and
+/// withdrawal.
+pub(crate) fn split_parts_at_drains(parts: &mut Vec<(u64, Vec<Staged>)>) {
+    if !(parts.iter().flat_map(|(_, part)| part)).any(|staged| staged.drain_after) {
+        return;
+    }
+    let old = std::mem::take(parts);
+    for (val, part) in old {
+        let mut current = Vec::new();
+        let mut iter = part.into_iter().peekable();
+        while let Some(staged) = iter.next() {
+            let drain = staged.drain_after;
+            current.push(staged);
+            if drain && iter.peek().is_some() {
+                parts.push((val, std::mem::take(&mut current)));
+            }
+        }
+        if !current.is_empty() {
+            parts.push((val, current));
+        }
+    }
+}
+
+/// Whether the guest commands of originating `segment` (`(seq, segment_index)`) remain in `parts`
+/// (i.e. were not withdrawn on OOM, even if `withdraw` replaced the segment's command buffer with
+/// a runtime layout-transition upload).
+pub(crate) fn segment_ran(parts: &[(u64, Vec<Staged>)], segment: (u64, usize)) -> bool {
+    parts
+        .iter()
+        .flat_map(|(_, part)| part)
+        .any(|staged| staged.segment == Some(segment))
 }
 
 /// A command buffer of a submission: with an error where it ended before it was submitted.
@@ -2709,14 +2767,14 @@ impl WorkState {
                 flushes.reached.push(Arc::clone(reach));
             }
         }
-        let seq = pending.seq;
+        let at = (pending.seq, pending.next);
         for buffer in &segment.managed_written {
-            if !(group.written.iter()).any(|(kept, by)| kept.id() == buffer.id() && *by == seq) {
-                group.written.push((buffer.clone(), seq));
+            if !(group.written.iter()).any(|(kept, by)| kept.id() == buffer.id() && *by == at) {
+                group.written.push((buffer.clone(), at));
             }
         }
         (group.wrote)
-            .extend((segment.managed_wrote.iter()).map(|(t, owes)| (t.clone(), *owes, seq)));
+            .extend((segment.managed_wrote.iter()).map(|(t, owes)| (t.clone(), *owes, at)));
         for buffer in &segment.managed_reached {
             if !group.reached.iter().any(|kept| kept.id() == buffer.id()) {
                 group.reached.push(buffer.clone());
@@ -2749,8 +2807,7 @@ impl WorkState {
                 }
             }
         }
-        let staged = stage(segment, seq, &mut group.watch);
-        let at = (pending.seq, pending.next);
+        let staged = stage(segment, at, &mut group.watch);
         if let Some((.., since)) =
             (fifo.held_since).take_if(|&mut (seq, next, _)| (seq, next) == at)
         {
@@ -3138,12 +3195,18 @@ fn ready(segment: &Segment) -> bool {
 /// with it. It names its command buffer, numbered `seq`, each event whose signal it counted with
 /// the value that event had submitted before, and its moves in place (`crate::alias`), for a
 /// withdrawal ([`withdraw`]).
-fn stage(segment: &Segment, seq: u64, watch: &mut Vec<Arc<EventInner>>) -> Staged {
+fn stage(
+    segment: &Segment,
+    (seq, index): (u64, usize),
+    watch: &mut Vec<Arc<EventInner>>,
+) -> Staged {
     let mut staged = Staged {
         command: segment
             .command
             .map(|command| vk::CommandBufferSubmitInfo::default().command_buffer(command)),
         seq: Some(seq),
+        segment: Some((seq, index)),
+        drain_after: segment.compute_wrote,
         ..Staged::default()
     };
     if let Some(part) = &segment.aliased {
@@ -3660,6 +3723,7 @@ fn submit(
     order_fills(core, &uploads);
     // The command buffers withdrawn from the submission ([`withdraw`]).
     let mut withdrawn: Vec<u64> = Vec::new();
+    let mut withdrew = false;
     // For the device tests: the group's first segment waits for the test's semaphore
     // (`Work::hold_next`).
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -4007,15 +4071,19 @@ fn submit(
         // buffers and each copy-in ahead of the one that takes it: counted before the calls, as
         // each call is.
         (core.counters).runtime_command_buffers((uploads.len() + copy_ins.len()) as u64);
+        split_parts_at_drains(&mut parts);
         let mut sync_used = false;
-        let mut lost = |result, timing| {
-            timed = Some(timing);
-            DeviceLoss::of("vkQueueSubmit2")(result)
+        let mut lost = |err: CallError| match err {
+            CallError::Submit(result, timing) => {
+                timed = Some(timing);
+                DeviceLoss::of("vkQueueSubmit2")(result)
+            }
+            CallError::Drain(result) => DeviceLoss::of("vkQueueWaitIdle")(result),
         };
         match calls(core, &queue, &parts, 0) {
             Ok(used) => sync_used = used,
-            Err((_, result, timing)) if !short_of_memory(result) => ok = Err(lost(result, timing)),
-            Err((from, _, _)) => {
+            Err((_, err)) if !err.short_of_memory() => ok = Err(lost(err)),
+            Err((from, _)) => {
                 core.counters.count(Metric::SubmitRetries);
                 drop(queue);
                 // The work before the part: the highest progress value the parts before it
@@ -4034,11 +4102,10 @@ fn submit(
                 queue = lock(&core.queue);
                 match calls(core, &queue, &parts, from) {
                     Ok(used) => sync_used = used,
-                    Err((_, result, timing)) if !short_of_memory(result) => {
-                        ok = Err(lost(result, timing))
-                    }
-                    Err((from, _, _)) => {
+                    Err((_, err)) if !err.short_of_memory() => ok = Err(lost(err)),
+                    Err((from, _)) => {
                         drop(queue);
+                        withdrew = true;
                         let mut settles = Vec::new();
                         match withdraw(core, &mut parts[from..], &mut settles) {
                             Ok(seqs) => withdrawn = seqs,
@@ -4050,7 +4117,7 @@ fn submit(
                         if ok.is_ok() {
                             match calls(core, &queue, &parts, from) {
                                 Ok(used) => sync_used = used,
-                                Err((_, result, timing)) => ok = Err(lost(result, timing)),
+                                Err((_, err)) => ok = Err(lost(err)),
                             }
                         }
                     }
@@ -4113,39 +4180,59 @@ fn submit(
         watch,
     );
     // Device work of the submission wrote these Managed buffers: their textures over their device
-    // copies owe their copies in from the next submission (`crate::over::ManagedOvers`). A command
-    // buffer withdrawn wrote nothing.
-    for (buffer, seq) in written {
-        if !withdrawn.contains(&seq) {
+    // copies owe their copies in from the next submission (`crate::over::ManagedOvers`). Settle
+    // per originating `(seq, segment_index)` so an earlier drained segment that succeeded before
+    // OOM settles its writes while a later withdrawn segment (even if replaced by a layout-move
+    // upload command) does not.
+    let ran = |segment: (u64, usize)| !withdrew || segment_ran(&parts, segment);
+    for (buffer, segment) in written {
+        if ran(segment) {
             buffer.over_entries().written();
         }
     }
     // Its writes of textures over a Managed buffer's device copy are submitted: the upload that
-    // leads a later submission may take their copies back. A withdrawn command buffer's owe
-    // nothing.
-    for (texture, owes, seq) in wrote {
+    // leads a later submission may take their copies back. Withdrawn segments unpend without
+    // scheduling a copy-back of unexecuted writes.
+    for (texture, owes, segment) in wrote {
         if let Some(buffer) = texture.managed_over() {
-            match withdrawn.contains(&seq) {
-                true => buffer.over_entries().unpend(texture.id()),
-                false => buffer.over_entries().settle(texture.id(), owes),
+            match ran(segment) {
+                false => buffer.over_entries().unpend(texture.id()),
+                true => buffer.over_entries().settle(texture.id(), owes),
             }
         }
     }
     withdrawn
 }
 
+enum CallError {
+    Submit(vk::Result, Timed),
+    Drain(vk::Result),
+}
+
+impl CallError {
+    fn short_of_memory(&self) -> bool {
+        matches!(self, CallError::Submit(result, _) if short_of_memory(*result))
+    }
+}
+
 /// The calls of `parts` from the one at `from`, in order ([`call`]), until one fails: that one's
-/// index, result and timing.
+/// index and error, including timing when submission itself fails.
 fn calls(
     core: &Core,
     queue: &vk::Queue,
     parts: &[(u64, Vec<Staged>)],
     from: usize,
-) -> Result<bool, (usize, vk::Result, Timed)> {
+) -> Result<bool, (usize, CallError)> {
     let mut sync_used = false;
     for (at, (_, part)) in parts.iter().enumerate().skip(from) {
         let last = at + 1 == parts.len();
-        sync_used = call(core, queue, part, last).map_err(|(result, timed)| (at, result, timed))?;
+        sync_used = call(core, queue, part, last)
+            .map_err(|(result, timed)| (at, CallError::Submit(result, timed)))?;
+        if part.last().is_some_and(|staged| staged.drain_after) {
+            // SAFETY: The queue lock spans both the submit and the drain.
+            unsafe { core.device.queue_wait_idle(*queue) }
+                .map_err(|result| (at, CallError::Drain(result)))?;
+        }
     }
     Ok(sync_used)
 }
@@ -4273,14 +4360,13 @@ fn withdraw(
         staged
             .signals
             .retain(|signal| signal.semaphore == core.done.progress);
-        let Some(seq) = staged.seq else {
+        let Some(seq) = staged.withdraw_guest() else {
             continue;
         };
         if !withdrawn.contains(&seq) {
             withdrawn.push(seq);
         }
         counted.append(&mut staged.counted);
-        staged.command = None;
         if staged.moves.is_empty() || ok.is_err() {
             continue;
         }
