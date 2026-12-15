@@ -487,6 +487,8 @@ pub(crate) struct Draws {
     pub(crate) selects_viewport: bool,
     /// The fragment function reads the primitive's index within the draw.
     pub(crate) reads_primitive_id: bool,
+    /// The fragment function reads the `FrontFacing` SPIR-V builtin (`[[front_facing]]`).
+    pub(crate) reads_front_facing: bool,
     /// A vertex function reads a draw base, which may be its `[[base_vertex]]`.
     pub(crate) reads_draw_bases: bool,
     /// The push offset of the bit the fragment function keeps its fragments for
@@ -1947,6 +1949,7 @@ fn draws(
         .collect::<Vec<_>>();
     let strides = (bindings.iter()).any(|b| matches!(b.stride, BindingStride::PerBind { .. }));
     let divided = (pipeline.vertex_input.bindings.iter()).any(|binding| binding.divisor != 1);
+    let reads_front_facing = fragment_reads_front_facing(&pipeline.stages);
     // Only a fragment stage states them.
     let mut own_pixel: Vec<u32> = (pipeline.stages.iter())
         .flat_map(|stage| stage.own_pixel_textures.iter().copied())
@@ -2011,6 +2014,7 @@ fn draws(
             }),
         selects_viewport: pipeline.graphics.writes_viewport_index,
         reads_primitive_id: pipeline.graphics.reads_primitive_id,
+        reads_front_facing,
         reads_draw_bases: pipeline
             .dependencies
             .iter()
@@ -2018,6 +2022,43 @@ fn draws(
         stencil_bit,
     };
     Ok((draws, (numbered, constexprs)))
+}
+
+/// Whether any fragment stage's SPIR-V module decorates an input with `BuiltIn FrontFacing`.
+fn fragment_reads_front_facing(stages: &[metal2vulkan::pipeline::StageModule]) -> bool {
+    const OP_FUNCTION: u32 = 54;
+    const OP_DECORATE: u32 = 71;
+    const OP_MEMBER_DECORATE: u32 = 72;
+    const DECORATION_BUILTIN: u32 = 11;
+    const BUILTIN_FRONT_FACING: u32 = 17;
+    stages
+        .iter()
+        .filter(|s| s.stage == metal2vulkan::vk::ShaderStage::FRAGMENT)
+        .any(|s| {
+            let words = &s.spirv;
+            let mut i = 5usize; // SPIR-V 5-word header
+            while i < words.len() {
+                let head = words[i];
+                let count = (head >> 16) as usize;
+                let op = head & 0xffff;
+                if count == 0 || i + count > words.len() || op == OP_FUNCTION {
+                    break;
+                }
+                if (op == OP_DECORATE
+                    && count >= 4
+                    && words[i + 2] == DECORATION_BUILTIN
+                    && words[i + 3] == BUILTIN_FRONT_FACING)
+                    || (op == OP_MEMBER_DECORATE
+                        && count >= 5
+                        && words[i + 3] == DECORATION_BUILTIN
+                        && words[i + 4] == BUILTIN_FRONT_FACING)
+                {
+                    return true;
+                }
+                i += count;
+            }
+            false
+        })
 }
 
 /// The stride source of `pipeline`'s fixed-function vertex binding `binding`, whose stride is set

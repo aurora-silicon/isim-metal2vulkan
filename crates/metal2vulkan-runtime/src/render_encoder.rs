@@ -130,12 +130,12 @@
 use crate::alias::{self, Placement};
 use crate::buffer::{Buffer, BufferInner, BufferObject};
 use crate::command::{Building, CommandBuffer, Unbound};
-use crate::counters::{home_moves, Gauge, Metric};
-use crate::depth_stencil::{BitDraws, DepthStencilState, Face, Tests, EVERY_FRAGMENT};
+use crate::counters::{Gauge, Metric, home_moves};
+use crate::depth_stencil::{BitDraws, DepthStencilState, EVERY_FRAGMENT, Face, Tests};
 use crate::device::Core;
 use crate::encoder::{
-    check_alignment, check_usage, merge, Declared, Resource, ResourceUsage, BUFFER_SLOTS,
-    SAMPLER_SLOTS, TEXTURE_SLOTS,
+    BUFFER_SLOTS, Declared, Resource, ResourceUsage, SAMPLER_SLOTS, TEXTURE_SLOTS, check_alignment,
+    check_usage, merge,
 };
 use crate::error::{
     ChromaPairsGap, DrawKind, Error, Gap, IndirectCommandsKind, Limit, Refusal, RenderPassKind,
@@ -150,14 +150,14 @@ use crate::memory::BlockId;
 use crate::mesh_draw::{self, Launch, MeshCall, MeshGrid};
 use crate::over::{self, Reached};
 use crate::pass::{
-    layout_barrier, ops, resolving, LoadAction, Pass, RenderPassDescriptor, StandIn, StoreAction,
-    Target, VisibilityResultType, YCbCrTarget,
+    LoadAction, Pass, RenderPassDescriptor, StandIn, StoreAction, Target, VisibilityResultType,
+    YCbCrTarget, layout_barrier, ops, resolving,
 };
-use crate::pipeline::{address_word, FieldValue, PUSH_STAGES};
-use crate::record::{memory_barrier, Reach};
+use crate::pipeline::{FieldValue, PUSH_STAGES, address_word};
+use crate::record::{Reach, memory_barrier};
 use crate::render::{
-    BindingStride, DrawBinding, DrawPlace, Draws, OffsetLayout, OffsetUse, Raster,
-    RenderPipelineState, FRAGMENT, MESH, OBJECT, TABLES, VERTEX,
+    BindingStride, DrawBinding, DrawPlace, Draws, FRAGMENT, MESH, OBJECT, OffsetLayout, OffsetUse,
+    Raster, RenderPipelineState, TABLES, VERTEX,
 };
 use crate::ring::Placed;
 use crate::sampler::SamplerState;
@@ -166,18 +166,18 @@ use crate::texture::{StorageGap, Texture, TextureInner, TextureObject};
 use crate::visibility::Results;
 use ash::vk;
 use metal2vulkan::bind::alpha_test_code;
-use metal2vulkan::metal::format::{integer_channels_word, FormatEmulation, BICUBIC_TEXELS_UNBOUND};
-use metal2vulkan::metal::state::{self, input_assembly, DepthStencilDescriptor};
+use metal2vulkan::metal::format::{BICUBIC_TEXELS_UNBOUND, FormatEmulation, integer_channels_word};
+use metal2vulkan::metal::state::{self, DepthStencilDescriptor, input_assembly};
 use metal2vulkan::metal::{
     CullMode, DepthClipMode, IndexType, PrimitiveType, TessellationControlPointIndexType,
     TriangleFillMode, Winding,
 };
 use metal2vulkan::pipeline::{
-    in_place_word, ConvertedPlanes, OwnKernel, PrecisionNote, Stage, YCbCrDraw, YCbCrStoreBlock,
-    INPUT_ATTACHMENT_SET, IN_PLACE, IN_PLACE_COLORS,
+    ConvertedPlanes, IN_PLACE, IN_PLACE_COLORS, INPUT_ATTACHMENT_SET, OwnKernel, PrecisionNote,
+    Stage, YCbCrDraw, YCbCrStoreBlock, in_place_word,
 };
-use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
 
 /// `MTLViewport`: an origin and size in pixels, and a depth range.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -418,7 +418,7 @@ impl Facts {
                 Some(Bound::Buffer { buffer, offset, .. }) => vertex_range(index, buffer, *offset)?,
                 Some(Bound::Bytes(placed, ..)) => (placed.buffer, placed.offset),
                 Some(Bound::Empty) | None => {
-                    return Err(Error::Refused(Refusal::NoBufferAtIndex { index }))
+                    return Err(Error::Refused(Refusal::NoBufferAtIndex { index }));
                 }
             };
             let stride = match stride {
@@ -2841,7 +2841,7 @@ impl RenderCommandEncoder {
             _ => {
                 return Err(Error::Unsupported(Gap::Draw {
                     kind: DrawKind::FillMode,
-                }))
+                }));
             }
         };
         Ok(())
@@ -3243,7 +3243,8 @@ impl RenderCommandEncoder {
         // after draws whose pipeline carries no rasterization-order flag (a fragment function
         // that reads no input attachment): their writes need a by-region barrier first.
         self.pixel_owed = self.in_place_first_pending
-            || (self.pixel_owed && !self.core.raster_order)
+            // Qualcomm's two-subpass path also needs the by-region barrier between reads.
+            || (self.pixel_owed && (!self.core.raster_order || self.core.adreno_two_subpasses))
             || (self.in_place_unflagged && self.core.raster_order);
         self.pixel_ordered(vk::AccessFlags2::INPUT_ATTACHMENT_READ)?;
         self.in_place_first_pending = false;
@@ -4497,12 +4498,14 @@ impl RenderCommandEncoder {
             }
         };
         // Without rasterization ordering, preserve the order of framebuffer fetches, and of the
-        // blends the shader computes over them, by issuing one instance, and of a list one
-        // triangle, at a time so the in-pass barrier can order their reads.
+        // blends the shader computes over them, by issuing one instance, and one point or
+        // triangle at a time so the in-pass barrier can order their reads.
         // Restart before the draw to store and reload the attachments. On Adreno 750 this
         // avoids black edges on in-place reads, without copying attachments per piece.
         // Skip draws whose shaders can observe the split or whose results prevent it.
-        if self.can_upgrade_own_inputs && !draws.in_place_colors.is_empty() {
+        if self.can_upgrade_own_inputs
+            && (!draws.in_place_colors.is_empty() || !draws.fetched.is_empty())
+        {
             self.ensure_own_inputs(true)?;
         }
         let Some(state) = &self.pipeline else {
@@ -4514,7 +4517,7 @@ impl RenderCommandEncoder {
             && !self.core.raster_order
             && self.pass.samples == vk::SampleCountFlags::TYPE_1
             && !self.results.open()
-            && !draws.in_place_colors.is_empty()
+            && (!draws.in_place_colors.is_empty() || !draws.fetched.is_empty())
             && draws.planes_fetched.is_empty()
             && !draws.patches
             && !draws.reads_primitive_id
@@ -4541,11 +4544,16 @@ impl RenderCommandEncoder {
                     ..
                 }
             );
-        // The triangles of each instance recorded, where they are split too.
-        let triangles = match call {
+        // An indexed restart resets strip parity. Without reading the index buffer we
+        // may only split that case when no state can observe the winding.
+        let facing_observable = self.cull_mode != CullMode::None
+            || draws.reads_front_facing
+            || (self.tests.stencil
+                && (self.tests.faces[0] != self.tests.faces[1]
+                    || self.stencil_reference[0] != self.stencil_reference[1]));
+        let strip = topology == vk::PrimitiveTopology::TRIANGLE_STRIP;
+        let pieces = match call {
             _ if !separate_fetches
-                || topology != vk::PrimitiveTopology::TRIANGLE_LIST
-                || restart
                 || !(split_instances || instances.is_some_and(|[count, _]| count == 1)) =>
             {
                 None
@@ -4556,33 +4564,46 @@ impl RenderCommandEncoder {
             } if !draws.reads_draw_bases && vertex_start.checked_add(vertex_count).is_some() => {
                 Some(vertex_count)
             }
-            Call::Indexed { index_count, .. } => Some(index_count),
+            Call::Indexed { index_count, .. } if !strip || !restart || !facing_observable => {
+                Some(index_count)
+            }
             _ => None,
         }
-        .filter(|&vertices| vertices > 3 && vertices.is_multiple_of(3))
-        .map(|vertices| vertices / 3);
-        if let Some([count, base]) = instances.filter(|_| split_instances || triangles.is_some()) {
+        .and_then(|vertices| match topology {
+            vk::PrimitiveTopology::POINT_LIST if vertices > 1 => Some((vertices, 1, 1)),
+            vk::PrimitiveTopology::TRIANGLE_LIST
+                if !restart && vertices > 3 && vertices.is_multiple_of(3) =>
+            {
+                Some((vertices / 3, 3, 3))
+            }
+            vk::PrimitiveTopology::TRIANGLE_STRIP if vertices > 3 => Some((vertices - 2, 1, 3)),
+            _ => None,
+        });
+        if let Some([count, base]) = instances.filter(|_| split_instances || pieces.is_some()) {
             self.order_fetch_split(fetch_split_tail)?;
+            let saved = self.winding;
+            let (n, step, width) = pieces.unwrap_or((1, 0, 0));
             for instance in 0..count {
-                for triangle in 0..triangles.unwrap_or(1) {
+                for i in 0..n {
+                    let offset = i * step;
                     let piece = match call {
-                        Call::Direct { vertex_start, .. } if triangles.is_some() => Call::Direct {
-                            vertex_start: vertex_start + 3 * triangle,
-                            vertex_count: 3,
+                        Call::Direct { vertex_start, .. } if pieces.is_some() => Call::Direct {
+                            vertex_start: vertex_start + offset,
+                            vertex_count: width,
                         },
                         Call::Indexed {
                             indices,
                             base_vertex,
                             ..
-                        } if triangles.is_some() => {
+                        } if pieces.is_some() => {
                             let size = match indices.index_type {
                                 IndexType::UInt16 => 2,
                                 IndexType::UInt32 => 4,
                             };
                             Call::Indexed {
-                                index_count: 3,
+                                index_count: width,
                                 indices: IndexBuffer {
-                                    offset: indices.offset + u64::from(3 * triangle) * size,
+                                    offset: indices.offset + u64::from(offset) * size,
                                     ..indices
                                 },
                                 base_vertex,
@@ -4590,11 +4611,19 @@ impl RenderCommandEncoder {
                         }
                         whole => whole,
                     };
-                    self.draw((topology, restart), piece, Some([1, base + instance]))?;
+                    if strip && facing_observable && i % 2 == 1 {
+                        self.set_front_facing_winding(match saved {
+                            Winding::Clockwise => Winding::CounterClockwise,
+                            Winding::CounterClockwise => Winding::Clockwise,
+                        });
+                    }
+                    let result = self.draw((topology, restart), piece, Some([1, base + instance]));
+                    if self.winding != saved {
+                        self.set_front_facing_winding(saved);
+                    }
+                    result?;
                 }
             }
-            // The in-pass barrier orders an instance drawn whole as it orders a triangle, so a
-            // split draw after either needs no restart.
             self.fetch_split_tail = true;
             return Ok(());
         }
@@ -4737,7 +4766,9 @@ impl RenderCommandEncoder {
         // (`pixel_regions`), in place or through the feedback loop, else, through the loop, the
         // global one a memory barrier owes; without the loop it copies again what it reads of
         // what the earlier draws left out of date in the shadow.
-        if (!draws.fetched.is_empty() || (self.own_inputs() && !draws.in_place_colors.is_empty()))
+        if (!draws.fetched.is_empty()
+            || (self.own_inputs()
+                && (!draws.in_place_colors.is_empty() || !draws.in_place_textures.is_empty())))
             && self.drew
         {
             self.pixel_owed = true;
@@ -6708,7 +6739,11 @@ impl RenderCommandEncoder {
             building.unseen.memory();
             return;
         }
-        let resolves = pass.resolving.then(|| pass.resolves()).into_iter().flatten();
+        let resolves = pass
+            .resolving
+            .then(|| pass.resolves())
+            .into_iter()
+            .flatten();
         for texture in (pass.targets().map(|t| &t.texture)).chain(resolves.map(|r| &r.texture)) {
             match texture.bytes_alone() {
                 Some(placed) => building.unseen.texture(texture.hazard_id(), placed),

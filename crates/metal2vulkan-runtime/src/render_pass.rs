@@ -352,7 +352,8 @@ impl Shape {
             let mut src_stage = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
             let mut dst_stage = vk::PipelineStageFlags::FRAGMENT_SHADER
                 | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
-            let mut src_access = vk::AccessFlags::COLOR_ATTACHMENT_WRITE;
+            let mut src_access =
+                vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE;
             let mut dst_access = vk::AccessFlags::INPUT_ATTACHMENT_READ
                 | vk::AccessFlags::COLOR_ATTACHMENT_READ
                 | vk::AccessFlags::COLOR_ATTACHMENT_WRITE;
@@ -361,7 +362,8 @@ impl Shape {
                     | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS;
                 src_stage |= ds_stage;
                 dst_stage |= ds_stage;
-                src_access |= vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE;
+                src_access |= vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE;
                 dst_access |= vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
                     | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE;
             }
