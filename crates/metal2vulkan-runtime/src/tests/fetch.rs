@@ -372,6 +372,40 @@ pub(crate) mod on_device {
                 "{name}"
             );
 
+            // A second split draw in the same rendering still orders every triangle,
+            // but no longer needs to store and reload the attachment between draws.
+            let counters = device.counters();
+            let before = counters.metrics().fetch_restarts_skipped;
+            let (drew, pair) = pass_with_triangles(
+                (name, &device, &queue),
+                &state,
+                (&color, [0, 0]),
+                clear,
+                2,
+                (2, 1, None),
+            );
+            drew.expect("two split draws");
+            assert_eq!(pair.in_place_reads, 4, "{name}: four triangles");
+            assert_eq!(pair.copies, 0, "{name}: no shadow copies");
+            assert_eq!(
+                pair.interrupts, counted.interrupts,
+                "{name}: no new restart"
+            );
+            assert_eq!(
+                counters.metrics().fetch_restarts_skipped - before,
+                1,
+                "{name}: only the second draw can skip its restart"
+            );
+            let texel: Vec<u8> = [40u32, 80, 120, 241]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            assert_eq!(
+                read(&color, 16),
+                texel.repeat((SIDE * SIDE) as usize),
+                "{name}: both draws see every earlier write"
+            );
+
             let mut buffers = Buffers::new(&device);
             let visibility = buffers.of(&device, &[0; 8]);
             let (drew, counted) = pass_with_triangles(

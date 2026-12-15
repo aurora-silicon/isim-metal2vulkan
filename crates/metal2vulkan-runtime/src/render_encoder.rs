@@ -1082,6 +1082,14 @@ pub struct RenderCommandEncoder {
     /// every begin or `interrupt()` restart) so the load-to-first-read barrier is never skipped
     /// after an ordinary draw or mid-pass restart.
     in_place_first_pending: bool,
+    /// The last draw recorded in the current rendering instance was a triangle of a
+    /// framebuffer-fetch draw split one triangle at a time (`separate_fetch_triangles`), with no
+    /// other draw since: the next such draw orders its reads after it by the in-pass barrier, as
+    /// each of its own triangles does, and needs no restart ([`Self::order_fetch_split`]).
+    fetch_split_tail: bool,
+    /// A draw was recorded in the current rendering instance: since the pass began, or since the
+    /// last interrupt began it again.
+    drew_here: bool,
     /// The pass's set 3, the input attachments, written at its first draw that reads in place.
     inputs: Option<vk::DescriptorSet>,
     /// Set 3 is bound in the pass's command buffer, and no bind since may have left it unbound.
@@ -1203,6 +1211,8 @@ impl CommandBuffer {
                     in_place: InPlace::default(),
                     pixel_owed: false,
                     in_place_first_pending: true,
+                    fetch_split_tail: false,
+                    drew_here: false,
                     inputs: None,
                     inputs_bound: false,
                     facts: Facts::default(),
@@ -3291,11 +3301,26 @@ impl RenderCommandEncoder {
 
     /// Restart before splitting a framebuffer-fetch draw. `ordered` clears `drew`, so first
     /// mark pending writes stale in case a fetched attachment uses a shadow.
-    fn order_fetch_split(&mut self) -> Result<(), Error> {
+    ///
+    /// No restart where the draw before this one, in this rendering instance, was itself a
+    /// split framebuffer-fetch draw (`tail`): the in-pass barrier, which orders each split
+    /// triangle's reads after the one before it, orders this draw's first triangle the same way.
+    /// Each restart stores and loads every attachment over the whole render area, a tiler's
+    /// costliest step, and Core Animation's material and blur layers draw one such draw after
+    /// another (`Metrics::fetch_restarts_skipped` counts the restarts so left out). The first
+    /// split of a rendering instance still orders the load.
+    fn order_fetch_split(&mut self, tail: bool) -> Result<(), Error> {
         // The first split must order the load even before the first draw has begun rendering.
         self.rendering()?;
         if self.drew {
             self.shadowed.iter_mut().for_each(Shadowed::barrier);
+        }
+        if tail && self.drew_here {
+            self.pixel_owed = true;
+            if let Some(building) = self.building.as_mut() {
+                building.count(Metric::FetchRestartsSkipped);
+            }
+            return Ok(());
         }
         self.ordered()
     }
@@ -4250,6 +4275,9 @@ impl RenderCommandEncoder {
         call: Call<'_>,
         instances: Option<[u32; 2]>,
     ) -> Result<(), Error> {
+        // Whether the draw before this one was a split framebuffer-fetch draw; any draw
+        // ends that, and a split one sets it again once its triangles are recorded.
+        let fetch_split_tail = std::mem::take(&mut self.fetch_split_tail);
         let Some(state) = &self.pipeline else {
             return Err(Error::Refused(Refusal::NoPipeline));
         };
@@ -4396,7 +4424,7 @@ impl RenderCommandEncoder {
                     && vertex_count.is_multiple_of(3)
                     && vertex_start.checked_add(vertex_count).is_some() =>
                 {
-                    self.order_fetch_split()?;
+                    self.order_fetch_split(fetch_split_tail)?;
                     for offset in (0..vertex_count).step_by(3) {
                         self.draw(
                             (topology, restart),
@@ -4407,6 +4435,7 @@ impl RenderCommandEncoder {
                             instances,
                         )?;
                     }
+                    self.fetch_split_tail = true;
                     return Ok(());
                 }
                 Call::Indexed {
@@ -4418,7 +4447,7 @@ impl RenderCommandEncoder {
                         IndexType::UInt16 => 2,
                         IndexType::UInt32 => 4,
                     };
-                    self.order_fetch_split()?;
+                    self.order_fetch_split(fetch_split_tail)?;
                     for offset in (0..index_count).step_by(3) {
                         let indices = IndexBuffer {
                             offset: indices.offset + u64::from(offset) * size,
@@ -4434,6 +4463,7 @@ impl RenderCommandEncoder {
                             instances,
                         )?;
                     }
+                    self.fetch_split_tail = true;
                     return Ok(());
                 }
                 _ => {}
@@ -4837,7 +4867,7 @@ impl RenderCommandEncoder {
             self.push_filled = false;
         }
         self.wrote |= writes_memory;
-        (self.drew, self.pass_drew) = (true, true);
+        (self.drew, self.pass_drew, self.drew_here) = (true, true, true);
         let (bind, first) =
             building.bind_graphics(&self.core, pipeline, (strides, self.core.feedback_loop));
         // Set 2 before the first draw of the command buffer whose pipeline reads it.
@@ -6408,6 +6438,7 @@ impl RenderCommandEncoder {
         unsafe { self.pass.begin(&core.device, self.command, true) };
         self.wrote = false;
         self.in_place_first_pending = true;
+        (self.drew_here, self.fetch_split_tail) = (false, false);
         recorded
     }
 

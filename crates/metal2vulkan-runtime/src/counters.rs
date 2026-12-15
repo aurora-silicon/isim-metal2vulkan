@@ -438,6 +438,8 @@ pub(crate) enum Metric {
     SampleInterpolatingStates,
     /// [`Metrics::rendering_interrupts`].
     RenderingInterrupts,
+    /// [`Metrics::fetch_restarts_skipped`].
+    FetchRestartsSkipped,
     /// [`Metrics::mesh_threadgroups_past_device`].
     MeshThreadgroupsPastDevice,
     /// [`Metrics::mesh_draws_launched`].
@@ -593,6 +595,7 @@ const METRIC_ORDER: [Metric; METRICS] = [
     Metric::SampleCopies,
     Metric::SampleInterpolatingStates,
     Metric::RenderingInterrupts,
+    Metric::FetchRestartsSkipped,
     Metric::MeshThreadgroupsPastDevice,
     Metric::MeshDrawsLaunched,
     Metric::MeshObjectGridsWhole,
@@ -1306,6 +1309,7 @@ struct Atomics {
     sample_copies: AtomicU64,
     sample_interpolating_states: AtomicU64,
     rendering_interrupts: AtomicU64,
+    fetch_restarts_skipped: AtomicU64,
     mesh_threadgroups_past_device: AtomicU64,
     mesh_draws_launched: AtomicU64,
     mesh_object_grids_whole: AtomicU64,
@@ -1602,6 +1606,7 @@ impl Counters {
             Metric::SampleCopies => &a.sample_copies,
             Metric::SampleInterpolatingStates => &a.sample_interpolating_states,
             Metric::RenderingInterrupts => &a.rendering_interrupts,
+            Metric::FetchRestartsSkipped => &a.fetch_restarts_skipped,
             Metric::MeshThreadgroupsPastDevice => &a.mesh_threadgroups_past_device,
             Metric::MeshDrawsLaunched => &a.mesh_draws_launched,
             Metric::MeshObjectGridsWhole => &a.mesh_object_grids_whole,
@@ -3092,6 +3097,7 @@ impl Counters {
             sample_copies: a.sample_copies.load(Relaxed),
             sample_interpolating_states: a.sample_interpolating_states.load(Relaxed),
             rendering_interrupts: a.rendering_interrupts.load(Relaxed),
+            fetch_restarts_skipped: a.fetch_restarts_skipped.load(Relaxed),
             mesh_threadgroups_past_device: a.mesh_threadgroups_past_device.load(Relaxed),
             mesh_draws_launched: a.mesh_draws_launched.load(Relaxed),
             mesh_object_grids_whole: a.mesh_object_grids_whole.load(Relaxed),
@@ -4923,6 +4929,11 @@ pub struct Metrics {
     /// moves of attachments to the feedback layout or of heap textures, and an execution's count
     /// kernel. No Metal counterpart: a Metal render encoder is one pass.
     pub rendering_interrupts: u64,
+    /// Restarts before a framebuffer-fetch draw split one triangle at a time (on a device without
+    /// rasterization order) that the encoder did not make, its rendering instance having drawn
+    /// nothing yet or its last draw being such a split draw (`crate::render_encoder`). No Metal
+    /// counterpart.
+    pub fetch_restarts_skipped: u64,
     /// Mesh draws refused because an object or mesh threadgroup was within Metal's maximum for its
     /// stage and past the state's on this device, which the stage's Vulkan limits hold
     /// ([`Limit::MeshThreadgroupThreads`](crate::Limit::MeshThreadgroupThreads)): draws the guest
