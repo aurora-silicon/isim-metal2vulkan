@@ -190,6 +190,107 @@ mod on_device {
         });
     }
 
+    /// A `Memoryless` 4-sample colour attachment with `MultisampleResolve` defers its store so
+    /// uninterrupted passes discard the multisample buffer while resolving into the persistent
+    /// target; an interruption keeps the store and resumes cleanly.
+    #[test]
+    fn multisample_resolve_discards_memoryless_source_and_survives_interruption() {
+        use crate::tests::draw::on_device::{
+            descriptor, examples, read, run, state, target as shared_target, texels, vertices,
+            BLACK, BLUE, GREEN, SIDE,
+        };
+        use crate::{
+            CullMode, LoadAction, PrimitiveType, RenderPassDescriptor, ScissorRect, StoreAction,
+        };
+        let Some(library) = examples() else {
+            return;
+        };
+        let mut pd = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        pd.raster_sample_count = 4;
+        each_device(Label::MemorylessMsaaResolve, |name, _, device| {
+            if device.core().feedback_loop {
+                return;
+            }
+            let drawn = state(name, &device, &pd);
+            let mut td = TextureDescriptor::new(
+                TextureType::Type2DMultisample,
+                PixelFormat::RGBA8Unorm,
+                SIDE,
+                SIDE,
+            );
+            td.sample_count = 4;
+            td.usage = TextureUsage::RENDER_TARGET;
+            td.storage_mode = StorageMode::Memoryless;
+            let msaa = device.new_texture_for_views(&td).unwrap();
+            let resolved = shared_target(
+                &device,
+                PixelFormat::RGBA8Unorm,
+                TextureUsage::RENDER_TARGET,
+            );
+            let mut pass = RenderPassDescriptor::default();
+            pass.color_attachments[0].texture = Some(msaa);
+            pass.color_attachments[0].load_action = LoadAction::Clear;
+            pass.color_attachments[0].store_action = StoreAction::MultisampleResolve;
+            pass.color_attachments[0].resolve_texture = Some(resolved.clone());
+            let mut buffers = Buffers::new(&device);
+            let (positions, colors) = vertices(&device, &mut buffers);
+            let queue = device.new_command_queue(4).unwrap();
+            for interrupt in [false, true] {
+                let command = queue.command_buffer().unwrap();
+                let mut encoder = command.render_command_encoder(&pass).unwrap();
+                assert!(encoder.stores_deferred());
+                encoder.set_cull_mode(CullMode::None);
+                encoder.set_render_pipeline_state(&drawn).unwrap();
+                encoder.set_vertex_buffer(Some(&positions), 0, 0).unwrap();
+                encoder.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
+                // Top half green; bottom half remains cleared black.
+                encoder
+                    .draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
+                    .unwrap();
+                if interrupt {
+                    encoder.interrupt_for_test().unwrap();
+                    assert!(!encoder.stores_deferred());
+                    // Draw blue only in the bottom half so the top half proves the
+                    // pre-interruption green survived in the memoryless MSAA attachment.
+                    encoder.set_scissor_rect(ScissorRect {
+                        x: 0,
+                        y: u64::from(SIDE / 2),
+                        width: u64::from(SIDE),
+                        height: u64::from(SIDE / 2),
+                    });
+                    encoder
+                        .draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0)
+                        .unwrap();
+                }
+                encoder.end_encoding();
+                run(name, &command);
+                let bottom = if interrupt { BLUE } else { BLACK };
+                let expected = texels(|_, y| if y < SIDE / 2 { GREEN } else { bottom });
+                assert_eq!(
+                    read(&resolved, 4),
+                    expected,
+                    "{name}: interrupt={interrupt}"
+                );
+            }
+            // StoreAndMultisampleResolve, Unknown, and Load must keep conservative stores.
+            let command = queue.command_buffer().unwrap();
+            pass.color_attachments[0].store_action = StoreAction::StoreAndMultisampleResolve;
+            let encoder = command.render_command_encoder(&pass).unwrap();
+            assert!(!encoder.stores_deferred());
+            encoder.end_encoding();
+            pass.color_attachments[0].store_action = StoreAction::Unknown;
+            let encoder = command.render_command_encoder(&pass).unwrap();
+            assert!(!encoder.stores_deferred());
+            encoder.end_encoding();
+            pass.color_attachments[0].store_action = StoreAction::MultisampleResolve;
+            pass.color_attachments[0].load_action = LoadAction::Load;
+            let encoder = command.render_command_encoder(&pass).unwrap();
+            assert!(!encoder.stores_deferred());
+            encoder.end_encoding();
+            run(name, &command);
+        });
+    }
+
     #[test]
     fn every_device_fails_a_memoryless_texture_s_blits_refuses_its_views_and_runs_the_rest() {
         each_device(Label::MemorylessRefusals, |name, _, device| {

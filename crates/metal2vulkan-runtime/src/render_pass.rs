@@ -688,6 +688,27 @@ impl Shape {
         (self.inputs.iter().flatten().enumerate()).all(|(at, input)| self.colors[at] == *input)
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_resolve(mut self, color_index: usize) -> Shape {
+        let color_at = self.colors[color_index].expect("a colour attachment to resolve");
+        let color = self.attachments[color_at as usize];
+        let resolve_at = self.attachments.len() as u32;
+        self.attachments.push(Described::color(
+            color.format,
+            vk::SampleCountFlags::TYPE_1,
+            (
+                vk::AttachmentLoadOp::DONT_CARE,
+                vk::AttachmentStoreOp::STORE,
+            ),
+            color.layout,
+        ));
+        if self.resolves.is_empty() {
+            self.resolves = vec![None; self.colors.len()];
+        }
+        self.resolves[color_index] = Some(resolve_at);
+        self
+    }
+
     pub(crate) fn stores(&self) -> Vec<vk::AttachmentStoreOp> {
         self.attachments.iter().map(|a| a.store).collect()
     }
@@ -872,14 +893,13 @@ impl Begun {
     }
 }
 
-/// Only simple colour passes with a persistent output and cleared memoryless scratch.
-/// Exclude visibility queries, late stores, internal copies, resolves and other planes. An
-/// interrupted encoder must retain even the scratch contents until the resumed draws finish.
+/// Colour passes with persistent output (stored directly or resolved) and discardable memoryless
+/// attachments (`DontCare`, or `MultisampleResolve` whose resolve target is stored directly).
+/// Exclude visibility queries, late stores, internal copies, depth/stencil, layered rendering and
+/// extra planes. An interrupted encoder must retain every attachment in memory until resumed draws
+/// finish.
 fn discardable(pass: &Pass, desc: &RenderPassDescriptor) -> u32 {
-    if pass.colors.len() < 2
-        || pass.samples != vk::SampleCountFlags::TYPE_1
-        || pass.layers != 1
-        || pass.resolving
+    if pass.layers != 1
         || !pass.planes.is_empty()
         || pass.depth.is_some()
         || pass.stencil.is_some()
@@ -892,16 +912,35 @@ fn discardable(pass: &Pass, desc: &RenderPassDescriptor) -> u32 {
     for (i, target) in pass.colors.iter().enumerate() {
         let Some(t) = target else { continue };
         let a = &desc.color_attachments[i];
-        if t.stand_in.is_some()
-            || t.ycbcr.is_some()
-            || t.resolve.is_some()
-            || a.resolve_texture.is_some()
-        {
+        if t.stand_in.is_some() || t.ycbcr.is_some() {
             return 0;
         }
         match a.store_action {
-            StoreAction::Store => stored = true,
+            StoreAction::Store => {
+                if t.resolve.is_some() || a.resolve_texture.is_some() {
+                    return 0;
+                }
+                stored = true;
+            }
             StoreAction::DontCare => {
+                if t.resolve.is_some() || a.resolve_texture.is_some() {
+                    return 0;
+                }
+                if matches!(a.load_action, LoadAction::Clear | LoadAction::DontCare)
+                    && t.texture.descriptor().storage_mode == crate::StorageMode::Memoryless
+                {
+                    mask |= 1 << i;
+                }
+            }
+            StoreAction::MultisampleResolve => {
+                let (Some(resolve), Some(_)) = (t.resolve.as_deref(), a.resolve_texture.as_ref())
+                else {
+                    return 0;
+                };
+                if resolve.stand_in.is_some() || resolve.copy.is_some() {
+                    return 0;
+                }
+                stored = true;
                 if matches!(a.load_action, LoadAction::Clear | LoadAction::DontCare)
                     && t.texture.descriptor().storage_mode == crate::StorageMode::Memoryless
                 {

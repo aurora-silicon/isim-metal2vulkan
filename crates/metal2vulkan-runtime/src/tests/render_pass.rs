@@ -139,6 +139,25 @@ fn optional_stores_only_change_the_selected_colour_descriptions() {
 }
 
 #[test]
+fn optional_stores_for_multisample_resolve_keep_the_resolve_store() {
+    let form = form(&[A], 0, NONE, NONE);
+    let store = vk::AttachmentStoreOp::STORE;
+    let skip = vk::AttachmentStoreOp::DONT_CARE;
+    for inputs in [false, true] {
+        let initial = Shape::of(&form, inputs).with_resolve(0);
+        let final_pass = initial.discarding(0b1);
+        assert!(initial != final_pass);
+        assert!(initial.references() == final_pass.references());
+        assert!(initial.loads() == final_pass.loads());
+        assert!(!initial.two_subpasses());
+        assert!(!final_pass.two_subpasses());
+        assert!(initial.stores() == [store, store]);
+        assert!(initial.resumed().stores() == [store, store]);
+        assert!(final_pass.stores() == [skip, store]);
+    }
+}
+
+#[test]
 fn the_begin_again_loads_everything() {
     for inputs in [false, true] {
         let shape = Shape::of(&form(&[A, B], 0, D, D), inputs);

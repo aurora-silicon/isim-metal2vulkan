@@ -720,6 +720,7 @@ labels! {
     MemorylessErrorTimes = "memoryless_error_times",
     MemorylessGpuRun = "memoryless_gpu_run",
     MemorylessHeap = "memoryless_heap",
+    MemorylessMsaaResolve = "memoryless_msaa_resolve",
     MemorylessRefusals = "memoryless_refusals",
     MemorylessStores = "memoryless_stores",
     MemorylessUses = "memoryless_uses",

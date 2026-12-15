@@ -8,10 +8,11 @@
 //! attachment stores the device's conversion of the clear colour
 //! ([`PrecisionNote::DeviceColorConversion`], [`RenderPassDescriptor::precision_notes`]).
 //! An encoder can interrupt a rendering to record a copy or a memory barrier. Such a rendering
-//! must store even `DontCare` attachments so a resume can load them. A colour pass with cleared
-//! memoryless scratch can defer its first begin until the encoder ends or interrupts
-//! (`crate::render_pass`). Only the uninterrupted case discards that scratch. Unknown and
-//! late store actions keep the conservative stores.
+//! must store even `DontCare` and `MultisampleResolve` attachments so a resume can load them. A
+//! colour pass with cleared memoryless `DontCare` or direct `MultisampleResolve` attachments can
+//! defer its first begin until the encoder ends or interrupts (`crate::render_pass`). Only the
+//! uninterrupted case discards those memoryless attachments. Unknown and late store actions keep
+//! the conservative stores.
 //!
 //! A texture of a format the device samples but does not render, whose word's integer format it
 //! renders (`metal::format::WordAttachment`: `RGB9E5Float`, a packed 16-bit format, or an 8-bit
@@ -42,9 +43,12 @@
 //! `AVERAGE`, the device's average ([`PrecisionNote::DeviceRoundedResolve`]); a depth attachment
 //! by its [`MultisampleDepthResolveFilter`]'s mode and a stencil attachment by its
 //! [`MultisampleStencilResolveFilter`]'s, where the device's resolve modes offer them. Either
-//! action stores the multisample texels too, as a `DontCare` store does: a rendering the encoder
-//! ends early and begins again resolves again as it ends, and its last resolve holds the pass's
-//! whole result. A texture in place over a buffer whose linear image takes no attachment usage is
+//! action normally stores the multisample texels too, as a `DontCare` store does: a rendering the
+//! encoder ends early and begins again resolves again as it ends, and its last resolve holds the
+//! pass's whole result; on the render pass object path, an uninterrupted pass with a `Memoryless`
+//! colour attachment and `MultisampleResolve` into a direct resolve target may omit the final
+//! store of the multisample attachment while still storing the resolve target. A texture in place
+//! over a buffer whose linear image takes no attachment usage is
 //! resolved into through its resolve image (`Resolve::copy`): the pass moves the image from
 //! undefined, resolves into it, moves it to the transfer source layout as it ends, and the
 //! encoder's end copies Vulkan's render area of it into the buffer's bytes at the texture's pitch.
@@ -128,12 +132,14 @@ pub enum StoreAction {
     #[default]
     Store,
     /// `MTLStoreActionMultisampleResolve`: the pass resolves the attachment into its resolve
-    /// texture as its rendering ends (the module's documentation), and keeps the multisample
-    /// texels too, `VK_ATTACHMENT_STORE_OP_STORE`. Refused with no resolve
-    /// texture, [`Refusal::ResolveTexture`].
+    /// texture as its rendering ends (the module's documentation). Eligible uninterrupted
+    /// `Memoryless` colour attachments may discard the multisample texels when the encoder ends
+    /// (`VK_ATTACHMENT_STORE_OP_DONT_CARE`) while keeping the resolve target's store; all other
+    /// cases and interruptions keep the multisample texels with `VK_ATTACHMENT_STORE_OP_STORE`.
+    /// Refused with no resolve texture, [`Refusal::ResolveTexture`].
     MultisampleResolve,
-    /// `MTLStoreActionStoreAndMultisampleResolve`: the pass keeps the texels and resolves them, as
-    /// `MultisampleResolve` does.
+    /// `MTLStoreActionStoreAndMultisampleResolve`: the pass keeps the multisample texels with
+    /// `VK_ATTACHMENT_STORE_OP_STORE` and resolves them into the resolve texture.
     StoreAndMultisampleResolve,
     /// `MTLStoreActionUnknown`, left to the encoder to decide before it ends
     /// ([`RenderCommandEncoder::set_color_store_action`](crate::RenderCommandEncoder::set_color_store_action)
