@@ -47,7 +47,8 @@ use crate::metal::format::{extended_unorm_field, ExtendedRange};
 use crate::metal::{BlendFactor, BlendOperation, PixelFormat};
 use crate::pipeline::artifact::PrecisionNote;
 use crate::pipeline::extended_blend::{
-    covered, notes, plane_multiply, shader_blend_needs_dst_alpha, shader_blend_supported,
+    covered, covered_on, notes, plane_multiply, shader_blend_needs_dst_alpha,
+    shader_blend_supported,
 };
 use crate::pipeline::facts::RuntimeFact;
 use crate::pipeline::lower_inputs::{ExtendedUnormBlend, ExtendedUnormColor};
@@ -100,10 +101,19 @@ pub(super) fn plan(
         return Err(Unsupported::not_implemented(Feature::Format).into());
     }
     if let Some(b) = e.blend {
-        if covered(e.pixel_format, &b, cx.profile) {
-            cx.precision.extend(notes(e.pixel_format, &b));
-        } else if shader_blend_supported(e.pixel_format, &b, cx.profile) {
-            plan_shader_blend(cx, color, e, &b)?;
+        let pf = e.pixel_format;
+        if covered_on(pf, &b, e.first_alpha, cx.profile) {
+            cx.precision.extend(notes(pf, &b));
+        } else if shader_blend_supported(pf, &b, e.first_alpha, cx.profile) {
+            match plan_shader_blend(cx, color, e, &b) {
+                Ok(()) => {}
+                // Covered but for the device's dual-source blending: Vulkan's blend, which link
+                // refuses naming `DualSourceBlending`, as without the shader's.
+                Err(_) if covered(pf, &b, cx.profile) => cx.precision.extend(notes(pf, &b)),
+                Err(err) => return Err(err),
+            }
+        } else if covered(pf, &b, cx.profile) {
+            cx.precision.extend(notes(pf, &b));
         } else {
             return Err(refused_blend(e));
         }
@@ -230,6 +240,12 @@ pub(super) fn encode(
         };
         let raw_dst = crate::lower::fragment::input::texel(cx, fb, color)?;
         let dst = crate::lower::texture::extended_unorm::fetched(fb, sb.fields, raw_dst)?;
+        // `BGRA10_XR`'s image holds Metal's blue and red exchanged: the destination in Metal's
+        // order, as the source is.
+        let dst = match four {
+            true => fb.vector_shuffle(dst, dst, &[2, 1, 0, 3])?,
+            false => dst,
+        };
         let dst = match sb.plane_input {
             Some(slot) => {
                 let byte = crate::lower::fragment::input::texel(cx, fb, slot)?;
@@ -244,6 +260,25 @@ pub(super) fn encode(
         };
         let dst = clamped(fb, dst)?;
         let result = shader_blend_rgb(fb, b, v, dst)?;
+        // `BGRA10_XR` stores its alpha: Metal's alpha equation over lane 3, whose color factors
+        // read the alphas there (an alpha term's source color is the source's alpha), and whose
+        // `SourceAlphaSaturated` factor is 1 (Metal's alpha-lane rule).
+        let result = match four {
+            true => {
+                let alpha_factor = |f| match f {
+                    BlendFactor::SourceAlphaSaturated => BlendFactor::One,
+                    other => other,
+                };
+                let equation = (
+                    b.alpha_operation,
+                    alpha_factor(b.source_alpha),
+                    alpha_factor(b.destination_alpha),
+                );
+                let alpha = shader_blend(fb, equation, v, dst)?;
+                fb.vector_shuffle(result, alpha, &[0, 1, 2, 7])?
+            }
+            false => result,
+        };
         let codes = write_codes(fb, CODES, result)?;
         let ft = vec4(fb)?;
         let codes = fb.convert(ConvOp::ConvertUToF, codes, ft)?;
@@ -253,6 +288,9 @@ pub(super) fn encode(
         let fields = fb.binary(BinOp::FAdd, fields, offset)?;
         let k = per_lane_f(fb, [1.0 / max; 4])?;
         let fractions = fb.binary(BinOp::FMul, fields, k)?;
+        if four {
+            return fb.vector_shuffle(fractions, fractions, &[2, 1, 0, 3]);
+        }
         let alpha_val = match e.plane.is_some() {
             true => per_lane_f(fb, [0.0; 4])?,
             false => per_lane_f(fb, [1.0; 4])?,
@@ -439,15 +477,27 @@ fn shader_blend_rgb(
     src: Value,
     dst: Value,
 ) -> BResult<Value> {
-    match b.rgb_operation {
+    let equation = (b.rgb_operation, b.source_rgb, b.destination_rgb);
+    shader_blend(fb, equation, src, dst)
+}
+
+/// Metal's blend equation `(op, source factor, destination factor)` in every lane, for clamped
+/// source `src` and decoded destination `dst`.
+fn shader_blend(
+    fb: &mut FunctionBuilder<'_>,
+    (op, source, destination): (BlendOperation, BlendFactor, BlendFactor),
+    src: Value,
+    dst: Value,
+) -> BResult<Value> {
+    match op {
         BlendOperation::Min => fb.glsl(GlslOp::FMin, &[src, dst]),
         BlendOperation::Max => fb.glsl(GlslOp::FMax, &[src, dst]),
         BlendOperation::Add | BlendOperation::Subtract | BlendOperation::ReverseSubtract => {
-            let fs = shader_factor(fb, b.source_rgb, src, dst)?;
-            let fd = shader_factor(fb, b.destination_rgb, src, dst)?;
+            let fs = shader_factor(fb, source, src, dst)?;
+            let fd = shader_factor(fb, destination, src, dst)?;
             let s = fb.binary(BinOp::FMul, fs, src)?;
             let d = fb.binary(BinOp::FMul, fd, dst)?;
-            match b.rgb_operation {
+            match op {
                 BlendOperation::Add => fb.binary(BinOp::FAdd, s, d),
                 BlendOperation::Subtract => fb.binary(BinOp::FSub, s, d),
                 BlendOperation::ReverseSubtract => fb.binary(BinOp::FSub, d, s),

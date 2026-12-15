@@ -422,13 +422,17 @@ pub fn graphics_state(
                                 let b = crate::pipeline::lower_inputs::ExtendedUnormBlend::of(a);
                                 // As lowering chose: a covered blend stays Vulkan's, though
                                 // the function may fetch the color in place itself.
-                                if crate::pipeline::extended_blend::covered(a.pixel_format, &b, p)
-                                    || !crate::pipeline::extended_blend::shader_blend_supported(
-                                        a.pixel_format,
-                                        &b,
-                                        p,
-                                    )
-                                    || !f.in_place_colors.contains(&color)
+                                if crate::pipeline::extended_blend::covered_on(
+                                    a.pixel_format,
+                                    &b,
+                                    first_alpha,
+                                    p,
+                                ) || !crate::pipeline::extended_blend::shader_blend_supported(
+                                    a.pixel_format,
+                                    &b,
+                                    first_alpha,
+                                    p,
+                                ) || !f.in_place_colors.contains(&color)
                                 {
                                     return false;
                                 }

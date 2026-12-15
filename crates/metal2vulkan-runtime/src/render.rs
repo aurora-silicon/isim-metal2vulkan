@@ -2506,8 +2506,9 @@ fn is_in_place_only_refusal(error: &Error) -> bool {
             ))
 }
 
-// The ordered input variant already linked. Without that input, BGR10_XR
-// falls back to fixed-function blending at link time and may need SRC1_COLOR.
+// The ordered input variant already linked. Without that input, BGR10_XR and
+// BGRA10_XR fall back to fixed-function blending at link time and may need a
+// second output (SRC1_COLOR, SRC1_ALPHA).
 // Keep the ordered variant alone, just as for an input-only lowering.
 fn bare_needs_dual_source(error: &metal2vulkan::error::Error) -> bool {
     use metal2vulkan::device::VkFeature;
@@ -2515,13 +2516,18 @@ fn bare_needs_dual_source(error: &metal2vulkan::error::Error) -> bool {
     let metal2vulkan::error::Error::Unsupported(u) = error else {
         return false;
     };
-    u.attachment_format == Some(metal2vulkan::metal::PixelFormat::BGR10XR)
+    use metal2vulkan::metal::PixelFormat;
+    let extended = matches!(
+        u.attachment_format,
+        Some(PixelFormat::BGR10XR | PixelFormat::BGRA10XR)
+    );
+    extended
         && u.feature == Feature::DualSourceBlending
         && u.needs == Needs::AnyOf(vec![vec![Capability::Feature(VkFeature::DualSrcBlend)]])
 }
 
 #[test]
-fn bare_dual_source_is_specific_to_bgr10() {
+fn bare_dual_source_is_specific_to_the_extended_range_unorm_formats() {
     use metal2vulkan::device::VkFeature;
     use metal2vulkan::error::{Capability, Feature, Unsupported};
     use metal2vulkan::metal::PixelFormat;
@@ -2530,8 +2536,10 @@ fn bare_dual_source_is_specific_to_bgr10() {
         Capability::Feature(VkFeature::DualSrcBlend),
     );
     assert!(!bare_needs_dual_source(&refusal.clone().into()));
-    refusal.attachment_format = Some(PixelFormat::BGRA10XR);
+    refusal.attachment_format = Some(PixelFormat::RGBA16Float);
     assert!(!bare_needs_dual_source(&refusal.clone().into()));
+    refusal.attachment_format = Some(PixelFormat::BGRA10XR);
+    assert!(bare_needs_dual_source(&refusal.clone().into()));
     refusal.attachment_format = Some(PixelFormat::BGR10XR);
     assert!(bare_needs_dual_source(&refusal.clone().into()));
     refusal.feature = Feature::Format;

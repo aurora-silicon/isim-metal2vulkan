@@ -503,10 +503,10 @@ fn bgr10_source_color_dst_uses_shader_blend_without_dual_src_blend() {
         bgr.rgb_blend_operation = O::Add;
         let b = ExtendedUnormBlend::of(&bgr);
 
-        assert!(!covered(PixelFormat::BGR10XR, &b, &no_dual));
-        assert!(shader_blend_supported(PixelFormat::BGR10XR, &b, &no_dual));
-        assert!(covered(PixelFormat::BGR10XR, &b, &dual));
-        assert!(!shader_blend_supported(PixelFormat::BGR10XR, &b, &dual));
+        assert!(!covered_on(PixelFormat::BGR10XR, &b, true, &no_dual));
+        assert!(shader_blend_supported(PixelFormat::BGR10XR, &b, true, &no_dual));
+        assert!(covered_on(PixelFormat::BGR10XR, &b, true, &dual));
+        assert!(!shader_blend_supported(PixelFormat::BGR10XR, &b, true, &dual));
     }
 
     // BGR10_XR with SourceAlpha/OneMinusSourceAlpha continues via fixed-function first_alpha.
@@ -516,16 +516,46 @@ fn bgr10_source_color_dst_uses_shader_blend_without_dual_src_blend() {
     bgr_alpha.destination_rgb_blend_factor = F::OneMinusSourceAlpha;
     bgr_alpha.rgb_blend_operation = O::Add;
     let b_alpha = ExtendedUnormBlend::of(&bgr_alpha);
-    assert!(covered(PixelFormat::BGR10XR, &b_alpha, &no_dual));
-    assert!(!shader_blend_supported(PixelFormat::BGR10XR, &b_alpha, &no_dual));
+    assert!(covered_on(PixelFormat::BGR10XR, &b_alpha, true, &no_dual));
+    assert!(!shader_blend_supported(PixelFormat::BGR10XR, &b_alpha, true, &no_dual));
 
-    // BGRA10_XR does not support shader blending; keep dual-source coverage intact.
+    // BGRA10_XR also falls back to the shader without a second output.
     let mut bgra = ColorAttachmentDescriptor::new(PixelFormat::BGRA10XR);
     bgra.blending_enabled = true;
     bgra.source_rgb_blend_factor = F::One;
     bgra.destination_rgb_blend_factor = F::OneMinusSourceColor;
     bgra.rgb_blend_operation = O::Add;
     let b_bgra = ExtendedUnormBlend::of(&bgra);
-    assert!(covered(PixelFormat::BGRA10XR, &b_bgra, &no_dual));
-    assert!(!shader_blend_supported(PixelFormat::BGRA10XR, &b_bgra, &no_dual));
+    assert!(!covered_on(PixelFormat::BGRA10XR, &b_bgra, false, &no_dual));
+    assert!(shader_blend_supported(PixelFormat::BGRA10XR, &b_bgra, false, &no_dual));
+}
+
+/// `BGRA10_XR`'s source-over, whose destination factors Vulkan reads from a second output, takes
+/// the shader's blend on a device without `dualSrcBlend`, Vulkan's on one with it; an alpha factor
+/// the shader does not evaluate (the blend color) keeps it out.
+#[test]
+fn bgra10_xr_source_over_takes_the_shader_s_blend_without_dual_source_blending() {
+    use BlendFactor as F;
+    use BlendOperation as O;
+    let p = crate::pipeline::testing::profile("moltenvk-m3").expect("profile");
+    let mut without = p.clone();
+    without.edit(|f| f.fragment.dual_src_blend = false);
+    let mut a = ColorAttachmentDescriptor::new(PixelFormat::BGRA10XR);
+    a.blending_enabled = true;
+    a.source_rgb_blend_factor = F::One;
+    a.destination_rgb_blend_factor = F::OneMinusSourceAlpha;
+    a.rgb_blend_operation = O::Add;
+    a.source_alpha_blend_factor = F::One;
+    a.destination_alpha_blend_factor = F::OneMinusSourceAlpha;
+    a.alpha_blend_operation = O::Add;
+    let pf = PixelFormat::BGRA10XR;
+    let b = ExtendedUnormBlend::of(&a);
+    assert!(covered_on(pf, &b, false, &p));
+    assert!(!shader_blend_supported(pf, &b, false, &p));
+    assert!(!covered_on(pf, &b, false, &without));
+    assert!(shader_blend_supported(pf, &b, false, &without));
+
+    a.destination_alpha_blend_factor = F::BlendAlpha;
+    let constant = ExtendedUnormBlend::of(&a);
+    assert!(!shader_blend_supported(pf, &constant, false, &without));
 }

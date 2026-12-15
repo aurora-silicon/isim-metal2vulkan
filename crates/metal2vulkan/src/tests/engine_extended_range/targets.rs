@@ -2142,3 +2142,46 @@ define <4 x float> @cov_f4(i32 %0, i32 %1) {
     assert_eq!(f_c01.interface.io.coverage_loop, CoverageLoop::Looped);
     check_ok(&f_c01, &lnk(&[&tv, &f_c01], &r_c01, tp).unwrap().table, tp);
 }
+
+/// On a device without `dualSrcBlend`, `BGRA10_XR` lowers its blend in the shader and follows
+/// Metal's alpha-lane rule: `SourceAlphaSaturated` evaluates to `1` in the alpha equation rather
+/// than `min(src.a, 1 - dst.a)`.
+#[test]
+fn bgra10_xr_shader_blend_source_alpha_saturated_uses_one_in_alpha_lane() {
+    use crate::device::{Device, VkFeature};
+    use crate::metal::{BlendFactor, BlendOperation};
+
+    let Some(bc) = fixture() else { return };
+    let mut desc = crate::pipeline::testing::description("lavapipe").expect("profile");
+    desc.features.remove(&VkFeature::DualSrcBlend);
+    let device = Device::from_queries(desc).expect("no-dual-src device");
+    let p = device.profile();
+
+    let lower_alpha = |alpha_factor: BlendFactor| {
+        let mut r = RenderLinkInputs::new();
+        let mut c = ColorAttachmentDescriptor::new(PixelFormat::BGRA10XR);
+        c.blending_enabled = true;
+        c.source_rgb_blend_factor = BlendFactor::One;
+        c.destination_rgb_blend_factor = BlendFactor::OneMinusSourceAlpha;
+        c.rgb_blend_operation = BlendOperation::Add;
+        c.source_alpha_blend_factor = alpha_factor;
+        c.destination_alpha_blend_factor = BlendFactor::Zero;
+        c.alpha_blend_operation = BlendOperation::Add;
+        r.color_attachments[0] = Some(c);
+        let mut inputs = fragment_inputs(&r, p);
+        inputs.input_attachments =
+            crate::pipeline::color_writes::input_attachments(&r.color_attachments, false, p);
+        let v = compile(&bc, "rt6_fill_vertex", p).expect("vertex");
+        let f = compile_with(&bc, "rt6_fill_rgba16float", p, &inputs).expect("bgra10 shader blend");
+        let linked = link(&[&v, &f], &render(&r), p).expect("link");
+        let colors = &linked.graphics.as_ref().unwrap().color_attachments;
+        assert!(colors[0].unwrap().blend.is_none());
+        let words = relocate(&f, &linked.table).expect("relocate");
+        check_words_valid(&words, &f.requirements, p).expect("valid SPIR-V");
+        words
+    };
+
+    let sat = lower_alpha(BlendFactor::SourceAlphaSaturated);
+    let one = lower_alpha(BlendFactor::One);
+    assert_eq!(sat, one, "SourceAlphaSaturated in alpha lane must lower identically to One");
+}

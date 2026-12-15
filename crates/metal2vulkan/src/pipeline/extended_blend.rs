@@ -306,21 +306,27 @@ fn reads(
     Some((out, [rgb_op, alpha_op]))
 }
 
-/// Whether a `BGR10_XR` blend's fixed-function Vulkan state still requires dual-source
-/// blending even when `first_alpha` carries source alpha in output 0's alpha lane (i.e.
-/// `SourceColor` / `OneMinusSourceColor` destination factors synthesize a second output).
-fn bgr10_needs_dual_src(pf: PixelFormat, b: &ExtendedUnormBlend) -> bool {
-    pf == PixelFormat::BGR10XR
-        && reads(pf, b, true)
-            .is_some_and(|(rs, _)| rs.iter().any(|r| matches!(r, Read::Synthesized(..))))
-}
-
 /// Whether link uses fixed-function blending on this profile. An ordered read can
 /// multiply a two-plane destination without clipping an extended-range mask.
 pub(crate) fn covered(pf: PixelFormat, b: &ExtendedUnormBlend, p: &DeviceProfile) -> bool {
+    fixed_plane_multiply(pf, b, p) || reads(pf, b, false).is_some()
+}
+
+/// Whether link blends an attachment of `pf` under Metal's blend `b` on `p` with Vulkan's own
+/// blend ([`extended_blend_for`] under `first_alpha`): [`covered`], and every factor it reads from
+/// a second output has the device's dual-source blending. A blend covered but for that takes the
+/// shader's blend where the device has it ([`shader_blend_supported`]).
+pub(crate) fn covered_on(
+    pf: PixelFormat,
+    b: &ExtendedUnormBlend,
+    first_alpha: bool,
+    p: &DeviceProfile,
+) -> bool {
     fixed_plane_multiply(pf, b, p)
-        || (reads(pf, b, false).is_some()
-            && !(bgr10_needs_dual_src(pf, b) && !p.fields().fragment.dual_src_blend))
+        || reads(pf, b, first_alpha).is_some_and(|(reads, _)| {
+            p.fields().fragment.dual_src_blend
+                || !reads.iter().any(|r| matches!(r, Read::Synthesized(..)))
+        })
 }
 
 /// Whether Metal's blend `b` at an attachment of `pf` is the two-plane multiply:
@@ -368,19 +374,34 @@ fn shader_blend_factor(f: BlendFactor) -> bool {
 }
 
 /// Whether an attachment of `pf` (`RGB10A8_2P_XR10` or `BGR10_XR`, whose image holds identity
-/// RGB channels in `A2R10G10B10_UNORM_PACK32` and is readable in place through its input
-/// attachment) can evaluate Metal's RGB blend `b` in the fragment shader. This includes
-/// two-plane multiply. Its alpha plane still blends natively through [`plane_blend`].
+/// RGB channels in `A2R10G10B10_UNORM_PACK32`, or `BGRA10_XR`, whose `R16G16B16A16_UNORM` image
+/// holds blue and red exchanged and its alpha, which the shader blends by Metal's alpha equation;
+/// each readable in place through its input attachment) can evaluate Metal's blend `b` in the
+/// fragment shader when fixed-function Vulkan blending on `p` does not cover it
+/// (`!covered_on(pf, b, first_alpha, p)`: not at all, or only through a second output a device
+/// without `dualSrcBlend` cannot read). This includes two-plane multiply. Its alpha plane still
+/// blends natively through [`plane_blend`].
 pub(crate) fn shader_blend_supported(
     pf: PixelFormat,
     b: &ExtendedUnormBlend,
+    first_alpha: bool,
     p: &DeviceProfile,
 ) -> bool {
-    if !matches!(pf, PixelFormat::RGB10A82PXR10 | PixelFormat::BGR10XR) {
+    if !matches!(
+        pf,
+        PixelFormat::RGB10A82PXR10 | PixelFormat::BGR10XR | PixelFormat::BGRA10XR
+    ) {
         return false;
     }
-    if reads(pf, b, false).is_some()
-        && !(bgr10_needs_dual_src(pf, b) && !p.fields().fragment.dual_src_blend)
+    if covered_on(pf, b, first_alpha, p) {
+        return false;
+    }
+    // `BGRA10_XR` stores its alpha, which the shader blends by Metal's alpha equation.
+    let alpha_factors =
+        shader_blend_factor(b.source_alpha) && shader_blend_factor(b.destination_alpha);
+    if four(pf)
+        && (b.alpha_operation == BlendOperation::Unspecialized
+            || (weighs(b.alpha_operation) && !alpha_factors))
     {
         return false;
     }
