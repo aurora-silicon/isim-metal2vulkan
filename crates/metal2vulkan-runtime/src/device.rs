@@ -246,6 +246,8 @@ fn role(core: &Arc<Core>) -> Role {
     }
 }
 
+type FormatFeatures = (vk::FormatFeatureFlags2, vk::FormatFeatureFlags2);
+
 /// The device itself: what the runtime's threads, every block and every object a command buffer
 /// keeps hold.
 pub(crate) struct Core {
@@ -590,6 +592,8 @@ pub(crate) struct Core {
     pub(crate) linear_alignments: Mutex<HashMap<metal2vulkan::metal::PixelFormat, u64>>,
     /// What a texture's plan asks the device, kept for its life (`crate::facts`).
     pub(crate) facts: crate::facts::Facts,
+    /// The raw Vulkan format features, before test overrides.
+    format_features_cache: Mutex<HashMap<vk::Format, FormatFeatures>>,
     /// What a texture buffer's offset and width take
     /// ([`Device::minimum_texture_buffer_alignment`]).
     pub(crate) texels: crate::texture::TexelLimits,
@@ -1356,6 +1360,7 @@ impl Device {
             constexprs: Mutex::new(HashMap::new()),
             linear_alignments: Mutex::new(HashMap::new()),
             facts: crate::facts::Facts::new(),
+            format_features_cache: Mutex::new(HashMap::new()),
             texels,
             copied_overs: AtomicUsize::new(0),
             limits,
@@ -2399,21 +2404,13 @@ impl Core {
     }
 
     /// The device's features for `format`: its linear tiling's, then its optimal tiling's.
-    pub(crate) fn format_features(
-        &self,
-        format: vk::Format,
-    ) -> (vk::FormatFeatureFlags2, vk::FormatFeatureFlags2) {
-        let mut three = vk::FormatProperties3::default();
-        let mut properties = vk::FormatProperties2::default().push_next(&mut three);
-        // SAFETY: the physical device is the instance's, which is Vulkan 1.3.
-        unsafe {
-            (self.instance.vk()).get_physical_device_format_properties2(
-                self.physical,
-                format,
-                &mut properties,
-            )
-        };
-        let linear = three.linear_tiling_features;
+    pub(crate) fn format_features(&self, format: vk::Format) -> FormatFeatures {
+        let cached = lock(&self.format_features_cache).get(&format).copied();
+        let (linear, optimal) = cached.unwrap_or_else(|| {
+            let features = self.query_format_features(format);
+            lock(&self.format_features_cache).insert(format, features);
+            features
+        });
         // The device tests' stand-in for a device whose linear tiling of the 32-bit integer
         // formats lacks the image atomic (`linear_atomics_dropped`).
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -2434,7 +2431,21 @@ impl Core {
                 }
                 false => linear,
             };
-        (linear, three.optimal_tiling_features)
+        (linear, optimal)
+    }
+
+    fn query_format_features(&self, format: vk::Format) -> FormatFeatures {
+        let mut three = vk::FormatProperties3::default();
+        let mut properties = vk::FormatProperties2::default().push_next(&mut three);
+        // SAFETY: the physical device is the instance's, which is Vulkan 1.3.
+        unsafe {
+            (self.instance.vk()).get_physical_device_format_properties2(
+                self.physical,
+                format,
+                &mut properties,
+            )
+        };
+        (three.linear_tiling_features, three.optimal_tiling_features)
     }
 
     pub(crate) fn memory_type(&self, class: MemoryClass) -> u32 {
