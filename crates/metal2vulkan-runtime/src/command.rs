@@ -1952,12 +1952,21 @@ impl Building {
         &mut self,
         uses: impl Iterator<Item = (Option<&'a Arc<Placement>>, Access)>,
     ) -> Result<(), Error> {
-        let uses = crate::alias::uses(uses);
-        if uses.is_empty() {
-            return Ok(());
-        }
-        let moves = self.aliases(&uses, false)?;
+        let moves = self.pass_places(uses)?;
         self.record_moves(&moves)
+    }
+
+    /// As [`places`](Self::places), but the moves are the caller's to record before its command: a
+    /// render pass's of what it renders into, which go in its first barrier.
+    pub(crate) fn pass_places<'a>(
+        &mut self,
+        uses: impl Iterator<Item = (Option<&'a Arc<Placement>>, Access)>,
+    ) -> Result<Vec<vk::ImageMemoryBarrier2<'static>>, Error> {
+        let uses = crate::alias::uses(uses);
+        match uses.is_empty() {
+            true => Ok(Vec::new()),
+            false => self.aliases(&uses, false),
+        }
     }
 
     /// Records `moves` ([`aliases`](Self::aliases)) before the next command, outside a rendering.

@@ -1411,12 +1411,17 @@ fn begin(
         unsafe { building.lend_buffer(buffer) }
     });
     // Heap textures it renders into that an alias's write left stale move from undefined first
-    // (`crate::alias`).
+    // (`crate::alias`): in the pass's first barrier, or, where that one moves attachments out of
+    // the layout these come home to, in one before it.
+    let mut unaliased = Vec::new();
     if building.aliased() {
         let places = (pass.targets().map(|t| &t.texture))
             .chain(resolves().map(|r| &r.texture))
             .map(|texture| (TextureObject::object(texture).placement(), Access::Write));
-        building.places(places)?;
+        unaliased = building.pass_places(places)?;
+        if pass.targets().any(|t| t.moves()) || resolves().any(|r| r.moves()) {
+            building.record_moves(&std::mem::take(&mut unaliased))?;
+        }
     }
     // Of the copies in the begin records, those into an image its load writes whole, counted
     // (`Metrics::over_copies_before_clears`): none, `Reached::Whole` taking none.
@@ -1523,6 +1528,15 @@ fn begin(
     building.overs_after(overs_after(), false);
     building.count(Metric::Passes);
     let earlier = [memory_barrier(reach)];
+    // What the pass renders into is its attachments' alone in it, so these reach no more of it
+    // than the rest of the barrier does.
+    for _ in &unaliased {
+        building.count(Metric::HeapMoves);
+    }
+    away.extend(unaliased.into_iter().map(|m| {
+        m.dst_stage_mask(earlier[0].dst_stage_mask)
+            .dst_access_mask(earlier[0].dst_access_mask)
+    }));
     let device = &core.device;
     // A pass that opens its command buffer and moves no attachment needs no first barrier: each
     // earlier command buffer on the queue ended with one that orders it before every later
@@ -1530,7 +1544,8 @@ fn begin(
     if !(opens && away.is_empty()) {
         // SAFETY: the command buffer records outside any render pass and keeps each attachment's
         // texture until it retires; each attachment is in its home layout between commands,
-        // which the barrier moves to the layout the pass names.
+        // which the barrier moves to the layout the pass names, or leaves it in as it moves the
+        // image from undefined.
         unsafe {
             device.cmd_pipeline_barrier2(
                 command,
