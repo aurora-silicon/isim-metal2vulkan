@@ -47,7 +47,11 @@
 //!
 //! **Mode** ([`mode`]). `PixelInterlockOrderedEXT` where the profile has
 //! `fragmentShaderPixelInterlock`: it orders every invocation covering the pixel, which covers
-//! Metal's pixel- and sample-rate ordering. Otherwise the function is refused
+//! Metal's pixel- and sample-rate ordering. Where it has not and the consumer takes the groups
+//! unordered (the profile's `unordered_raster_order`), the body runs as any other function's, with
+//! no interlock, and the function notes `PrecisionNote::UnorderedRasterOrderGroup`: the
+//! overlapping fragments of one draw at a pixel may run their accesses interleaved, where Metal
+//! runs them in primitive order. Otherwise the function is refused
 //! `Unsupported{RasterOrderGroups, AnyOf[[FragmentShaderPixelInterlock]]}`.
 
 use std::collections::BTreeSet;
@@ -56,6 +60,7 @@ use crate::air::abi::{MemberKind, OutputRole, ParamRole, StructRef};
 use crate::device::requirements::VkFeature;
 use crate::error::{Capability, Error, Feature, Unsupported};
 use crate::lower::select::SelectCx;
+use crate::pipeline::artifact::PrecisionNote;
 use crate::pipeline::sym::Stage;
 use crate::spirv::ir::ExecMode;
 
@@ -134,15 +139,20 @@ pub(super) fn declared(cx: &SelectCx<'_>) -> bool {
     false
 }
 
-/// The interlock mode of a function in a raster order group, or its refusal. Called once the
-/// stage interface is planned (`fragment::finish`).
-pub(super) fn mode(cx: &SelectCx<'_>) -> Result<ExecMode, Error> {
+/// The interlock mode of a function in a raster order group (`None`: the groups taken unordered,
+/// noted), or its refusal. Called once the stage interface is planned (`fragment::finish`).
+pub(super) fn mode(cx: &mut SelectCx<'_>) -> Result<Option<ExecMode>, Error> {
     if cx.stage != Stage::Fragment {
         // Metal orders raster order groups between fragments only.
         return Err(Unsupported::not_implemented(Feature::RasterOrderGroups).into());
     }
-    if cx.profile.fields().fragment.pixel_interlock {
-        return Ok(ExecMode::PixelInterlockOrdered);
+    let fragment = cx.profile.fields().fragment;
+    if fragment.pixel_interlock {
+        return Ok(Some(ExecMode::PixelInterlockOrdered));
+    }
+    if fragment.unordered_raster_order {
+        cx.precision.insert(PrecisionNote::UnorderedRasterOrderGroup);
+        return Ok(None);
     }
     Err(Unsupported::needs_any_of(
         Feature::RasterOrderGroups,

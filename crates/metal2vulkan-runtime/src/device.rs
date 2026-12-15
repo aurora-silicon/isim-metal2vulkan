@@ -2140,6 +2140,12 @@ unsafe fn description(
         unsafe { DeviceDescription::query(instance, raw, ApiVersion::from_packed(floor::VERSION)) };
     described
         .and_then(|description| description.with_enabled(&floor::shader_enables(capabilities)))
+        .map(|mut description| {
+            // A host of the small floor takes raster order groups unordered on a device
+            // without the fragment interlock ([`floor::small`]).
+            description.unordered_raster_order_groups = floor::small();
+            description
+        })
         .map_err(Error::translation)
 }
 

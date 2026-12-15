@@ -150,6 +150,8 @@ pub enum Degradation {
     DeviceAlphaCoverage,
     /// [`PrecisionNote::UnorderedFetchWithinDraw`].
     UnorderedFetchWithinDraw,
+    /// [`PrecisionNote::UnorderedRasterOrderGroup`].
+    UnorderedRasterOrderGroup,
     /// [`PrecisionNote::NativeLogicOperation`].
     NativeLogicOperation,
     /// [`PrecisionNote::DeviceDepthBias`].
@@ -256,6 +258,7 @@ impl Degradation {
         Degradation::CoverageReadsRoundedAlpha,
         Degradation::DeviceAlphaCoverage,
         Degradation::UnorderedFetchWithinDraw,
+        Degradation::UnorderedRasterOrderGroup,
         Degradation::NativeLogicOperation,
         Degradation::DeviceDepthBias,
         Degradation::SwizzledOpaqueBlackBorder,
@@ -354,6 +357,7 @@ impl Degradation {
             Degradation::CoverageReadsRoundedAlpha => PrecisionNote::CoverageReadsRoundedAlpha,
             Degradation::DeviceAlphaCoverage => PrecisionNote::DeviceAlphaCoverage,
             Degradation::UnorderedFetchWithinDraw => PrecisionNote::UnorderedFetchWithinDraw,
+            Degradation::UnorderedRasterOrderGroup => PrecisionNote::UnorderedRasterOrderGroup,
             Degradation::NativeLogicOperation => PrecisionNote::NativeLogicOperation,
             Degradation::DeviceDepthBias => PrecisionNote::DeviceDepthBias,
             Degradation::SwizzledOpaqueBlackBorder => PrecisionNote::SwizzledOpaqueBlackBorder,
@@ -438,6 +442,7 @@ impl Degradation {
             PrecisionNote::CoverageReadsRoundedAlpha => Degradation::CoverageReadsRoundedAlpha,
             PrecisionNote::DeviceAlphaCoverage => Degradation::DeviceAlphaCoverage,
             PrecisionNote::UnorderedFetchWithinDraw => Degradation::UnorderedFetchWithinDraw,
+            PrecisionNote::UnorderedRasterOrderGroup => Degradation::UnorderedRasterOrderGroup,
             PrecisionNote::NativeLogicOperation => Degradation::NativeLogicOperation,
             PrecisionNote::DeviceDepthBias => Degradation::DeviceDepthBias,
             PrecisionNote::SwizzledOpaqueBlackBorder => Degradation::SwizzledOpaqueBlackBorder,

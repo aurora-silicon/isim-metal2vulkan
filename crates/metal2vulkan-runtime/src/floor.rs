@@ -1004,7 +1004,11 @@ pub(crate) const ALPHA_TO_ONE: &[Feature] = &[feature!(core.alpha_to_one => Alph
 /// [`SMALL_WORKGROUP`] threads, not Metal's 1024 (the translator caps a kernel's threadgroup by
 /// the device's limit, and a dispatch of more is refused). A phone's system needs more of such
 /// a device than these (it blends into `R32Float`, which the G78 does not), so the floor
-/// itself stays where it is: [`REQUIRED`] and the limits are what they were.
+/// itself stays where it is: [`REQUIRED`] and the limits are what they were. A host of the
+/// small floor also takes a fragment function's raster order groups unordered where the device
+/// has no fragment interlock (the description's `unordered_raster_order_groups`; the G78 has
+/// none): Core Animation's in-place copies, which a window server composites with, then build,
+/// noted `UnorderedRasterOrderGroup`.
 pub(crate) fn small() -> bool {
     static SMALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *SMALL.get_or_init(|| std::env::var_os("M2V_SMALL_FLOOR").is_some())

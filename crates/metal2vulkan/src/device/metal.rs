@@ -259,7 +259,7 @@ fn unsupported_features(profile: &DeviceProfile) -> Vec<Unsupported> {
             feature(VkFeature::ShaderFloat64),
         ));
     }
-    if !f.fragment.pixel_interlock {
+    if !f.fragment.pixel_interlock && !f.fragment.unordered_raster_order {
         out.push(Unsupported::needs_any_of(
             Feature::RasterOrderGroups,
             vec![vec![feature(VkFeature::FragmentShaderPixelInterlock)]],

@@ -1755,6 +1755,16 @@ pub enum PrecisionNote {
     ///
     /// Validation derives no tolerance from it: a difference stays a mismatch for review.
     UnorderedFetchWithinDraw,
+    /// A fragment function in a raster order group on memory it reads and writes runs without the
+    /// fragment interlock, on a device without `fragmentShaderPixelInterlock` whose consumer takes
+    /// the groups unordered ([`DeviceDescription::unordered_raster_order_groups`](crate::device::DeviceDescription)).
+    /// Metal runs the group's accesses of the fragments that cover a pixel in primitive order;
+    /// here the overlapping fragments of one draw may interleave them, so a read-modify-write of
+    /// one may miss another's. Exact for a draw whose primitives do not overlap at a pixel (one
+    /// fullscreen triangle, a rectangle of two triangles, disjoint quads); draws stay ordered.
+    ///
+    /// Validation derives no tolerance from it: a difference stays a mismatch for review.
+    UnorderedRasterOrderGroup,
     /// A render pipeline draws its private logic operation through Vulkan's `logicOp`
     /// ([`GraphicsState::logic_op`](crate::pipeline::GraphicsState::logic_op)), the device's
     /// native form, into an attachment whose codes Metal's operation takes otherwise: an
@@ -2311,6 +2321,9 @@ impl PrecisionNote {
             }
             PrecisionNote::UnorderedFetchWithinDraw => {
                 "metal2vulkan-degrade-unordered-fetch-within-draw"
+            }
+            PrecisionNote::UnorderedRasterOrderGroup => {
+                "metal2vulkan-degrade-unordered-raster-order-group"
             }
             PrecisionNote::NativeLogicOperation => "metal2vulkan-degrade-native-logic-operation",
             PrecisionNote::CappedLodBias => "metal2vulkan-degrade-capped-lod-bias",

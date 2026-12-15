@@ -62,6 +62,15 @@ pub struct DeviceDescription {
     /// `maxBufferLength` and the runtime's heap sizes read them from the `Device`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub allocation: AllocationLimits,
+    /// The consumer takes a fragment function's raster order groups unordered where the device
+    /// has no `fragmentShaderPixelInterlock`: the function compiles without the interlock, and
+    /// notes [`PrecisionNote::UnorderedRasterOrderGroup`](crate::PrecisionNote). False (the
+    /// default): such a function is refused (`Unsupported{RasterOrderGroups}`). A choice of the
+    /// consumer, not a fact of the device; read into the profile
+    /// ([`FragmentCaps::unordered_raster_order`](crate::device::FragmentCaps)), so artifacts of
+    /// the two choices differ.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub unordered_raster_order_groups: bool,
 }
 
 /// A device's allocation sizes, [`DeviceDescription::allocation`]: device facts that size
@@ -108,6 +117,7 @@ impl DeviceDescription {
             formats: FormatSupport::default(),
             rgba4_opaque_black_swizzled: false,
             khr_format_feature_flags2: false,
+            unordered_raster_order_groups: false,
             allocation: AllocationLimits::default(),
         }
     }

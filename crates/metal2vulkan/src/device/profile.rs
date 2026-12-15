@@ -647,6 +647,10 @@ pub struct FragmentCaps {
     pub demote_to_helper: bool,
     pub terminate_invocation: bool,
     pub pixel_interlock: bool,
+    /// Not a Vulkan feature: the description's
+    /// [`unordered_raster_order_groups`](crate::device::DeviceDescription), on a device without
+    /// `pixel_interlock` (false where it has one, which orders the groups).
+    pub unordered_raster_order: bool,
     pub barycentric: bool,
     pub stencil_export: bool,
     pub sample_rate_shading: bool,
