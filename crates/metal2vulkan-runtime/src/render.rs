@@ -294,17 +294,21 @@ impl OffsetLayout {
         for i in 1..starts.len() {
             starts[i] += starts[i - 1];
         }
+        Self {
+            starts,
+            uses: uses.into_iter().map(|(_, used)| used).collect(),
+            writable: Self::writable_slots(buffers),
+        }
+    }
+
+    fn writable_slots(buffers: &[(usize, u32, Access)]) -> [u32; TABLES] {
         let mut writable = [0; TABLES];
         for &(table, slot, access) in buffers {
             if access.writes() && slot < BUFFER_SLOTS {
                 writable[table] |= 1 << slot;
             }
         }
-        Self {
-            starts,
-            uses: uses.into_iter().map(|(_, used)| used).collect(),
-            writable,
-        }
+        writable
     }
 
     fn index(table: usize, slot: u32) -> usize {
@@ -4052,6 +4056,21 @@ impl RenderPipelineState {
     pub fn uses_own_inputs(&self) -> bool {
         let draws = &self.inner.compiled.draws;
         !draws.fetched.is_empty() || draws.needs_own_inputs || !draws.in_place_colors.is_empty()
+    }
+
+    /// No Metal counterpart: bitmasks `(vertex, fragment)` of buffer slots (`0..31`) that draws
+    /// with this pipeline may write. Returns `(u32::MAX, u32::MAX)` if any shader writes through
+    /// an unbound address (`writes_unbound`).
+    pub fn writable_buffer_masks(&self) -> (u32, u32) {
+        let draws = &self.inner.compiled.draws;
+        if draws.writes_unbound {
+            return (u32::MAX, u32::MAX);
+        }
+        let masks = draws.offsets.as_ref().map_or_else(
+            || OffsetLayout::writable_slots(&draws.buffers),
+            |layout| layout.writable,
+        );
+        (masks[VERTEX], masks[FRAGMENT])
     }
 
     /// `maxTotalThreadsPerObjectThreadgroup`: a mesh state's object stage's maximum by Metal's
