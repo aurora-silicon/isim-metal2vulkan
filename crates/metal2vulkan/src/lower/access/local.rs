@@ -30,7 +30,7 @@
 //!   never null, so its unsigned or equality compare with the null constant is a constant; a
 //!   private pointer that may be null compares its offset with 0, below every object as Metal's
 //!   null is below every address;
-//! - a `phi` whose constant incoming values are all null takes offset 0 from each;
+//! - a `phi` takes a threadgroup global's planned offset, or 0 for a private null;
 //! - a non-atomic load or store of a scalar or 2–4-lane vector is one word-composed leaf
 //!   (`memory::leaf`) in the arena's word memory (`memory::arena::ArenaMem`), or, in a typed
 //!   object, an `OpLoad`/`OpStore` of the held form through an access chain whose dynamic indices
@@ -101,7 +101,7 @@
 //! Not lowered here (`Unsupported{Lowering(Access), NotImplemented}`): pointers into these homes
 //! stored anywhere else or converted to integers, a compare of pointers into different homes or
 //! of a threadgroup or typed pointer that may be null, a signed compare with null, a phi with a
-//! constant pointer operand other than a private pointer's null, a `select` on a constant
+//! constant pointer operand other than a private pointer's null or a threadgroup arena global, a `select` on a constant
 //! condition, and aggregate accesses.
 //!
 //! **An integer threadgroup address** (`inttoptr` of an integer literal) names a byte of Metal's
@@ -503,6 +503,8 @@ pub struct TypedObject {
 /// The arenas and typed objects a function uses, fixed while selecting.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LocalPlan {
+    /// Byte offsets of threadgroup globals used as incoming phi constants.
+    pub phi_offsets: BTreeMap<ConstId, u32>,
     /// The threadgroup arena's shape, when a threadgroup pointer is used.
     pub tg: Option<TgShape>,
     /// The private arena's byte size, when a pointer into it is used.
@@ -1162,20 +1164,19 @@ fn arena_null(cx: &SelectCx<'_>, arena: Arena) -> bool {
 }
 
 /// The lowered representation of an arena or typed-object pointer `v`
-/// (`DemoteTy::ArenaOffset`), `None` for any other pointer. A phi with a constant incoming
-/// pointer is refused (its copy would need the constant materialized in the incoming block),
-/// but for the null pointer into an arena that keeps its first word for it, whose copy stores
-/// offset 0.
+/// (`DemoteTy::ArenaOffset`), `None` for any other pointer. Constant incoming pointers must be representable
+/// by a planned threadgroup global offset or the reserved private null offset.
 pub fn lowered_pointer(cx: &SelectCx<'_>, v: Value) -> Result<Option<DemoteTy>, Error> {
     let Some(home) = home_of(cx, v) else {
         return Ok(None);
     };
     if let Some(i) = super::phis::incoming(cx, v)? {
-        let null_only = match home {
+        let accepted = match home {
+            Home::Arena(Arena::Threadgroup) => i.tg_globals_only,
             Home::Arena(arena) => arena_null(cx, arena) && !i.not_null,
             _ => false,
         };
-        if i.constant && !null_only {
+        if i.constant && !accepted {
             return Err(refuse(AccessCause::ConstantOperand));
         }
     }

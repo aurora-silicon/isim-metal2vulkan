@@ -661,8 +661,8 @@ pub fn null_operand(
     null_value(fb, &DemoteTy::FatPtr)
 }
 
-/// The value phi `phi`'s copy on an incoming edge stores for incoming value `src`: a null
-/// pointer constant in the phi's representation, else `src`'s value.
+/// The value phi `phi`'s copy on an incoming edge stores for incoming value `src`: a planned
+/// constant (including threadgroup offsets), a null in the phi's representation, or `src`'s value.
 pub fn phi_incoming(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
@@ -672,6 +672,13 @@ pub fn phi_incoming(
     // A handle phi's constant handle, or a handle word's.
     if let Some(x) = super::handle::phi_constant(cx, fb, phi, src)? {
         return Ok(x);
+    }
+    if let Some(Value::Const(c)) = cx.plan.values.value(src) {
+        if let Some(&offset) = cx.plan.families.access.local.phi_offsets.get(&c) {
+            if phi_ty(cx, phi) == Some(DemoteTy::ArenaOffset) {
+                return k32(fb, offset);
+            }
+        }
     }
     // A null thread pointer into an arena that keeps its first word for null is offset 0
     // (`memory::plan::ArenaLayout::null_word`); the families whose offsets have no null refuse
