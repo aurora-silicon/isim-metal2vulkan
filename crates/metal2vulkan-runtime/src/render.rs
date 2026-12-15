@@ -2400,7 +2400,7 @@ struct Content {
 /// Whether `error` is the translator refusing a `bare` (no-inputs) lowering because the fragment
 /// shader requires in-place input attachments (an `RGB10A8_2P_XR10` alpha-plane framebuffer fetch
 /// without `VK_EXT_attachment_feedback_loop_layout`, or a shader-emulated extended-range blend
-/// that requires ordered input attachments): the own-inputs lowering already succeeded through set
+/// that requires in-place input attachments): the own-inputs lowering already succeeded through set
 /// 3's input attachments, so the content keeps its own-inputs form alone (`Draws::needs_own_inputs`).
 fn is_in_place_only_refusal(error: &Error) -> bool {
     let Error::Translation { error: inner, .. } = error else {

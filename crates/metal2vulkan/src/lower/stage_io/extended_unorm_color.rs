@@ -59,10 +59,9 @@ use crate::spirv::ids::Value;
 use crate::spirv::ir::{BinOp, ConvOp, GlslOp, Type};
 
 /// Plan for a color attachment (`RGB10A8_2P_XR10` or `BGR10_XR`) whose RGB blend is computed in
-/// the fragment shader over an ordered in-place input attachment read because fixed-function
-/// Vulkan blending does not cover it (`pipeline::extended_blend::shader_blend_supported`) and the
-/// active render path guarantees primitive-order reads via
-/// `VK_EXT_rasterization_order_attachment_access`.
+/// the fragment shader over an in-place read of the attachment because fixed-function Vulkan
+/// blending does not cover it (`pipeline::extended_blend::shader_blend_supported`): through its
+/// input attachment, or its coherent tile image ([`plan_shader_blend`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShaderBlend {
     /// Fields of the attachment's color plane (`Fields::Ten`).
@@ -128,11 +127,16 @@ fn refused_blend(e: ExtendedUnormColor) -> Error {
 }
 
 /// Plan a shader-emulated RGB blend for color attachment `color` (`RGB10A8_2P_XR10` or
-/// `BGR10_XR`) through ordered subpass inputs or coherent tile images.
-/// Retains the pipeline refusal whenever primitive-order reads of every destination plane the
-/// blend uses cannot be guaranteed (e.g. feedback-loop / dynamic-rendering paths, `bare` passes
-/// without input attachments, devices without rasterization-order color attachment access,
-/// arrayed fetches, or planes past `IN_PLACE_COLORS`).
+/// `BGR10_XR`) through subpass inputs or coherent tile images.
+///
+/// Subpass inputs read in primitive order within a draw only with
+/// `VK_EXT_rasterization_order_attachment_access`. Without it the function records
+/// `PrecisionNote::UnorderedFetchWithinDraw`, as a color fetch does, and the consumer orders the
+/// reads between draws by a barrier, and within a draw where it can split it into triangles.
+///
+/// Retains the pipeline refusal where a destination plane the blend uses cannot be read in place
+/// (feedback-loop / dynamic-rendering paths, `bare` passes without input attachments, tile images
+/// without coherent color reads, arrayed fetches, or planes past `IN_PLACE_COLORS`).
 fn plan_shader_blend(
     cx: &mut SelectCx<'_>,
     color: u32,
@@ -145,14 +149,13 @@ fn plan_shader_blend(
     if e.plane.is_some() && cx.inputs.multisampled {
         return Err(Unsupported::format_use(FormatCause::TwoPlaneSamples).into());
     }
-    let ordered = if cx.inputs.tile_image_attachments {
-        VkFeature::ShaderTileImageColorReadAccess
-    } else {
-        VkFeature::RasterizationOrderColorAttachmentAccess
-    };
-    if !cx.profile.fields().enabled.features.contains(&ordered) {
+    let features = &cx.profile.fields().enabled.features;
+    let tile_image = cx.inputs.tile_image_attachments;
+    if tile_image && !features.contains(&VkFeature::ShaderTileImageColorReadAccess) {
         return Err(refused_blend(e));
     }
+    let unordered =
+        !tile_image && !features.contains(&VkFeature::RasterizationOrderColorAttachmentAccess);
     if cx.inputs.arrayed_fetches.contains(&color)
         || cx.inputs.input_attachments.get(&color) != Some(&SampledType::Float)
     {
@@ -182,6 +185,9 @@ fn plan_shader_blend(
     crate::lower::fragment::fetch::plan_sample(cx)?;
     cx.precision.insert(PrecisionNote::ExtendedRangeFetch);
     cx.precision.insert(PrecisionNote::ExtendedRangeBlend);
+    if unordered {
+        cx.precision.insert(PrecisionNote::UnorderedFetchWithinDraw);
+    }
     cx.families.stage_io.extended_unorm_shader_blends.insert(
         color,
         ShaderBlend {

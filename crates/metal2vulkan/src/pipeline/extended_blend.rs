@@ -357,7 +357,7 @@ fn shader_blend_factor(f: BlendFactor) -> bool {
 }
 
 /// Whether an attachment of `pf` (`RGB10A8_2P_XR10` or `BGR10_XR`, whose image holds identity
-/// RGB channels in `A2R10G10B10_UNORM_PACK32` and is readable in place through an ordered input
+/// RGB channels in `A2R10G10B10_UNORM_PACK32` and is readable in place through its input
 /// attachment) can evaluate Metal's RGB blend `b` in the fragment shader. This includes
 /// two-plane multiply. Its alpha plane still blends natively through [`plane_blend`].
 pub(crate) fn shader_blend_supported(pf: PixelFormat, b: &ExtendedUnormBlend) -> bool {

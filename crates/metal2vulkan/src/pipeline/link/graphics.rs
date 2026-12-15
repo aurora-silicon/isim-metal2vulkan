@@ -416,14 +416,19 @@ pub fn graphics_state(
                             &r.color_attachments,
                             p,
                         );
-                        let ordered_shader_blend = written_here
+                        let shader_blend = written_here
                             && color_writes::extended_unorm_blended(a)
                             && fs.is_some_and(|f| {
                                 let b = crate::pipeline::lower_inputs::ExtendedUnormBlend::of(a);
-                                if !crate::pipeline::extended_blend::shader_blend_supported(
-                                    a.pixel_format,
-                                    &b,
-                                ) || !f.in_place_colors.contains(&color) {
+                                // As lowering chose: a covered blend stays Vulkan's, though
+                                // the function may fetch the color in place itself.
+                                if crate::pipeline::extended_blend::covered(a.pixel_format, &b, p)
+                                    || !crate::pipeline::extended_blend::shader_blend_supported(
+                                        a.pixel_format,
+                                        &b,
+                                    )
+                                    || !f.in_place_colors.contains(&color)
+                                {
                                     return false;
                                 }
                                 let has_input = |slot: u32| {
@@ -434,16 +439,14 @@ pub fn graphics_state(
                                             )
                                     })
                                 };
-                                let features = &p.fields().enabled.features;
                                 if !has_input(color) {
                                     // Tile images are addressed by Location, not descriptors.
-                                    // Lowering checked every required plane. An ordinary color
-                                    // fetch can also be in place, so preserve native blends.
-                                    return features.contains(&VkFeature::ShaderTileImageColorReadAccess)
-                                        && !crate::pipeline::extended_blend::covered(a.pixel_format, &b, p);
-                                }
-                                if !features.contains(&VkFeature::RasterizationOrderColorAttachmentAccess) {
-                                    return false;
+                                    // Lowering checked every required plane.
+                                    return p
+                                        .fields()
+                                        .enabled
+                                        .features
+                                        .contains(&VkFeature::ShaderTileImageColorReadAccess);
                                 }
                                 if metal::format::second_plane(a.pixel_format).is_some()
                                     && crate::pipeline::extended_blend::shader_blend_needs_dst_alpha(
@@ -465,7 +468,7 @@ pub fn graphics_state(
                                 true
                             });
                         let blend = match written_here && color_writes::extended_unorm_blended(a) {
-                            true if ordered_shader_blend => None,
+                            true if shader_blend => None,
                             true => crate::pipeline::extended_blend::extended_blend_for(
                                 a,
                                 first_alpha,
