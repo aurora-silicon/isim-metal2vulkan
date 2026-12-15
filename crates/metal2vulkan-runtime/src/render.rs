@@ -4046,6 +4046,14 @@ impl RenderPipelineState {
         self.inner.compiled.indirect
     }
 
+    /// No Metal counterpart: whether draws with this pipeline statically read a colour attachment
+    /// in place (framebuffer fetch or own-pixel colour input), independent of dynamically bound
+    /// fragment textures.
+    pub fn uses_own_inputs(&self) -> bool {
+        let draws = &self.inner.compiled.draws;
+        !draws.fetched.is_empty() || draws.needs_own_inputs || !draws.in_place_colors.is_empty()
+    }
+
     /// `maxTotalThreadsPerObjectThreadgroup`: a mesh state's object stage's maximum by Metal's
     /// rule (the threads of the descriptor's required size, else its maximum, else the object
     /// function's `[[max_total_threads_per_threadgroup(n)]]`, else 1024, as an M3 recorded them;

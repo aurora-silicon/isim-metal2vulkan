@@ -984,6 +984,24 @@ fn resolved(r: &crate::pass::Resolve) -> Laid<'_> {
     }
 }
 
+/// Whether an inline pass on `adreno_two_subpasses` may defer choosing the two-subpass
+/// `own_inputs` form until a draw actually reads a colour attachment in place.
+///
+/// Single-sample passes without resolves or memoryless discardable scratch avoid Adreno's
+/// two-subpass GMEM binning penalty whenever no draw uses framebuffer fetch or own-pixel
+/// attachment reads. Passes with a visibility result buffer keep `own_inputs` upfront so an active
+/// query never blocks an upgrade.
+pub(crate) fn can_defer_own_inputs(core: &Core, pass: &Pass, desc: &RenderPassDescriptor) -> bool {
+    core.adreno_two_subpasses
+        && !desc.prefer_own_inputs
+        && own_inputs(pass)
+        && pass.samples == vk::SampleCountFlags::TYPE_1
+        && !pass.resolving
+        && pass.colors.iter().flatten().count() >= 1
+        && desc.visibility_result_buffer.is_none()
+        && discardable(pass, desc) == 0
+}
+
 /// What a pass's begins name, on `core`'s device without the feedback loop.
 ///
 /// Err: [`Error::Vulkan`] where a render pass object or a framebuffer cannot be made.
@@ -991,6 +1009,23 @@ pub(crate) fn begun(
     core: &Arc<Core>,
     pass: &Pass,
     desc: &RenderPassDescriptor,
+) -> Result<Begun, Error> {
+    begun_form(core, pass, Some(desc), own_inputs(pass))
+}
+
+/// What a pass's begins name, in the explicit `inputs` form (`own_inputs` when true, `no_inputs`
+/// when false), for an inline pass without optional memoryless store discards.
+///
+/// Err: [`Error::Vulkan`] where a render pass object or a framebuffer cannot be made.
+pub(crate) fn begun_for(core: &Arc<Core>, pass: &Pass, inputs: bool) -> Result<Begun, Error> {
+    begun_form(core, pass, None, inputs)
+}
+
+fn begun_form(
+    core: &Arc<Core>,
+    pass: &Pass,
+    desc: Option<&RenderPassDescriptor>,
+    inputs: bool,
 ) -> Result<Begun, Error> {
     let passes = &core.render_passes;
     let mut laid: Vec<Laid> = Vec::new();
@@ -1071,7 +1106,6 @@ pub(crate) fn begun(
         )
     });
     // Of the own inputs form, each colour attachment (and second plane) below the bound is its own input.
-    let inputs = own_inputs(pass);
     let bound = colors.len().min(IN_PLACE_COLORS as usize);
     let input_refs = inputs.then(|| colors[..bound].to_vec());
     let mut kept = lock(&passes.kept);
@@ -1085,7 +1119,7 @@ pub(crate) fn begun(
     };
     let begin = kept.pass(core, &shape)?;
     let framebuffer = kept.framebuffer(core, &begin, pass, &laid)?;
-    let mask = discardable(pass, desc);
+    let mask = desc.map_or(0, |d| discardable(pass, d));
     let discard = if mask != 0 {
         // This variant is optional. The regular pass is still valid if it cannot be made.
         kept.pass(core, &shape.discarding(mask))

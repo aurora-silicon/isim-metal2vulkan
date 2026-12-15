@@ -592,4 +592,225 @@ mod on_device {
             ));
         });
     }
+
+    /// On `adreno_two_subpasses`, inline single-sample colour passes defer choosing the
+    /// two-subpass `own_inputs` form until a draw actually reads an attachment in place:
+    /// - a plain non-fetching pass stays in single-subpass `no_inputs` with 0 interrupts,
+    /// - a pass whose first draw reads in place opens directly in `own_inputs` with 0 interrupts,
+    /// - a mixed pass (non-fetching draw 0 followed by an in-place read draw 1) upgrades cleanly
+    ///   and preserves exact pixel values.
+    #[test]
+    fn lazy_own_inputs_skips_two_subpasses_when_unused_and_upgrades_on_demand() {
+        let Some(library) = examples() else {
+            return;
+        };
+        let plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        let own = descriptor(&library, "own_pixel_fragment", PixelFormat::RGBA8Unorm);
+        each_device(Label::LazyOwnInputs, |name, _, device| {
+            let adreno = device.core().adreno_two_subpasses;
+            let looped = device.core().feedback_loop;
+            (device.grant_indices(crate::IndexClass::Texture, 4096, 1))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let plain_state = state(name, &device, &plain);
+            let own_state = state(name, &device, &own);
+            let mut buffers = Buffers::new(&device);
+            let whole = [-1.0f32, -1.0, 3.0, -1.0, -1.0, 3.0];
+            let positions = buffers.of(
+                &device,
+                &crate::tests::draw::on_device::floats(&[whole; 3].concat()),
+            );
+            let colors: Vec<f32> = [BLUE, [0.0, 1.0, 0.0, 0.0], BLUE]
+                .iter()
+                .flat_map(|c| [*c; 3].concat())
+                .collect();
+            let colors = buffers.of(&device, &crate::tests::draw::on_device::floats(&colors));
+            let color =
+                crate::tests::draw::on_device::readable(&device, PixelFormat::RGBA8Unorm, 1, 4096);
+            let uses_own = !looped && color.takes_input();
+            let queue = device.new_command_queue(4).expect("a queue");
+            let counters = device.counters();
+            let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
+
+            // 1. Plain non-fetching pass: stays `no_inputs` on Adreno, 0 interrupts.
+            let before = counters.metrics();
+            let cb = queue.command_buffer().expect("cb");
+            let mut enc = cb.render_command_encoder(&pass(&color, None)).expect("enc");
+            draw(enc.set_render_pipeline_state(&plain_state));
+            draw(enc.set_vertex_buffer(Some(&positions), 0, 0));
+            draw(enc.set_vertex_buffer(Some(&colors), 0, 1));
+            draw(enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+            if adreno {
+                assert!(
+                    !enc.is_own_inputs(),
+                    "{name}: plain pass stays single-subpass"
+                );
+            }
+            enc.end_encoding();
+            run(name, &cb);
+            let after = counters.metrics();
+            assert_eq!(
+                after.rendering_interrupts - before.rendering_interrupts,
+                0,
+                "{name}: plain pass interrupts"
+            );
+            assert_eq!(read(&color, 4), texels(|_, _| BLUE), "{name}: plain pixels");
+
+            // 2. Mixed pass: draw 0 plain (BLUE) -> draw 1 in-place read (+GREEN) upgrades cleanly.
+            let cb = queue.command_buffer().expect("cb");
+            let mut enc = cb.render_command_encoder(&pass(&color, None)).expect("enc");
+            draw(enc.set_vertex_buffer(Some(&positions), 0, 0));
+            draw(enc.set_vertex_buffer(Some(&colors), 0, 1));
+            draw(enc.set_render_pipeline_state(&plain_state));
+            draw(enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+            if adreno {
+                assert!(
+                    !enc.is_own_inputs(),
+                    "{name}: mixed pass starts single-subpass on draw 0"
+                );
+            }
+            draw(enc.memory_barrier());
+            draw(enc.set_fragment_texture(Some(&color), 0));
+            draw(enc.set_render_pipeline_state(&own_state));
+            draw(enc.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
+            if uses_own {
+                assert!(
+                    enc.is_own_inputs(),
+                    "{name}: mixed pass upgrades to own_inputs for draw 1"
+                );
+            }
+            enc.end_encoding();
+            run(name, &cb);
+            assert_eq!(
+                read(&color, 4),
+                texels(|_, _| [0.0, 1.0, 1.0, 1.0]),
+                "{name}: mixed pass pixels (BLUE + GREEN)"
+            );
+
+            // 3. Draw-0 in-place read: opens directly in `own_inputs` with 0 interrupts.
+            // On feedback-loop devices, `feedback_moves` opens the cleared pass before moving the
+            // attachment into the feedback layout, which counts 1 interruption.
+            let before = counters.metrics();
+            let cb = queue.command_buffer().expect("cb");
+            let mut enc = cb.render_command_encoder(&pass(&color, None)).expect("enc");
+            draw(enc.set_vertex_buffer(Some(&positions), 0, 0));
+            draw(enc.set_vertex_buffer(Some(&colors), 0, 1));
+            draw(enc.set_fragment_texture(Some(&color), 0));
+            draw(enc.set_render_pipeline_state(&own_state));
+            draw(enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+            if uses_own {
+                assert!(
+                    enc.is_own_inputs(),
+                    "{name}: draw-0 fetch opens directly in own_inputs"
+                );
+            }
+            enc.end_encoding();
+            run(name, &cb);
+            let after = counters.metrics();
+            if uses_own {
+                assert_eq!(
+                    after.rendering_interrupts - before.rendering_interrupts,
+                    0,
+                    "{name}: draw-0 fetch interrupts"
+                );
+            } else if looped {
+                assert_eq!(
+                    after.rendering_interrupts - before.rendering_interrupts,
+                    1,
+                    "{name}: draw-0 cleared feedback-loop fetch interrupts"
+                );
+            }
+            assert_eq!(
+                read(&color, 4),
+                texels(|_, _| BLUE),
+                "{name}: draw-0 fetch pixels"
+            );
+
+            // Case 4: mixed pass with prefer_own_inputs = true opens directly in own_inputs with
+            // zero mid-pass upgrade interrupts on devices using own-input render passes.
+            let before = counters.metrics();
+            let cb = queue.command_buffer().expect("cb");
+            let mut desc = pass(&color, None);
+            desc.prefer_own_inputs = true;
+            let mut enc = cb
+                .render_command_encoder(&desc)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            if uses_own {
+                assert!(
+                    enc.is_own_inputs(),
+                    "{name}: prefer_own_inputs opens directly in own_inputs"
+                );
+            }
+            draw(enc.set_vertex_buffer(Some(&positions), 0, 0));
+            draw(enc.set_vertex_buffer(Some(&colors), 0, 1));
+            draw(enc.set_render_pipeline_state(&plain_state));
+            draw(enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+            draw(enc.memory_barrier());
+            draw(enc.set_fragment_texture(Some(&color), 0));
+            draw(enc.set_render_pipeline_state(&own_state));
+            draw(enc.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
+            enc.end_encoding();
+            run(name, &cb);
+            let after = counters.metrics();
+            if uses_own {
+                assert_eq!(
+                    after.rendering_interrupts - before.rendering_interrupts,
+                    0,
+                    "{name}: prefer_own_inputs mixed pass interrupts"
+                );
+            }
+            assert_eq!(
+                read(&color, 4),
+                texels(|_, _| [0.0, 1.0, 1.0, 1.0]),
+                "{name}: prefer_own_inputs mixed pass pixels (BLUE + GREEN)"
+            );
+
+            // Case 5: drawless Clear+Store pass materializes on end_encoding with 0 interrupts.
+            let before = counters.metrics();
+            let cb = queue.command_buffer().expect("cb");
+            let mut clear_desc = pass(&color, None);
+            clear_desc.color_attachments[0].clear_color = ClearColor {
+                red: 1.0,
+                green: 0.0,
+                blue: 0.0,
+                alpha: 1.0,
+            };
+            let enc = cb
+                .render_command_encoder(&clear_desc)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            enc.end_encoding();
+            run(name, &cb);
+            let after = counters.metrics();
+            assert_eq!(
+                after.rendering_interrupts - before.rendering_interrupts,
+                0,
+                "{name}: drawless Clear+Store interrupts"
+            );
+            assert_eq!(
+                read(&color, 4),
+                texels(|_, _| [1.0, 0.0, 0.0, 1.0]),
+                "{name}: drawless Clear+Store pixels (RED)"
+            );
+
+            // Case 6: uses_own_inputs() distinguishes plain vs static framebuffer-fetch pipelines.
+            assert!(
+                !plain_state.uses_own_inputs(),
+                "{name}: plain pipeline does not use own inputs"
+            );
+            if let Some(engine) = crate::tests::draw::on_device::library(
+                &metal2vulkan_devtools::engine_dir().join("fragment_fetch.ll"),
+            ) {
+                let mut fd = descriptor(&library, "colored_fragment", PixelFormat::RGBA16Float);
+                fd.fragment = Some(metal2vulkan::pipeline::StageSource::Function(
+                    crate::FunctionDescriptor::new(
+                        engine.function("fetch_ordered").expect("fetch_ordered"),
+                    ),
+                ));
+                let fetch_state = state(name, &device, &fd);
+                assert!(
+                    fetch_state.uses_own_inputs(),
+                    "{name}: static framebuffer-fetch pipeline reports uses_own_inputs()"
+                );
+            }
+        });
+    }
 }

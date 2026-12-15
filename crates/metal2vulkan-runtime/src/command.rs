@@ -316,6 +316,9 @@ pub(crate) struct Building {
     handlers: Handlers,
     /// A failed secondary cannot be executed. endEncoding has no error return, so fail commit.
     secondary_error: Option<vk::Result>,
+    /// Deferred render-pass creation error surfaced at endEncoding (which has no error return).
+    /// Latched across commit retries so a retry cannot submit incomplete work.
+    deferred_error: Option<(&'static str, vk::Result)>,
     /// Whether the first command buffer began: the pair was taken, and where one was, the start
     /// timestamp recorded.
     started: bool,
@@ -689,6 +692,7 @@ impl CommandBuffer {
                             completed: Vec::new(),
                         },
                         secondary_error: None,
+                        deferred_error: None,
                         started: false,
                         stamps: None,
                         owed: None,
@@ -1484,6 +1488,9 @@ impl Building {
                 result,
             });
         }
+        if let Some((call, result)) = self.deferred_error {
+            return Err(Error::Vulkan { call, result });
+        }
         if self.nothing_for_gpu() {
             return Ok(());
         }
@@ -1566,6 +1573,22 @@ impl Building {
             .ok()?;
         self.forget_bindings();
         Some(secondary)
+    }
+
+    /// Records an error encountered while closing an encoder (e.g. deferred pass creation on
+    /// `endEncoding`, which has no error return) so `commit` (and any retry) surfaces it.
+    pub(crate) fn record_deferred_error(&mut self, error: Error) {
+        let latched = match error {
+            Error::Vulkan { call, result } => (call, result),
+            _ => {
+                debug_assert!(
+                    false,
+                    "deferred pass error must be Error::Vulkan: {error:?}"
+                );
+                ("vkCreateFramebuffer", vk::Result::ERROR_UNKNOWN)
+            }
+        };
+        self.deferred_error.get_or_insert(latched);
     }
 
     /// Return the segment's primary and whether it can execute this secondary. The primary's

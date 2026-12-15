@@ -483,6 +483,12 @@ pub struct RenderPassDescriptor {
     /// any depth/stencil attachment loads or has `StoreAction::DontCare`, no resolves, no YCbCr or
     /// stand-in copies). `None` renders the full pass reach.
     pub render_area_hint: Option<[u32; 4]>,
+    /// No Metal counterpart: optional Vulkan hint that at least one draw in this pass reads a
+    /// colour attachment in place (`[[color(n)]]`). On `adreno_two_subpasses`, lets an inline pass
+    /// open directly in its two-subpass `own_inputs` form instead of starting in single-subpass
+    /// `no_inputs` and upgrading mid-pass. Leaving this `false` is always safe; any in-place read
+    /// upgrades on demand.
+    pub prefer_own_inputs: bool,
 }
 
 impl RenderPassDescriptor {

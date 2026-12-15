@@ -651,6 +651,7 @@ labels! {
     RenderAreaHintDepthStencil = "render_area_hint_depth_stencil",
     RenderAreaHintAndClearUndefined = "render_area_hint_and_clear_undefined",
     Layouts = "layouts",
+    LazyOwnInputs = "lazy_own_inputs",
     LineFirstDraw = "line_first_draw",
     LineWidth = "line_width",
     LinearPitch = "linear_pitch",

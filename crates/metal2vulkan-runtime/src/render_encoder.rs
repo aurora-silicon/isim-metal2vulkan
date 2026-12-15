@@ -954,6 +954,10 @@ pub struct RenderCommandEncoder {
     /// The command buffer the pass records into, initially a secondary for optional stores.
     command: vk::CommandBuffer,
     deferred: Option<Deferred>,
+    /// Whether this inline pass on `adreno_two_subpasses` deferred choosing `own_inputs` (two
+    /// subpasses) vs `no_inputs` (one subpass) until a draw actually reads a colour attachment
+    /// in place.
+    can_upgrade_own_inputs: bool,
     /// The vertex function's argument tables, then the fragment function's, then a mesh state's
     /// object function's and mesh function's ([`crate::render::OBJECT`], [`crate::render::MESH`]).
     tables: [Tables; TABLES],
@@ -1129,6 +1133,7 @@ impl CommandBuffer {
                 command,
                 deferred,
                 visibility,
+                can_upgrade_own_inputs,
             }) => {
                 let [width, height] = pass.area;
                 let begun = deferred.is_some();
@@ -1142,6 +1147,7 @@ impl CommandBuffer {
                     building: Some(building),
                     command,
                     deferred,
+                    can_upgrade_own_inputs,
                     tables: std::array::from_fn(|_| Tables::new()),
                     memoryless: false,
                     pipeline: None,
@@ -1227,6 +1233,7 @@ struct Recording {
     command: vk::CommandBuffer,
     deferred: Option<Deferred>,
     visibility: Option<Lent<Buffer>>,
+    can_upgrade_own_inputs: bool,
 }
 
 /// How the begin of a pass of Vulkan render area `reach` reaches its attachment `t`
@@ -1307,7 +1314,11 @@ fn begin(
         }
     }
     // Without the loop, the pass renders through render pass objects (`crate::render_pass`).
-    if !core.feedback_loop {
+    // On Adreno (`adreno_two_subpasses`), eligible inline passes defer choosing `own_inputs`
+    // (two subpasses) vs `no_inputs` (one subpass) until a draw actually needs in-place reads.
+    let can_upgrade_own_inputs =
+        !core.feedback_loop && crate::render_pass::can_defer_own_inputs(core, &pass, descriptor);
+    if !core.feedback_loop && !can_upgrade_own_inputs {
         pass.objects = Some(crate::render_pass::begun(core, &pass, descriptor)?);
     }
     // The attachments, and where the pass resolves the resolve textures, which the pass writes:
@@ -1579,6 +1590,7 @@ fn begin(
             command: secondary,
             deferred: Some(Deferred::MayDiscard),
             visibility,
+            can_upgrade_own_inputs: false,
         });
     }
     Ok(Recording {
@@ -1586,6 +1598,7 @@ fn begin(
         command,
         deferred: None,
         visibility,
+        can_upgrade_own_inputs,
     })
 }
 
@@ -2838,7 +2851,7 @@ impl RenderCommandEncoder {
         if mode == VisibilityResultMode::Disabled {
             // A mode's query ends inside the rendering, begun for it where no draw began it.
             if self.results.open() {
-                self.rendering();
+                self.rendering()?;
             }
             // SAFETY: the command buffer is inside the pass's rendering where a segment is open,
             // and keeps the query's pool until it retires.
@@ -2875,7 +2888,7 @@ impl RenderCommandEncoder {
         let query = self.building().take_query()?;
         // The mode before ends inside the rendering, begun for it where no draw began it.
         if self.results.open() {
-            self.rendering();
+            self.rendering()?;
         }
         let building = (self.building.as_deref_mut())
             .expect("an encoder holds its command buffer's recording until it ends");
@@ -3280,7 +3293,7 @@ impl RenderCommandEncoder {
     /// mark pending writes stale in case a fetched attachment uses a shadow.
     fn order_fetch_split(&mut self) -> Result<(), Error> {
         // The first split must order the load even before the first draw has begun rendering.
-        self.rendering();
+        self.rendering()?;
         if self.drew {
             self.shadowed.iter_mut().for_each(Shadowed::barrier);
         }
@@ -3360,7 +3373,7 @@ impl RenderCommandEncoder {
         let looped = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
         // Before its attachments' layouts change below, which the next begin names.
         if (moves.iter()).any(|m| self.pass.clears(m.moved.image)) {
-            self.rendering();
+            self.rendering()?;
         }
         let mut images = Vec::new();
         for m in &moves {
@@ -4352,6 +4365,14 @@ impl RenderCommandEncoder {
         // Restart before the list to store and reload the attachments. On Adreno 750 this
         // avoids black edges on in-place reads, without copying attachments per triangle.
         // Skip draws whose shaders can observe the split or whose results prevent it.
+        if self.can_upgrade_own_inputs && !draws.in_place_colors.is_empty() {
+            self.ensure_own_inputs(true)?;
+        }
+        let Some(state) = &self.pipeline else {
+            return Err(Error::Refused(Refusal::NoPipeline));
+        };
+        let compiled = &state.inner.compiled;
+        let draws = &compiled.draws;
         let separate_fetch_triangles = self.own_inputs()
             && !self.core.raster_order
             && self.pass.samples == vk::SampleCountFlags::TYPE_1
@@ -4477,6 +4498,14 @@ impl RenderCommandEncoder {
         }
         if self.chroma.two_plane() {
             self.building().count(Metric::TwoPlaneLaunches);
+        }
+        let Some(state) = &self.pipeline else {
+            return Err(Error::Refused(Refusal::NoPipeline));
+        };
+        let need_own = self.can_upgrade_own_inputs
+            && self.draw_needs_own_inputs(&state.inner.compiled.draws, executes);
+        if need_own {
+            self.ensure_own_inputs(true)?;
         }
         let Some(state) = &self.pipeline else {
             return Err(Error::Refused(Refusal::NoPipeline));
@@ -4707,7 +4736,7 @@ impl RenderCommandEncoder {
             }
         }
         // The first input-attachment barrier belongs to the subpass, after the load.
-        self.rendering();
+        self.rendering()?;
         if self.in_place.reads() || (inputs && in_place_colors) {
             if self.core.tile_image_color_read {
                 // A coherent tile-image read is already ordered after earlier colour writes.
@@ -5423,12 +5452,14 @@ impl RenderCommandEncoder {
                 .texture(slot)
                 .is_some_and(|t| t.held_as_words())
         });
-        if !self.own_inputs() && draws.needs_own_inputs {
+        let own_inputs = self.own_inputs()
+            || (self.can_upgrade_own_inputs && self.draw_needs_own_inputs(draws, true));
+        if !own_inputs && draws.needs_own_inputs {
             return Err(Error::Unsupported(Gap::Draw {
                 kind: DrawKind::FetchedAttachment,
             }));
         }
-        let pipeline = compiled.pipeline(topology, self.raster, words, self.own_inputs())?;
+        let pipeline = compiled.pipeline(topology, self.raster, words, own_inputs)?;
         let shapes = indirect.shapes(
             &self.core,
             (&**compiled, pipeline),
@@ -5721,7 +5752,7 @@ impl RenderCommandEncoder {
     /// (`crate::render_pass::own_input`), and as no other attachment. Such a slot's every texel
     /// read is a fetch at level 0 of its fragment's own pixel, which is that attachment's texel at
     /// the pixel (`docs/RESOURCE-ID.md`). `None` for any other.
-    fn in_place_color(
+    fn in_place_color_match(
         &self,
         draws: &Draws,
         (table, slot, access): (usize, u32, Access),
@@ -5743,8 +5774,7 @@ impl RenderCommandEncoder {
             .position(|t| t.as_ref().is_some_and(|t| std::ptr::eq(t, target)))?;
         let a = &target.attachment;
         let d = texture.descriptor();
-        let same = self.own_inputs()
-            && crate::render_pass::own_input(target)
+        let same = crate::render_pass::own_input(target)
             && !texture.texels()
             && texture.image() == a.image
             && texture.base() == [a.level, a.layer]
@@ -5754,6 +5784,48 @@ impl RenderCommandEncoder {
             && d.texture_type == crate::TextureType::Type2D
             && d.sample_count == 1;
         same.then_some(color as u32)
+    }
+
+    fn in_place_color(
+        &self,
+        draws: &Draws,
+        slot: (usize, u32, Access),
+        texture: &Arc<TextureInner>,
+    ) -> Option<u32> {
+        if !self.own_inputs() {
+            return None;
+        }
+        self.in_place_color_match(draws, slot, texture)
+    }
+
+    /// Whether a draw of `draws` with the currently bound fragment textures will read a colour
+    /// attachment in place and therefore needs the `own_inputs` (two-subpass on Adreno) form.
+    fn draw_needs_own_inputs(&self, draws: &Draws, executes: bool) -> bool {
+        if !draws.fetched.is_empty()
+            || draws.needs_own_inputs
+            || !draws.in_place_colors.is_empty()
+            || (executes && draws.inputs)
+        {
+            return true;
+        }
+        if !draws.in_place_textures.is_empty() {
+            for &(table, slot, access) in &draws.textures {
+                if table == FRAGMENT
+                    && !access.writes()
+                    && draws.in_place_textures.binary_search(&slot).is_ok()
+                {
+                    if let Some(texture) = self.tables[table].texture(slot) {
+                        if self
+                            .in_place_color_match(draws, (table, slot, access), texture)
+                            .is_some()
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// The part of a draw that each draw that reaches an attachment of its pass through a texture,
@@ -6089,16 +6161,29 @@ impl RenderCommandEncoder {
             })
     }
 
+    /// Make a deferred pass before its begin or the first interruption needs its twin.
+    fn ensure_pass_objects(&mut self) -> Result<(), Error> {
+        if self.pass.objects.is_none() && !self.core.feedback_loop {
+            let building = (self.building.as_mut())
+                .expect("an encoder holds its command buffer's recording until it ends");
+            let objects = crate::render_pass::begun_for(building.device.core(), &self.pass, false)?;
+            building.keep_render_pass(objects.held());
+            self.pass.objects = Some(objects);
+        }
+        Ok(())
+    }
+
     /// Begins the pass's rendering, with its load actions, where it has not begun: at the
     /// encoder's first draw, the first command that records into it, at a visibility result
     /// mode's end, whose query the rendering holds, before work recorded outside it that reads
     /// what its load clears ([`interrupt`](Self::interrupt)), and at the encoder's end where it
     /// owes one. Until then the encoder's work records ahead of it, and an encoder that owes none
     /// records none (`Metrics::renderings_not_begun`).
-    fn rendering(&mut self) {
+    fn rendering(&mut self) -> Result<(), Error> {
         if self.begun {
-            return;
+            return Ok(());
         }
+        self.ensure_pass_objects()?;
         self.begun = true;
         // SAFETY: the command buffer records outside any rendering, which the encoder's begin
         // left so, and keeps each attachment's texture until it retires; each attachment, and
@@ -6109,6 +6194,7 @@ impl RenderCommandEncoder {
         if self.pass.loads_write() {
             self.written_again();
         }
+        Ok(())
     }
 
     /// Whether `copies` and `backs`, before the rendering began, reach an image the rendering's
@@ -6126,6 +6212,11 @@ impl RenderCommandEncoder {
             |image| pass.resolving && pass.resolves().any(|r| r.attachment.image == image);
         let mut images = images;
         images.any(|image| pass.clears(image) || resolves(image))
+    }
+
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fn is_own_inputs(&self) -> bool {
+        self.own_inputs()
     }
 
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -6178,6 +6269,72 @@ impl RenderCommandEncoder {
         self.push_filled = false;
     }
 
+    /// Selects or upgrades a deferred Adreno pass to the `own_inputs` (two-subpass) form when
+    /// `want` is true. Before the first draw (`!begun`) this materializes `own_inputs` directly
+    /// with zero interruption; if earlier non-fetching draws already opened the pass in the
+    /// single-subpass `no_inputs` form, ends it, inserts a global memory barrier and resumes in
+    /// `own_inputs`.
+    fn ensure_own_inputs(&mut self, want: bool) -> Result<(), Error> {
+        if !self.can_upgrade_own_inputs || !want {
+            return Ok(());
+        }
+        let own = {
+            let building = (self.building.as_ref())
+                .expect("an encoder holds its command buffer's recording until it ends");
+            crate::render_pass::begun_for(building.device.core(), &self.pass, true)?
+        };
+        if !self.begun {
+            let building = (self.building.as_mut())
+                .expect("an encoder holds its command buffer's recording until it ends");
+            building.keep_render_pass(own.held());
+            self.pass.objects = Some(own);
+            self.can_upgrade_own_inputs = false;
+            return Ok(());
+        }
+        // The upgraded pass loads the single-subpass prefix. Make that twin before
+        // ending the current rendering, while failure can still leave it intact.
+        own.resume(&self.core)?;
+        if self.drew {
+            self.shadowed.iter_mut().for_each(Shadowed::barrier);
+        }
+        let building = (self.building.as_deref_mut())
+            .expect("an encoder holds its command buffer's recording until it ends");
+        let core = &*self.core;
+        if self.results.counting() {
+            self.results.split(building, core)?;
+            // SAFETY: the command buffer is inside the pass's rendering, and keeps the query's
+            // pool until it retires.
+            unsafe { self.results.pause(building, &core.device, self.command) };
+        }
+        // SAFETY: the command buffer is inside the single-subpass rendering, which nothing else
+        // records into while the encoder holds it.
+        unsafe { self.pass.end(&core.device, self.command) };
+        if let Some(trace) = building.pass_trace() {
+            trace.interrupt();
+        }
+        building.count(Metric::RenderingInterrupts);
+        let command = building.ordered_command()?;
+        building.barrier(command, Reach::Commands, Metric::OtherBarriers);
+        building.keep_render_pass(own.held());
+        self.pass.objects = Some(own);
+        self.can_upgrade_own_inputs = false;
+        // SAFETY: the command buffer records outside any rendering and keeps each attachment's
+        // texture until it retires; every attachment remains in its general layout and all writes
+        // from the single-subpass prefix are ordered by the barrier above.
+        unsafe { self.pass.begin(&core.device, self.command, true) };
+        self.drew = false;
+        self.owed = false;
+        self.pixel_owed = false;
+        self.wrote = false;
+        self.in_place_first_pending = true;
+        self.inputs_bound = false;
+        self.dirty = ALL;
+        self.topology = None;
+        self.recorded = None;
+        self.push_filled = false;
+        Ok(())
+    }
+
     /// Ends the pass's rendering, has `record` record into the command buffer, and begins the
     /// rendering again, loading what it stored; the rendering's draws since it began are
     /// unwritten again. Counted in
@@ -6206,11 +6363,12 @@ impl RenderCommandEncoder {
         }
         // Without the loop, the begin again names the twin that loads every attachment, made
         // before the rendering begins or ends here, so a failed make leaves the pass as it was.
+        self.ensure_pass_objects()?;
         if let Some(objects) = &self.pass.objects {
             objects.resume(&self.core)?;
         }
         if !self.begun {
-            self.rendering();
+            self.rendering()?;
         }
         self.execute_deferred(false);
         let building = (self.building.as_deref_mut())
@@ -6268,7 +6426,11 @@ impl RenderCommandEncoder {
         }
         let owes = self.pass.clears_any() || self.pass.resolving || self.results.open();
         if !self.begun && owes {
-            self.rendering();
+            if let Err(error) = self.rendering() {
+                if let Some(building) = self.building.as_mut() {
+                    building.record_deferred_error(error);
+                }
+            }
         }
         // The rendering's end resolves into the resolve textures.
         if self.pass.resolving {
