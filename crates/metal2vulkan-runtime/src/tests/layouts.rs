@@ -1867,17 +1867,13 @@ mod on_device {
     /// in its cause: textures' moves home in an upload, a replace and a read of a texture's image
     /// through the staging region (each a barrier away from home and one back) and each upload's
     /// end, all upload barriers; a command buffer's blit between two textures, two blit barriers;
-    /// a pass that renders a texture whose home is the shader-read layout, its start and its move
-    /// home; and the segment's end. Counted against the barrier commands the device's table saw.
-    /// Under unified image layouts the texture is at home in the general layout, which the pass
-    /// renders it in: it moves nothing, so its end records no barrier, owing the segment's end
-    /// the order (`floor::Capabilities::unified_layouts`).
+    /// a clear-only pass, its start and a move home if the target renders away from home;
+    /// and the segment's end. Counted against the barrier commands the device's table saw.
     #[test]
     fn every_barrier_rt_records_is_counted() {
         let _recording = Recording::start();
         each_device(Label::BarrierCount, |name, _, device| {
             let handle = device.core().device.handle();
-            let unified = device.core().unified_layouts;
             let causes = |m: &crate::Metrics| {
                 [
                     m.pass_start_barriers,
@@ -1932,10 +1928,11 @@ mod on_device {
             assert_eq!(read, written, "{name}: the bytes through the copy");
             let after = (device.counters().metrics(), barriers(handle));
             let recorded = after.1 - before.1;
-            // At least: a move home, two for the replace, an upload's end, two for the blit, two
-            // for the pass (its start alone under unified image layouts), the segment's end, two
-            // for the read and its upload's end.
-            let least = if unified { 11 } else { 12 };
+            // A move home, two for the replace, an upload's end, two for the blit, the
+            // pass start, its optional move home, the segment's end, two for the read
+            // and its upload's end.
+            let pass_home = u64::from(!target.renders_at_home());
+            let least = 11 + pass_home;
             assert!(
                 recorded >= least,
                 "{name}: {recorded} barrier commands recorded"
@@ -1956,7 +1953,6 @@ mod on_device {
             );
             let uploads = grown[5];
             assert!(uploads >= 6, "{name}: {uploads} upload barriers");
-            let pass_home = u64::from(!unified);
             assert_eq!(
                 grown,
                 [1, pass_home, 2, 0, 1, uploads, 0],
@@ -2177,10 +2173,9 @@ mod on_device {
             assert_eq!(clears, 0, "{name}: no texture zeroed");
             // At least the replace's upload's end and the read's.
             assert!(submit >= 2, "{name}: {submit} submit barriers");
-            // At least two for the replace, two for the blit, two for the pass (its start alone
-            // under unified image layouts, where the target moves nothing), the segment's end and
-            // two for the read.
-            let least = if device.core().unified_layouts { 8 } else { 9 };
+            // Two for the replace, two for the blit, the pass start, its optional move
+            // home, the segment's end and two for the read.
+            let least = 8 + u64::from(!target.renders_at_home());
             assert!(
                 all - submit >= least,
                 "{name}: {} barriers at the calls",
@@ -2668,9 +2663,10 @@ mod on_device {
                 .filter(|n| n.what == "a barrier's old layout")
                 .map(|n| n.layout.as_raw())
                 .collect();
+            // A pass that renders the target at home moves it nowhere.
             assert_eq!(
                 clear_olds.first().copied(),
-                Some(vk::ImageLayout::UNDEFINED.as_raw()),
+                (!target.renders_at_home()).then_some(vk::ImageLayout::UNDEFINED.as_raw()),
                 "{name}: full-extent color Clear away barrier must use UNDEFINED, got {clear_olds:?}"
             );
             (target.get_bytes(&mut got, ROW, 0, whole, 0, 0))

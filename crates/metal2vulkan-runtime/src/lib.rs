@@ -79,6 +79,7 @@ mod surface;
 mod tests;
 mod texture;
 mod times;
+mod unseen;
 mod visibility;
 
 pub use arrays::{IndexClass, IndexGrant, ResourceId};

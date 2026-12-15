@@ -25,6 +25,7 @@ use crate::ring::{Placed, Reserved, Writes};
 use crate::sampler::SamplerState;
 use crate::texture::{Attachment, Image, OverCopy, Texture, TextureInner, TextureObject};
 use crate::times::{self, Pair, Times};
+use crate::unseen::Unseen;
 use crate::visibility::{Queries, Query};
 use ash::vk;
 use std::ops::Range;
@@ -334,8 +335,11 @@ pub(crate) struct Building {
     owed: Option<Owed>,
     /// The barrier owed orders a render pass ([`Building::owe_pass`]) before what follows it: it
     /// reaches every later command ([`Reach::Commands`]), whatever the command that pays it
-    /// names.
+    /// names, but where textures alone were written ([`Unseen::after_pass`]).
     owed_all: bool,
+    /// What the segment's commands wrote since the last barrier that reached every command
+    /// (`crate::unseen`).
+    pub(crate) unseen: Unseen,
     /// A dispatch wrote since the last barrier that reached indirect argument reads: a barrier
     /// between dispatches leaves them out unless the dispatch after it is indirect, so an
     /// indirect dispatch after such a write needs one that reaches them.
@@ -702,6 +706,7 @@ impl CommandBuffer {
                         stamps: None,
                         owed: None,
                         owed_all: false,
+                        unseen: Unseen::default(),
                         args_unordered: false,
                         bound: None,
                         views: crate::bound::Held::default(),
@@ -1373,6 +1378,14 @@ impl CommandBuffer {
         })
     }
 
+    /// For the device tests: whether it wrote anything but textures since the last barrier that
+    /// reached every command, so a render pass's first barrier reaches its vertex stages
+    /// (`crate::unseen`).
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fn wrote_memory_for_test(&self) -> Result<bool, Error> {
+        self.building(|building| Ok(!building.unseen.textures_alone()))
+    }
+
     /// For the device tests: whether it holds Shared memory's coherence state as it records
     /// (`crate::coherence`), which only a device whose Shared type is not host-coherent builds.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -1658,6 +1671,7 @@ impl Building {
                 // Its end barrier pays what is owed and starts the hazard sets again.
                 self.owed = None;
                 self.owed_all = false;
+                self.unseen.seen();
                 self.args_unordered = false;
                 if let Some(recorder) = &mut self.gpu.recorder {
                     recorder.hazards.clear();
@@ -1811,9 +1825,37 @@ impl Building {
         let command = self.current()?;
         self.owed = None;
         self.owed_all = false;
+        self.unseen.seen();
         self.args_unordered = false;
         self.hazards().clear();
         Ok(command)
+    }
+
+    /// The current segment's command buffer for a render pass, and what the barrier the caller
+    /// records first reaches, which pays what is owed: every later command, as
+    /// [`ordered_command`](Self::ordered_command)'s, or, where `narrow` and textures alone were
+    /// written since the last that did, the pass's fragments ([`Unseen::pass`]), whose vertex
+    /// stages the caller orders where they read one.
+    ///
+    /// Err: [`Error::Vulkan`] where the command buffer cannot record.
+    pub(crate) fn pass_command(
+        &mut self,
+        narrow: bool,
+    ) -> Result<(vk::CommandBuffer, Reach), Error> {
+        let command = self.current()?;
+        match self.unseen.pass(self.owed) {
+            reach @ Reach::Fragments if narrow => {
+                // Every earlier command is before the pass's fragments, and what pays what a pass
+                // owes orders every one before the dispatches after it. No dispatch wrote an
+                // indirect argument, which is memory.
+                self.owed = None;
+                self.owed_all = false;
+                self.hazards().clear();
+                self.unseen.narrowed();
+                Ok((command, reach))
+            }
+            _ => Ok((self.ordered_command()?, Reach::Commands)),
+        }
     }
 
     /// Makes the current segment the next command's, a new one where the last signals, and
@@ -1849,11 +1891,14 @@ impl Building {
     /// caller starts the hazard sets again where it has not.
     pub(crate) fn barrier(&mut self, command: vk::CommandBuffer, reach: Reach, cause: Metric) {
         // One owed after a render pass or a release reaches every later command, whatever the
-        // caller names.
+        // caller names, or where the pass wrote textures alone, as many as the caller names.
         let reach = match self.owed.is_some() && self.owed_all {
-            true => Reach::Commands,
+            true => self.unseen.after_pass(reach),
             false => reach,
         };
+        if reach.reaches_all() {
+            self.unseen.seen();
+        }
         record::barrier(&self.device.core().device, command, reach);
         self.tally.count(cause);
         self.owed = None;
@@ -1999,10 +2044,20 @@ impl Building {
     /// A render pass ended with no attachment to move home: the barrier that orders it before
     /// later commands is owed, recorded first by the segment's next command, reaching every later
     /// command, or paid by the segment's end barrier where none follows. A command buffer that
-    /// ends with a pass records one barrier after it, its end's.
+    /// ends with a pass records one barrier after it, its end's. The caller keeps what the pass
+    /// wrote in [`unseen`](Self::unseen).
     pub(crate) fn owe_pass(&mut self) {
         self.owe(Owed::PassEnd);
         self.owed_all = true;
+    }
+
+    /// A copy or a draw of the runtime's own at a render pass's end, after the barrier that moved
+    /// the pass's attachments home, wrote memory: that barrier reached none of it, so it is kept
+    /// in [`unseen`](Self::unseen) anew, and the barrier that orders it before later commands is
+    /// owed as the pass's is ([`owe_pass`](Self::owe_pass)).
+    pub(crate) fn owe_pass_copy(&mut self) {
+        self.unseen.memory();
+        self.owe_pass();
     }
 
     /// Whether the next command opens a command buffer of the segments: the last segment has

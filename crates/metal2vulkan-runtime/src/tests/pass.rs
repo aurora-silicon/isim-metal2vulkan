@@ -336,11 +336,10 @@ mod on_device {
 
     /// Clears and stores land, loads keep, the area cuts, a slice of an array is its own; a pass
     /// alone is one submission, three barriers and one pass where an attachment moves (a
-    /// shader-read texture's), and one barrier, its command buffer's end, where every attachment
-    /// renders at home, colour targets made for rendering alone among them (they take an index and
-    /// the attachment-read usages, and a pass that does not fetch does not move them), as every
-    /// attachment does under unified image layouts (`floor::Capabilities::unified_layouts`); each
-    /// view is made once and freed with its texture.
+    /// shader-read texture's, but where a pass takes it as its own input), and one barrier, its
+    /// command buffer's end, where every attachment renders at home, colour targets made for
+    /// rendering alone among them (they take an index and the attachment-read usages, and a pass
+    /// that does not fetch does not move them); each view is made once and freed with its texture.
     #[test]
     fn every_device_clears_loads_and_stores_render_attachments() {
         each_device(Label::RenderPasses, |name, _, device| {
@@ -397,6 +396,12 @@ mod on_device {
                 .record_for_test(&[], |_, _| {})
                 .expect("a command buffer's commands");
             run(name, &first);
+            // The barriers that move the shader-read texture to the layout a pass renders it in and
+            // back: none where that is its home.
+            let moves = match colors.renders_at_home() {
+                true => 0,
+                false => 2,
+            };
 
             // Clears into a level of a shader-read texture, an integer texture and a stencil.
             let mut d = RenderPassDescriptor::default();
@@ -425,7 +430,6 @@ mod on_device {
                 .end_encoding();
             run(name, &command_buffer);
             let after = counters.metrics();
-            let unified = device.core().unified_layouts;
             assert_eq!(
                 (
                     after.submissions - before.submissions,
@@ -433,7 +437,7 @@ mod on_device {
                     after.bytes_copied - before.bytes_copied,
                     after.passes - before.passes,
                 ),
-                (1, if unified { 1 } else { 3 }, 0, 1),
+                (1, 1 + moves, 0, 1),
                 "{name}: submissions, barriers, bytes copied, passes"
             );
             assert_eq!(
@@ -463,8 +467,8 @@ mod on_device {
             }
 
             // A load and store keeps the texels; a clear cut to 2x1 reaches 32 pixels a side, cut
-            // to the 4x2 level: the whole level. Two passes, two barriers each, and no new view;
-            // under unified image layouts the second pass's start and the command buffer's end.
+            // to the 4x2 level: the whole level. Two passes, two barriers each where each moves the
+            // texture, else the one between them, and no new view.
             let mut keep = RenderPassDescriptor::default();
             keep.color_attachments[0].texture = Some(colors.clone());
             keep.color_attachments[0].level = 1;
@@ -491,7 +495,7 @@ mod on_device {
                     after.barriers - before.barriers,
                     after.passes - before.passes,
                 ),
-                (1, if unified { 2 } else { 5 }, 2),
+                (1, if moves == 0 { 2 } else { 5 }, 2),
                 "{name}: submissions, barriers, passes"
             );
             assert_eq!(

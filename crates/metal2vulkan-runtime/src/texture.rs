@@ -6,12 +6,13 @@
 //! A texture's image has the descriptor's usage plus transfer source and destination, since Metal
 //! lets the CPU and blits reach any texture. Its home layout is the one its descriptors name, and
 //! the image leaves it only inside a copy: general where a shader may write it, shader-read-only
-//! where shaders only read it, the attachment layout where only render passes use it. A new image
-//! moves from undefined to home in the upload of the next commit, ahead of every command buffer
-//! committed after [`Device::new_texture`] returns, or ahead of its first copy; nothing
-//! holds it until then, so a texture released first is freed at once. A heap texture placed over
-//! another resource's bytes is the exception: its first use moves it, in the command stream
-//! (`crate::alias`).
+//! where shaders only read it, the attachment layout where only render passes use it, and, on a
+//! device without the attachment feedback loop, general for every colour a render pass may take as
+//! its own input (`crate::render_pass`). A new image moves from undefined to home in the upload of
+//! the next commit, ahead of every command buffer committed after [`Device::new_texture`] returns,
+//! or ahead of its first copy; nothing holds it until then, so a texture released first is freed at
+//! once. A heap texture placed over another resource's bytes is the exception: its first use moves
+//! it, in the command stream (`crate::alias`).
 //!
 //! A texture the runtime places (a new texture of [`Device::new_texture`] or
 //! [`Device::new_texture_for_views`]) reads zero until written:
@@ -698,8 +699,9 @@ pub(crate) struct Image {
     home: vk::ImageLayout,
     /// A draw may read an attachment of its own pass through a texture over the image (a colour
     /// render target not in place over a buffer, on a device that reads attachments; its home is
-    /// general where it has a storage view, shader-read-only where shaders read it, else the
-    /// attachment layout): each such texture has a second element of the sampled-texture array, at its index plus
+    /// general where it has a storage view or is its pass's own input (`crate::render_pass`),
+    /// shader-read-only where shaders read it, else the attachment layout): each such texture has
+    /// a second element of the sampled-texture array, at its index plus
     /// [`TEXTURES`](crate::floor::TEXTURES). Through the attachment feedback loop the image has
     /// the feedback usage and the element names the feedback layout, which a pass moves the whole
     /// image to from its home, and back, for a draw that reads it; on a device without the loop
@@ -3064,9 +3066,9 @@ impl Plan {
     /// `RGB10A8_2P_XR10` alpha plane's byte in every lane, of which the texture's sites take
     /// those its swizzle reads alpha into, the translator's `lower::texture::extended_unorm`);
     /// where a pass renders it, of the color attachment usage; at home in the attachment feedback
-    /// layout, of its usage, under `plane_loop`, else shader-read-only where shaders read it and
-    /// the attachment layout where they do not; cleared in its move home, and no other view or
-    /// use.
+    /// layout, of its usage, under `plane_loop`, else in the general layout, with the input
+    /// attachment usage, under `plane_inputs`, else shader-read-only where shaders read it and the
+    /// attachment layout where they do not; cleared in its move home, and no other view or use.
     fn second_plane(&self, format: vk::Format, components: vk::ComponentMapping) -> Plan {
         let render = self.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT);
         let looped = render && self.plane_loop;
@@ -3095,8 +3097,8 @@ impl Plan {
             storage_reads: false,
             home: match (looped, self.read, inputs) {
                 (true, _, _) => vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT,
-                (false, true, _) => vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                (false, false, true) => vk::ImageLayout::GENERAL,
+                (false, _, true) => vk::ImageLayout::GENERAL,
+                (false, true, false) => vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                 (false, false, false) => vk::ImageLayout::ATTACHMENT_OPTIMAL,
             },
             extended: false,
@@ -4330,8 +4332,11 @@ fn planned(
     // pass object whose one subpass takes each as its input attachment too (`crate::render_pass`,
     // the own inputs form): a colour render target's image takes the input attachment usage where
     // its query makes the image with it, at home in the general layout, the one such a pass
-    // renders it in, in place of the attachment layout. Else a pass that attaches it takes the no
-    // inputs form.
+    // renders it in, in place of the attachment layout, and of the shader-read-only one too, which
+    // each pass would move it out of and back: a pass that moves none needs no barrier the vertex
+    // stages after it wait for (`crate::unseen`), and an image of that home has no storage usage,
+    // which is what a device compresses none of, not the layout. Else a pass that attaches it
+    // takes the no inputs form.
     let input = vk::ImageUsageFlags::INPUT_ATTACHMENT;
     let inputs = !core.feedback_loop
         && properties.is_some()
@@ -4341,9 +4346,7 @@ fn planned(
         && takes(&ask(&with(image_usage | input)));
     if inputs {
         image_usage |= input;
-        if plan.home == vk::ImageLayout::ATTACHMENT_OPTIMAL {
-            plan.home = vk::ImageLayout::GENERAL;
-        }
+        plan.home = vk::ImageLayout::GENERAL;
     }
     // Under unified image layouts every image is at home in the general layout (`Core::home`).
     plan.home = core.home(plan.home);
@@ -7962,6 +7965,14 @@ pub(crate) trait TextureObject {
             .is_some_and(|image| image.usage.contains(vk::ImageUsageFlags::INPUT_ATTACHMENT))
     }
 
+    /// Whether a pass renders it where it is at home, and so moves it nowhere: a shader-read
+    /// texture's image is at home in a layout no pass renders it in but where a pass takes it as
+    /// its own input ([`takes_input`](Self::takes_input)).
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    fn renders_at_home(&self) -> bool {
+        self.object().imaged().home != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+    }
+
     /// Its element of set 1's sampled-image array: its index, where it holds one, still owns it
     /// and its image has a sampled view. The runtime's own kernel reads a multisample texture's
     /// samples through it (`crate::blit`'s sample copies), its image at home.
@@ -8777,6 +8788,19 @@ pub(crate) trait TextureObject {
             Some(named) if named.form == Form::InPlace => named.buffer.id(),
             _ => self.object().id,
         }
+    }
+
+    /// Whether its bytes are reached through it and its views alone, by its
+    /// [`hazard_id`](Self::hazard_id) (`crate::unseen`): it lies over no buffer, in no surface's
+    /// memory, which every texture of the surface reaches, and, where `aliased`, placements of the
+    /// device's heaps sharing memory (`crate::alias`), in no heap.
+    fn bytes_alone(&self, aliased: bool) -> bool {
+        self.object().named.is_none()
+            && (self.object().image_of()).is_some_and(|image| match &image._under {
+                None => true,
+                Some(Under::Heap { .. }) => !aliased,
+                Some(Under::Buffer { .. } | Under::Surface { .. }) => false,
+            })
     }
 
     /// Of a texture in place over a buffer, the memory a command reaches through it, as the

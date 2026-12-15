@@ -4288,13 +4288,12 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
                 // upload's end. In place: the pass's two, the first read's and the memory
                 // barrier's inside the subpass, the segment's end. Under unified image layouts the pass's start records nothing,
                 // and its end only the feedback layout's move home.
-                let barriers = match (looped, in_place, unified) {
-                    (true, _, false) => 5,
-                    (true, _, true) => 4,
-                    (false, true, false) => 5,
-                    (false, true, true) => 3,
-                    (false, false, false) => 9,
-                    (false, false, true) => 7,
+                let start = u64::from(!color.renders_at_home());
+                let home = u64::from(start != 0 || looped);
+                let barriers = start + home + match (looped, in_place) {
+                    (true, _) => 3,
+                    (false, true) => 3,
+                    (false, false) => 7,
                 };
                 assert_eq!(
                     (
@@ -4321,10 +4320,6 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
                     .zip(causes(&before))
                     .map(|(after, before)| after - before)
                     .collect();
-                let (start, home) = match unified {
-                    true => (0, u64::from(looped)),
-                    false => (1, 1),
-                };
                 let expected = match (looped, in_place) {
                     (true, _) => [start, home, 0, 0, 1, 0, 2],
                     (false, true) => [start, home, 0, 0, 1, 0, 2],

@@ -16,17 +16,18 @@
 //!
 //! The pass orders itself as a blit's copy does. Its first barrier runs it after every earlier
 //! command, makes their writes visible to it, and moves each attachment whose home is
-//! shader-read-only to the attachment layout; an attachment whose home is general or the
-//! attachment layout renders in it. It pays the barrier an earlier encoder owed, and the hazard
-//! sets start again. A pass that opens its segment's command buffer with no attachment to move
-//! records none: every earlier command is in a command buffer whose end barrier orders it before
-//! every later command (`record::end`). Its second, after `vkCmdEndRendering`, moves those
-//! attachments home and makes the pass's writes visible to every later command. Where none moves,
-//! that barrier is owed instead (`Building::owe_pass`): the segment's next command records it
-//! first, reaching every later command, and where none follows, the segment's end barrier is it.
-//! So a command buffer of one pass whose attachments render at home records one barrier, its
-//! end's. Under unified image layouts (`Core::home`) every attachment's home is general, so no
-//! pass moves one but to the feedback layout and back.
+//! shader-read-only to the attachment layout; an attachment whose home is general or the attachment
+//! layout renders in it. It pays the barrier an earlier encoder owed, and the hazard sets start
+//! again. Where no image moves and the earlier commands wrote textures alone, it reaches the pass's
+//! fragments alone, so its vertex work runs while theirs does, and a draw whose vertex stages read
+//! one of those textures records one that reaches them (`crate::unseen`). A pass that opens its
+//! segment's command buffer with no attachment to move records none: every earlier command is in a
+//! command buffer whose end barrier orders it before every later command (`record::end`). Its
+//! second, after `vkCmdEndRendering`, moves those attachments home and makes the pass's writes
+//! visible to every later command. Where none moves, that barrier is owed instead
+//! (`Building::owe_pass`): the segment's next command records it first, reaching every later
+//! command, and where none follows, the segment's end barrier is it. So a command buffer of one
+//! pass whose attachments render at home records one barrier, its end's.
 //!
 //! Draws record into the rendering with no barrier between them, as Metal orders the memory
 //! accesses of no two draws of one encoder: what a draw writes, a later draw of the encoder sees
@@ -38,11 +39,10 @@
 //!
 //! A draw may read an attachment of its own pass through a texture, as Metal reads a render target,
 //! on every device: through the attachment feedback loop where the device has it, else through a
-//! copy. Its image is a colour render target not in place over a
-//! buffer, whose home is general where it has a storage view, shader-read-only where shaders read
-//! it, else the attachment layout, and general whatever its usage under unified image layouts. An
-//! attachment renders at home general or attachment, and a move to the feedback layout and back is
-//! from and to its home.
+//! copy. Its image is a colour render target not in place over a buffer, whose home is general
+//! where it has a storage view or is its pass's own input, shader-read-only where shaders read it,
+//! else the attachment layout. An attachment renders at home general or attachment, and a move to
+//! the feedback layout and back is from and to its home.
 //!
 //! Through the feedback loop: at the pass's first draw that reads the image, the rendering ends,
 //! one barrier moves the whole image to the feedback layout (its rendered level and layer from the
@@ -1429,55 +1429,6 @@ fn begin(
     };
     building.overs_before_pass(overs_before(), whole)?;
     let opens = building.opens_command_buffer();
-    let command = building.ordered_command()?;
-    // Set 2, which the load reads, bound before anything is marked or moved: nothing after fails.
-    if planes_in {
-        // SAFETY: `command` is the current segment's, recording outside any rendering.
-        unsafe { building.bind_planes(core, command, vk::PipelineBindPoint::GRAPHICS) }?;
-    }
-    // The attachments and resolve textures the pass writes, marked after `ordered_command`, which
-    // may have split the recording at a signal: the marks are the pass's own segment's
-    // (`crate::over::ManagedOvers`). YCbCr planes are marked in `end()` after the store draws.
-    for target in pass.targets() {
-        let layers = [
-            target.attachment.layer,
-            target.attachment.layer + pass.layers,
-        ];
-        if target.ycbcr.is_none() {
-            building.wrote_attachment_managed(&target.texture, target.attachment.level, layers);
-        } else {
-            building.shadow_invalidate_subresource(
-                target.texture.hazard_id(),
-                target.attachment.level,
-                layers,
-            );
-        }
-    }
-    for resolve in resolves() {
-        let layers = [
-            resolve.attachment.layer,
-            resolve.attachment.layer + pass.layers,
-        ];
-        building.wrote_attachment_managed(&resolve.texture, resolve.attachment.level, layers);
-    }
-    // Marked after `ordered_command`, as a blit's copy marks them, in one walk of the attachments,
-    // resolve textures and chroma planes: each in Shared memory is the pass's to write
-    // (`crate::coherence`), and the host reads one in place over a Shared buffer in the buffer.
-    // One in no Shared memory takes nothing.
-    let mut host_reads = false;
-    for texture in (pass.targets().map(|t| &t.texture))
-        .chain(resolves().map(|r| &r.texture))
-        .chain(ycbcr_chromas())
-    {
-        host_reads |= texture.host_reads();
-        building.wrote_shared_texture(texture);
-    }
-    if host_reads {
-        building.wrote_host();
-    }
-    building.overs_after(overs_after(), false);
-    building.count(Metric::Passes);
-    let earlier = [memory_barrier(Reach::Commands)];
     let full_area = pass.render_area.offset == vk::Offset2D { x: 0, y: 0 }
         && [
             pass.render_area.extent.width,
@@ -1518,6 +1469,60 @@ fn begin(
         };
         s.barrier(vk::ImageLayout::UNDEFINED, to)
     }));
+    // Its first barrier may reach its fragments alone (`crate::unseen`), but where it moves an
+    // image or a load of its own draws before them, or where it counts visibility results: a draw
+    // whose vertex stages read what such a barrier left out ends the rendering, which no query
+    // crosses.
+    let narrow = away.is_empty() && !planes_in && visibility.is_none();
+    let (command, reach) = building.pass_command(narrow)?;
+    // Set 2, which the load reads, bound before anything is marked or moved: nothing after fails.
+    if planes_in {
+        // SAFETY: `command` is the current segment's, recording outside any rendering.
+        unsafe { building.bind_planes(core, command, vk::PipelineBindPoint::GRAPHICS) }?;
+    }
+    // The attachments and resolve textures the pass writes, marked after `pass_command`, which
+    // may have split the recording at a signal: the marks are the pass's own segment's
+    // (`crate::over::ManagedOvers`). YCbCr planes are marked in `end()` after the store draws.
+    for target in pass.targets() {
+        let layers = [
+            target.attachment.layer,
+            target.attachment.layer + pass.layers,
+        ];
+        if target.ycbcr.is_none() {
+            building.wrote_attachment_managed(&target.texture, target.attachment.level, layers);
+        } else {
+            building.shadow_invalidate_subresource(
+                target.texture.hazard_id(),
+                target.attachment.level,
+                layers,
+            );
+        }
+    }
+    for resolve in resolves() {
+        let layers = [
+            resolve.attachment.layer,
+            resolve.attachment.layer + pass.layers,
+        ];
+        building.wrote_attachment_managed(&resolve.texture, resolve.attachment.level, layers);
+    }
+    // Marked after `pass_command`, as a blit's copy marks them, in one walk of the attachments,
+    // resolve textures and chroma planes: each in Shared memory is the pass's to write
+    // (`crate::coherence`), and the host reads one in place over a Shared buffer in the buffer.
+    // One in no Shared memory takes nothing.
+    let mut host_reads = false;
+    for texture in (pass.targets().map(|t| &t.texture))
+        .chain(resolves().map(|r| &r.texture))
+        .chain(ycbcr_chromas())
+    {
+        host_reads |= texture.host_reads();
+        building.wrote_shared_texture(texture);
+    }
+    if host_reads {
+        building.wrote_host();
+    }
+    building.overs_after(overs_after(), false);
+    building.count(Metric::Passes);
+    let earlier = [memory_barrier(reach)];
     let device = &core.device;
     // A pass that opens its command buffer and moves no attachment needs no first barrier: each
     // earlier command buffer on the queue ended with one that orders it before every later
@@ -4878,6 +4883,7 @@ impl RenderCommandEncoder {
             || factors.is_some_and(|(buffer, _)| buffer.managed_overs().is_some())
             || (patch_buffers.iter().flatten()).any(|buffer| buffer.managed_overs().is_some())
             || overs;
+        self.vertex_waits(commands)?;
         self.draw_aliases()?;
         match each {
             true => {
@@ -5008,6 +5014,10 @@ impl RenderCommandEncoder {
             self.push_filled = false;
         }
         self.wrote |= writes_memory;
+        if commands {
+            // The states of its commands, which may write memory, are not the encoder's.
+            building.unseen.memory();
+        }
         (self.drew, self.pass_drew, self.drew_here) = (true, true, true);
         // A pipeline that reads no input attachment takes no rasterization-order flag
         // (`crate::render`); a later read of what it wrote pays the in-pass barrier.
@@ -6653,6 +6663,10 @@ impl RenderCommandEncoder {
         if !self.pass_drew {
             building.count(Metric::RenderingsBeforeFirstDraw);
         }
+        if self.wrote {
+            // Until `record`'s barrier reaches every command, where it records one that does.
+            building.unseen.memory();
+        }
         let recorded = record(building, core);
         // SAFETY: the command buffer records outside any rendering and keeps each attachment's
         // texture until it retires; each attachment stays in the layout the pass renders it in,
@@ -6664,6 +6678,65 @@ impl RenderCommandEncoder {
         self.in_place_unflagged = false;
         (self.drew_here, self.fetch_split_tail, self.fetch_tail) = (false, false, false);
         recorded
+    }
+
+    /// Keeps what the pass wrote for the barriers after it (`crate::unseen`): its attachments and
+    /// resolve textures by name, and as memory what its functions wrote since the rendering last
+    /// began (an interrupt's barrier reaches every command), the visibility results and what the
+    /// copies its end records write, which each of them keeps again where a barrier came between
+    /// (`Building::owe_pass_copy`).
+    fn unseen(&self, building: &mut Building) {
+        let pass = &self.pass;
+        let copies = self.visibility.is_some()
+            || pass.stand_ins().any(|s| s.copy_out)
+            || pass.targets().any(|t| t.ycbcr.is_some())
+            || (pass.resolving && pass.resolves().any(|r| r.copy.is_some()));
+        if self.wrote || copies {
+            building.unseen.memory();
+            return;
+        }
+        let aliased = building.aliased();
+        let resolves = pass.resolving.then(|| pass.resolves()).into_iter().flatten();
+        for texture in (pass.targets().map(|t| &t.texture)).chain(resolves.map(|r| &r.texture)) {
+            match texture.bytes_alone(aliased) {
+                true => building.unseen.texture(texture.hazard_id()),
+                false => building.unseen.memory(),
+            }
+        }
+    }
+
+    /// Before a draw, where the pass's first barrier left its vertex stages out
+    /// (`crate::unseen`): records a barrier that reaches every command, for which a rendering that
+    /// has begun ends, where a vertex stage of the draw may have to wait for an earlier command.
+    /// One may where it writes
+    /// (`Draws::vertex_writes`), as the command may still read what it writes over; where the
+    /// state's vertex stages read textures at all (`Draws::vertex_textures`) and one of those at
+    /// its slots was written since the last barrier that did, or it reads beyond its slots; and
+    /// any may of the `commands` of an indirect command buffer, whose states the encoder does not
+    /// see.
+    fn vertex_waits(&mut self, commands: bool) -> Result<(), Error> {
+        let building = (self.building.as_ref())
+            .expect("an encoder holds its command buffer's recording until it ends");
+        let unseen = &building.unseen;
+        if unseen.vertices_wait() {
+            return Ok(());
+        }
+        let waits = commands
+            || self.pipeline.as_ref().is_some_and(|state| {
+                let draws = &state.inner.compiled.draws;
+                let written = || {
+                    (draws.textures.iter())
+                        .filter(|&&(at, _, access)| at != FRAGMENT && access.reads())
+                        .filter_map(|&(at, slot, _)| self.tables[at].texture(slot))
+                        .any(|texture| unseen.holds(texture.hazard_id()))
+                };
+                draws.vertex_writes
+                    || (draws.vertex_textures && (draws.reads_unbound || written()))
+            });
+        match waits {
+            true => self.ordered(),
+            false => Ok(()),
+        }
     }
 
     /// `endEncoding`: ends the pass, one `vkCmdEndRendering`, the writes of its visibility
@@ -6702,10 +6775,8 @@ impl RenderCommandEncoder {
         let later = [memory_barrier(Reach::Commands)];
         let looped = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
         let moved = &self.moved;
-        // A two-plane RGB attachment whose image of floats the store below draws into its planes
-        // takes its barrier home whether or not it moves: of the general layout alone under
-        // unified image layouts, it orders the pass's writes before the store's reads, each of
-        // its renderings' for `RGB8_420_2P` (luma, then chroma).
+        // A two-plane attachment needs its pass-home barrier even when its image of floats stays
+        // in GENERAL. The store draws and the converted-plane dispatch both read that image.
         let begun = self.begun;
         let stored = |t: &Target| begun && t.ycbcr.as_deref().is_some_and(|y| y.store);
         let mut back: Vec<vk::ImageMemoryBarrier2> = (self.pass.targets())
@@ -6753,11 +6824,14 @@ impl RenderCommandEncoder {
                 building.count(Metric::Resolves);
             }
         }
-        if back.is_empty() {
+        self.unseen(&mut building);
+        let copies = self.pass.resolving && self.pass.resolves().any(|r| r.copy.is_some());
+        if back.is_empty() && !copies {
             // Nothing moves home: the barrier that orders the pass before later commands is the
             // segment's next command's, or its end's.
             building.owe_pass();
         } else {
+            building.unseen.seen();
             // SAFETY: the command buffer records outside any rendering; each attachment the
             // barrier moves is in the layout the pass rendered it in.
             unsafe {
@@ -6796,7 +6870,7 @@ impl RenderCommandEncoder {
                 device.cmd_copy_image_to_buffer(self.command, image, source, copy.buffer, &[region])
             };
             (core.counters).resolve_copied(u64::from(width) * u64::from(height) * copy.texel);
-            building.owe_pass();
+            building.owe_pass_copy();
         }
         // Each stand-in the pass stores from copies its render area into the plane, after the
         // barrier that moved it: a copy Metal does not make. The barrier that orders the copy
@@ -6817,7 +6891,7 @@ impl RenderCommandEncoder {
                 )
             };
             (core.counters).plane_copied(false, s.bytes(self.pass.reach));
-            building.owe_pass();
+            building.owe_pass_copy();
         }
         // Each two-plane RGB attachment the pass stores: the store draws its image of floats,
         // home since the barrier above, which ordered the pass's writes before it, into its two
@@ -6864,9 +6938,9 @@ impl RenderCommandEncoder {
                         .store_op(vk::AttachmentStoreOp::STORE)
                 });
                 // SAFETY: the command buffer records outside any rendering and keeps the texture,
-                // its planes and its image of floats until it retires; the image is at home,
-                // shader-read-only, the layout of its element, and each plane in the layout its
-                // attachment names once the barrier moved it.
+                // its planes and its image of floats until it retires; the image is at home, the
+                // layout of its element, and each plane in the layout its attachment names once the
+                // barrier moved it.
                 unsafe {
                     if !into.is_empty() {
                         device.cmd_pipeline_barrier2(
@@ -6917,7 +6991,7 @@ impl RenderCommandEncoder {
                 building.overs_after(planes, false);
                 building.wrote_texture_managed(&t.texture);
                 building.wrote_texture_managed(&y.chroma);
-                building.owe_pass();
+                building.owe_pass_copy();
             }
         }
         self.command_buffer.close_encoder(building);
@@ -6988,7 +7062,7 @@ fn store_converted(
     building.overs_after(written, false);
     building.wrote_texture_managed(&t.texture);
     building.wrote_texture_managed(&y.chroma);
-    building.owe_pass();
+    building.owe_pass_copy();
 }
 
 #[cfg(test)]

@@ -110,6 +110,8 @@ fn draws(fields: Vec<(DrawPlace, usize, FieldValue)>) -> Draws {
         levels: Vec::new(),
         bindings: Vec::new(),
         strides: false,
+        vertex_textures: false,
+        vertex_writes: false,
         reads_unbound: false,
         handle_float_images: false,
         planes: false,

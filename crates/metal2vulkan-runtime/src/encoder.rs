@@ -2738,8 +2738,32 @@ impl Building {
         }
         if wrote {
             self.wrote();
+            self.unseen_dispatch(interface, accesses);
         }
         wrote
+    }
+
+    /// Keeps what a dispatch of a kernel of `interface` writes for the next render pass's first
+    /// barrier (`crate::unseen`): the textures at its slots by name, and anything else, a resource
+    /// declared beside them or one reached through an address among it, as memory.
+    fn unseen_dispatch(&mut self, interface: &Interface, accesses: &Accesses<'_>) {
+        let aliased = self.aliased();
+        let memory = interface.writes_unbound
+            || (interface.buffers.iter()).any(|(_, access)| access.writes())
+            || (accesses.declared.iter()).any(|(_, access, ..)| access.writes());
+        if memory {
+            self.unseen.memory();
+            return;
+        }
+        for &(slot, _) in interface.textures.iter().filter(|(_, a)| a.writes()) {
+            let Some(Some(texture)) = accesses.textures.get(slot as usize) else {
+                continue;
+            };
+            match texture.bytes_alone(aliased) {
+                true => self.unseen.texture(texture.hazard_id()),
+                false => self.unseen.memory(),
+            }
+        }
     }
 
     /// Binds `pipeline` where it is not bound, and set 2 where `planes` (its layout's, the

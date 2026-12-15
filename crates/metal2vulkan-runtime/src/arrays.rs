@@ -1105,7 +1105,7 @@ impl Arrays {
     ///
     /// # Safety
     ///
-    /// The set was made with the second elements, and `view` is live and of the device, of an
+    /// The set was made with the second elements, and the view is live and of the device, of an
     /// image in that layout whenever work uses it, until the texture's elements are vacated.
     pub(crate) unsafe fn place_shadow(
         &self,

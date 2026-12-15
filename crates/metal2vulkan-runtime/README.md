@@ -6860,6 +6860,14 @@ cache is answered compile-required on both.
   before the command buffer's end, the end's barrier is it. A command buffer of one pass whose
   attachments render at home has one barrier, its end's, one pass in `Metrics::passes`, and
   copies nothing.
+- Where the commands since the last barrier that reached every command wrote textures alone, each
+  of memory of its own, a pass that moves no attachment has a first barrier that reaches its
+  fragments and attachments alone, and a dispatch after such a pass one that reaches the dispatches
+  alone, so a tiled GPU runs the pass's vertex work while the fragments before it run, as Metal
+  orders two passes by the textures they share. A draw whose vertex stages may read a texture
+  written so (one bound at their slots, or any through a handle or in an indirect command buffer's
+  commands), or may write, has one barrier before it that reaches every command, counted in
+  `Metrics::other_barriers`; where the pass drew before it, the rendering ends for it.
 - Refused, as Metal's validation stops them: an attachment's texture made without `RenderTarget`
   usage (`Refusal::AttachmentUsage`), a level or slice past its texture's
   (`Refusal::AttachmentPlace`), a color attachment of a block-compressed, depth or stencil format, a
@@ -7012,7 +7020,8 @@ cache is answered compile-required on both.
   over a buffer is read through the loop where its linear image took the feedback usage, else
   through a copy (Memory blocks and buffers); its home is general. Any other image's home is
   general where it has a storage view (made for shader writes, or of an
-  unknown usage, where the device stores its format), shader-read-only where shaders read it,
+  unknown usage, where the device stores its format) or where a pass takes it as its own input,
+  shader-read-only where shaders read it,
   else the attachment layout, and its image takes the sampled and feedback usages where the
   device's image format query offers them beside the rest, the storage usage included, at the
   texture's sample count; where it refuses them, or offers fewer sample counts with them (the

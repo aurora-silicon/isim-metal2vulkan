@@ -127,8 +127,8 @@ use metal2vulkan::metal::{
     BindingAccess, PrimitiveTopologyClass, TessellationControlPointIndexType, TextureUsage,
 };
 use metal2vulkan::pipeline::{
-    specialize, Axis, BufferKind, CombinedSampler, MeshPipelineDescriptor, NumberedSampler,
-    PrecisionNote, PushField, PushLoc, RenderPipeline, RenderPipelineDescriptor,
+    specialize, Axis, BufferKind, CombinedSampler, DescriptorSetLayout, MeshPipelineDescriptor,
+    NumberedSampler, PrecisionNote, PushField, PushLoc, RenderPipeline, RenderPipelineDescriptor,
     RenderPipelineKeys, RuntimeFact, SamplerRef, SlotClass, SlotInterface, SlotRef, SpecKey, Stage,
     StageEntries, StageSource, VertexStride,
 };
@@ -418,6 +418,13 @@ pub(crate) struct Draws {
     /// (`VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE`), and each draw binds its vertex buffers
     /// with their strides (`vkCmdBindVertexBuffers2`).
     pub(crate) strides: bool,
+    /// Whether a stage before the fragments may read a texture, through a slot or a handle: it
+    /// uses a descriptor of an image or a texel buffer. Where none does, no draw of the content
+    /// waits for a texture before its vertices run (`crate::unseen`).
+    pub(crate) vertex_textures: bool,
+    /// Whether a stage before the fragments may write memory or a texture: one does at a slot of
+    /// its own, or a function does through something else.
+    pub(crate) vertex_writes: bool,
     /// Whether a function reads through an address that is not one of its slots.
     pub(crate) reads_unbound: bool,
     /// Whether a function may read, sample or gather a `float` colour texture through a handle
@@ -1960,6 +1967,9 @@ fn draws(
     planes_fetched.dedup();
     let offsets = (blocks == [None; TABLES])
         .then(|| Box::new(OffsetLayout::new(&fields, &bindings, &buffers)));
+    let vertex_writes = translated.writes_unbound_resources
+        || (buffers.iter().chain(&textures))
+            .any(|&(table, _, access)| table != FRAGMENT && access.writes());
     let draws = Draws {
         buffers,
         textures,
@@ -1977,6 +1987,8 @@ fn draws(
         levels,
         bindings,
         strides,
+        vertex_textures: vertex_textures(&pipeline.layout.sets),
+        vertex_writes,
         reads_unbound: translated.reads_unbound_resources,
         handle_float_images: translated.handle_float_images,
         planes: reads_second_planes(&pipeline.layout.sets),
@@ -2023,6 +2035,21 @@ fn per_bind(pipeline: &RenderPipeline, binding: u32) -> BindingStride {
         end = end.max(attribute.offset.saturating_add(size));
     }
     BindingStride::PerBind { alignment, end }
+}
+
+/// Whether a stage of a pipeline of `sets` before the fragments uses a descriptor of an image or
+/// a texel buffer, the only way of the translator's to a texel ([`Draws::vertex_textures`]). A
+/// tessellation pipeline's control stage, which the layout does not see, reads buffers alone.
+fn vertex_textures(sets: &[DescriptorSetLayout]) -> bool {
+    let buffers = [
+        metal2vulkan::vk::DescriptorType::SAMPLER,
+        metal2vulkan::vk::DescriptorType::UNIFORM_BUFFER,
+        metal2vulkan::vk::DescriptorType::STORAGE_BUFFER,
+    ];
+    (sets.iter().flat_map(|set| &set.bindings)).any(|binding| {
+        let fragment = metal2vulkan::vk::ShaderStageFlags::FRAGMENT;
+        binding.stages.as_raw() & !fragment.as_raw() != 0 && !buffers.contains(&binding.ty)
+    })
 }
 
 /// What the descriptor asks that the runtime does not build. Its tessellation state is not
