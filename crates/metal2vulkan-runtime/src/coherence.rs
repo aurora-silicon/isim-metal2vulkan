@@ -79,11 +79,41 @@ const ON_STACK: usize = 8;
 
 /// A range of mapped memory: its allocation, and its first and end bytes there, each a multiple
 /// of the device's `nonCoherentAtomSize` or the allocation's end.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(
+    not(feature = "coherence-trace"),
+    derive(PartialEq, Eq, PartialOrd, Ord)
+)]
 pub(crate) struct Range {
     memory: vk::DeviceMemory,
     start: u64,
     end: u64,
+    #[cfg(feature = "coherence-trace")]
+    trace: [u64; 3], // original range count, original bytes, atom-aligned bytes
+}
+
+#[cfg(feature = "coherence-trace")]
+impl PartialEq for Range {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+#[cfg(feature = "coherence-trace")]
+impl Eq for Range {}
+
+#[cfg(feature = "coherence-trace")]
+impl PartialOrd for Range {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[cfg(feature = "coherence-trace")]
+impl Ord for Range {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.memory, self.start, self.end).cmp(&(other.memory, other.start, other.end))
+    }
 }
 
 impl Range {
@@ -103,6 +133,12 @@ impl Range {
             memory,
             start: offset - offset % atom,
             end: (offset + len).next_multiple_of(atom).min(limit),
+            #[cfg(feature = "coherence-trace")]
+            trace: [
+                1,
+                len,
+                (offset + len).next_multiple_of(atom).min(limit) - (offset - offset % atom),
+            ],
         })
     }
 
@@ -150,6 +186,8 @@ pub(crate) fn merge(ranges: &mut Vec<Range>) {
         let meets = last.memory == next.memory && next.start <= last.end;
         if meets {
             last.end = last.end.max(next.end);
+            #[cfg(feature = "coherence-trace")]
+            add_trace(&mut last.trace, next.trace);
         }
         meets
     });
@@ -171,6 +209,8 @@ impl Writes {
             return;
         };
         if self.ranges.last() == Some(&range) {
+            #[cfg(feature = "coherence-trace")]
+            add_trace(&mut self.ranges.last_mut().unwrap().trace, range.trace);
             return;
         }
         let len = self.ranges.len();
@@ -370,7 +410,17 @@ impl Coherence {
     /// counted and each call timed: the GPU's writes there are visible to the host's reads after
     /// it, and the host's own writes made before it are kept. Nothing for none.
     pub(crate) fn settle(&self, core: &Core, point: Point, ranges: &[Range]) {
+        #[cfg(feature = "coherence-trace")]
+        let trace_id = {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            trace_settle(id, point, ranges, "before", [0; 2], [false; 2]);
+            id
+        };
         if ranges.is_empty() {
+            #[cfg(feature = "coherence-trace")]
+            trace_settle(trace_id, point, ranges, "after", [0; 2], [false; 2]);
             return;
         }
         // SAFETY: as in `flush`.
@@ -390,6 +440,15 @@ impl Coherence {
         let counters = &core.counters;
         counters.coherence(Call::Flush(point), bytes, flush_nanos, flushed);
         counters.coherence(Call::Invalidate, bytes, invalidate_nanos, invalidated);
+        #[cfg(feature = "coherence-trace")]
+        trace_settle(
+            trace_id,
+            point,
+            ranges,
+            "after",
+            [flush_nanos, invalidate_nanos],
+            [flushed, invalidated],
+        );
     }
 }
 
@@ -417,7 +476,7 @@ pub(crate) enum Call {
 
 /// Where a flush, or a settle's flush and invalidate, is made: each counts its bytes in its own
 /// field of [`Metrics`](crate::Metrics).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum Point {
     /// Before a submission, over the Shared memory its command buffers reach and its Managed
     /// copy-ins read (`shared_reach_flushed_bytes`).
@@ -436,4 +495,78 @@ pub(crate) enum Point {
 /// The bytes `ranges` name.
 fn bytes(ranges: &[Range]) -> u64 {
     ranges.iter().map(|range| range.bytes()).sum()
+}
+
+#[cfg(feature = "coherence-trace")]
+fn add_trace(total: &mut [u64; 3], added: [u64; 3]) {
+    for (total, added) in total.iter_mut().zip(added) {
+        *total = total.saturating_add(added);
+    }
+}
+
+/// Provenance survives intermediate unions and consecutive duplicate elimination. Counts and
+/// byte sums include repeated declarations; union bytes describe the actual mapped ranges.
+#[cfg(feature = "coherence-trace")]
+fn trace_counts(ranges: &[Range]) -> [u64; 6] {
+    let mut total = [0; 3];
+    for range in ranges {
+        add_trace(&mut total, range.trace);
+    }
+    [
+        total[0],
+        total[1],
+        total[0],
+        total[2],
+        ranges.len() as u64,
+        bytes(ranges),
+    ]
+}
+
+#[cfg(feature = "coherence-trace")]
+fn trace_settle(
+    id: u64,
+    point: Point,
+    ranges: &[Range],
+    phase: &str,
+    nanos: [u64; 2],
+    failed: [bool; 2],
+) {
+    use std::io::Write;
+    let [raw_ranges, raw_bytes, atom_ranges, atom_bytes, union_ranges, union_bytes] =
+        trace_counts(ranges);
+    let [flush_ns, invalidate_ns] = nanos;
+    let [flush_failed, invalidate_failed] = failed;
+    // A diagnostic write failure must not change command-buffer completion.
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "m2v-coherence at_ns={} id={id} point={point:?} phase={phase} raw_ranges={raw_ranges} raw_bytes={raw_bytes} atom_ranges={atom_ranges} atom_bytes={atom_bytes} union_ranges={union_ranges} union_bytes={union_bytes} flush_ns={flush_ns} invalidate_ns={invalidate_ns} flush_failed={flush_failed} invalidate_failed={invalidate_failed}",
+        host_time(),
+    );
+}
+
+#[cfg(all(test, feature = "coherence-trace"))]
+mod trace_tests {
+    use super::*;
+    use ash::vk::Handle;
+
+    #[test]
+    fn provenance_survives_alignment_duplicates_and_repeated_unions() {
+        let range = |memory, start, len| {
+            Range::widened(vk::DeviceMemory::from_raw(memory), start, len, 1000, 64).unwrap()
+        };
+        let mut writes = Writes::default();
+        writes.add(Some(range(1, 1, 1)));
+        writes.add(Some(range(1, 2, 2))); // equal atom range, different raw bytes
+        assert_eq!(writes.ranges.len(), 1);
+        assert_eq!(trace_counts(&writes.ranges), [2, 3, 2, 128, 1, 64]);
+        let mut ranges = writes.ranges;
+        ranges.extend([range(1, 63, 2), range(1, 128, 1), range(2, 1, 1)]);
+        merge(&mut ranges);
+        assert_eq!(trace_counts(&ranges), [5, 7, 5, 384, 2, 256]);
+        merge(&mut ranges);
+        assert_eq!(trace_counts(&ranges), [5, 7, 5, 384, 2, 256]);
+        assert_eq!(trace_counts(&[range(3, 999, 1)]), [1, 1, 1, 40, 1, 40]);
+        assert_eq!(trace_counts(&[]), [0; 6]);
+        assert!(Range::widened(vk::DeviceMemory::null(), 0, 0, 64, 64).is_none());
+    }
 }

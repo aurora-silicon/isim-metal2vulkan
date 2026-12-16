@@ -838,6 +838,17 @@ the host time inside the calls, read at each call and its return. These are the 
 measures; Metal has no counterpart. On a device whose Shared type is host-coherent all eleven stay
 0, and no clock is read for them.
 
+The default-off Cargo feature `coherence-trace` emits a `m2v-coherence` stderr record before
+and after each settle. `at_ns` uses the runtime host clock; `id` pairs that settle's records
+across threads, and `point` names its site. `raw_ranges/raw_bytes` count source declarations
+before atom alignment, including repeated declarations; `atom_ranges/atom_bytes` count them
+after alignment; `union_ranges/union_bytes` describe the actual mapped ranges after all unions.
+Provenance is retained across consecutive duplicate elimination and intermediate unions. Empty
+settles report zeros. The after record also gives `flush_ns/invalidate_ns` and each call's
+failure flag. These are wall-clock call durations, including driver waits, not CPU time or the
+settle's outer locks. The feature adds provenance storage and synchronous diagnostic I/O; leave
+it off for performance measurements. Without it, range layout and traversal are unchanged.
+
 On a device whose Shared type is not host-coherent, a range that a command buffer reaches only
 through an address needs a binding or a declaration covering its buffer or block. Otherwise
 the runtime has no range to flush or invalidate. The consumer manages its own host accesses.
