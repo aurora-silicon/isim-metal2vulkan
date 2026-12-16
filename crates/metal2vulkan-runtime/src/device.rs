@@ -1202,15 +1202,21 @@ impl Device {
                 adreno_two_subpasses
             );
         }
-        // On aarch64 Android with ARM's proprietary Mali driver, data caches are architecturally
-        // PIPT (ARMv8-A/v9-A DDI 0487, D4.4) so cache maintenance to Point of Coherency covers
-        // all virtual aliases of the same physical page (including cross-process memfd mappings),
-        // and vkMapMemory maps HOST_ALLOCATION_EXT imports in-place at the caller's pointer
-        // (verified dynamically in `memory::import`). Keep HOST_COHERENT-only everywhere else.
+        // On aarch64 Android with a Mali driver, ARM's proprietary one or Mesa's PanVK, data
+        // caches are architecturally PIPT (ARMv8-A/v9-A DDI 0487, D4.4) so cache maintenance to
+        // Point of Coherency covers all virtual aliases of the same physical page (including
+        // cross-process memfd mappings), and vkMapMemory maps HOST_ALLOCATION_EXT imports
+        // in-place at the caller's pointer (verified dynamically in `memory::import`). PanVK on
+        // a Mali that does not snoop the CPU's caches (MediaTek's Mali-G610 runs kbase's
+        // COHERENCY_NONE) offers host pointers its cached non-coherent types alone. Keep
+        // HOST_COHERENT-only everywhere else.
         imports.non_coherent_host_import =
             cfg!(all(target_os = "android", target_arch = "aarch64"))
                 && coherence.is_some()
-                && vulkan12.driver_id == vk::DriverId::ARM_PROPRIETARY;
+                && matches!(
+                    vulkan12.driver_id,
+                    vk::DriverId::ARM_PROPRIETARY | vk::DriverId::MESA_PANVK
+                );
         let resolve_modes = ResolveModes {
             depth: vulkan12.supported_depth_resolve_modes,
             stencil: vulkan12.supported_stencil_resolve_modes,
