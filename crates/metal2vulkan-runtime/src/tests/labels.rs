@@ -455,6 +455,7 @@ labels! {
     PaddedPhotoPlanes = "padded_photo_planes",
     PaddedPhotoHeap = "padded_photo_heap",
     ExtendedRangeKernels = "extended_range_kernels",
+    ExtendedRangeShaderBlendMsaa = "extended_range_shader_blend_msaa",
     ExtendedRangeSrgbTwins = "extended_range_srgb_twins",
     ExtendedRangeTargets = "extended_range_targets",
     FailedIdleWait = "failed_idle_wait",

@@ -8908,8 +8908,9 @@ pub(crate) trait TextureObject {
                 }))
             }
         };
-        // On a device with the attachment feedback loop no read goes through an input attachment
-        // (a device without it takes the render pass objects' own inputs form), so the view takes
+        // On a device using dynamic rendering (`!render_pass_inputs`) no read goes through an
+        // input attachment (a device with `render_pass_inputs` takes the render pass objects' own
+        // inputs form, even when `feedback_loop` is also enabled as a fallback), so the view takes
         // no input attachment usage, whatever its image's, as a drawable's takes the usage its
         // consumer's swapchain gives it: under `dynamicRenderingLocalRead`, a rendering that does
         // not state its attachments' concurrent accesses takes every attachment whose layout and
@@ -8918,7 +8919,7 @@ pub(crate) trait TextureObject {
         // for which a driver may prepare the image as each rendering begins.
         let input = vk::ImageUsageFlags::INPUT_ATTACHMENT;
         let usage = match usage.unwrap_or(image.made_usage) {
-            viewed if self.object().core.feedback_loop && viewed.contains(input) => {
+            viewed if !self.object().core.render_pass_inputs && viewed.contains(input) => {
                 Some(viewed & !input)
             }
             _ => usage,

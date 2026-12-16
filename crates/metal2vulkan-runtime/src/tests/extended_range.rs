@@ -1351,4 +1351,182 @@ mod on_device {
             println!("{name}: extended-range targets render as Metal stores them");
         });
     }
+
+    /// On devices using render-pass input attachments — including mixed-capability devices where
+    /// both `feedback_loop` and `render_pass_inputs` hold (such as Mesa Turnip or lavapipe) —
+    /// attachment views must retain `INPUT_ATTACHMENT` usage so `render_pass::own_inputs` accepts
+    /// the pass and 4× MSAA `BGRA10_XR` uncovered shader-emulated blends encode and produce the
+    /// expected wide-color pixels (including R/B swap and alpha).
+    #[test]
+    fn every_device_blends_4x_bgra10_xr_through_input_attachment_views() {
+        use crate::tests::draw::on_device::{run, Buffers};
+        use crate::texture::TextureObject;
+        use crate::{
+            ClearColor, ColorAttachmentDescriptor, Error, LoadAction, PrimitiveType,
+            RenderPassDescriptor, RenderPipelineDescriptor, StoreAction,
+        };
+        use metal2vulkan::metal::{BlendFactor, BlendOperation};
+        let Some(library) = library_at(&engine_dir().join("rt6_samples.ll")) else {
+            return;
+        };
+        let function = |name| {
+            StageSource::Function(FunctionDescriptor::new(
+                library.function(name).expect("the function"),
+            ))
+        };
+        const SIDE: u32 = 4;
+        const SAMPLES: u32 = 4;
+        let clear = [0.25f64, 0.5, 0.75, 0.5];
+        let src = [1.0f32, 0.25, -0.25, 1.0];
+        // DestinationAlpha / OneMinusDestinationAlpha / Add:
+        // dst.a = 0.5 => result = 0.5 * src + 0.5 * dst = [0.625, 0.375, 0.25, 0.75].
+        let want = codes([0.625, 0.375, 0.25, 0.75]);
+
+        let mut pd = RenderPipelineDescriptor::new(function("rt6_fill_vertex"));
+        pd.fragment = Some(function("rt6_fill_rgba16float"));
+        pd.raster_sample_count = SAMPLES;
+        let mut att_desc = ColorAttachmentDescriptor::new(PixelFormat::BGRA10XR);
+        att_desc.blending_enabled = true;
+        att_desc.source_rgb_blend_factor = BlendFactor::DestinationAlpha;
+        att_desc.destination_rgb_blend_factor = BlendFactor::OneMinusDestinationAlpha;
+        att_desc.rgb_blend_operation = BlendOperation::Add;
+        att_desc.source_alpha_blend_factor = BlendFactor::DestinationAlpha;
+        att_desc.destination_alpha_blend_factor = BlendFactor::OneMinusDestinationAlpha;
+        att_desc.alpha_blend_operation = BlendOperation::Add;
+        pd.color_attachments[0] = Some(att_desc);
+
+        each_device(Label::ExtendedRangeShaderBlendMsaa, |name, _, device| {
+            let core = device.core();
+            let mut msaa_desc = TextureDescriptor::new(
+                TextureType::Type2DMultisample,
+                PixelFormat::BGRA10XR,
+                SIDE,
+                SIDE,
+            );
+            msaa_desc.sample_count = SAMPLES;
+            msaa_desc.usage = TextureUsage::RENDER_TARGET;
+            msaa_desc.storage_mode = StorageMode::Private;
+            let msaa = (device.new_texture_for_views(&msaa_desc))
+                .unwrap_or_else(|e| panic!("{name}: 4x BGRA10_XR target: {e}"));
+
+            let view = msaa
+                .attachment(0, 0, None, 1)
+                .unwrap_or_else(|e| panic!("{name}: attachment view: {e}"));
+            if core.render_pass_inputs && msaa.takes_input() {
+                assert!(
+                    view.input(),
+                    "{name}: attachment view must keep INPUT_ATTACHMENT usage when \
+                     render_pass_inputs holds (feedback_loop={})",
+                    core.feedback_loop
+                );
+            } else if !core.render_pass_inputs {
+                assert!(
+                    !view.input(),
+                    "{name}: dynamic-rendering attachment view should strip INPUT_ATTACHMENT"
+                );
+            }
+            drop(view);
+
+            if !core.render_pass_inputs && !core.tile_image_color_read {
+                match device.new_render_pipeline_state(&pd, crate::tests::no_constexpr_samplers) {
+                    Err(Error::Translation { .. }) => return,
+                    Err(other) => {
+                        panic!("{name}: unexpected refusal without inputs/tile-image: {other:?}")
+                    }
+                    Ok(_) => panic!(
+                        "{name}: uncovered BGRA10_XR blend requires input attachments or coherent \
+                         tile images"
+                    ),
+                }
+            }
+            if core.render_pass_inputs && !msaa.takes_input() {
+                return;
+            }
+
+            let state = (device.new_render_pipeline_state(&pd, crate::tests::no_constexpr_samplers))
+                .unwrap_or_else(|e| panic!("{name}: 4x BGRA10_XR shader blend pipeline: {e}"));
+            (state.finish_pipeline())
+                .unwrap_or_else(|e| panic!("{name}: 4x BGRA10_XR finish_pipeline: {e}"));
+
+            let mut resolve_desc = TextureDescriptor::new(
+                TextureType::Type2D,
+                PixelFormat::BGRA10XR,
+                SIDE,
+                SIDE,
+            );
+            resolve_desc.usage = TextureUsage::RENDER_TARGET;
+            resolve_desc.storage_mode = StorageMode::Shared;
+            let resolved = (device.new_texture_for_views(&resolve_desc))
+                .unwrap_or_else(|e| panic!("{name}: resolve target: {e}"));
+
+            let mut buffers = Buffers::new(&device);
+            let src_half = src.map(half_bits);
+            let values: Vec<u8> = (0..(SIDE * SIDE * SAMPLES))
+                .flat_map(|_| src_half.iter().flat_map(|h| h.to_le_bytes()))
+                .collect();
+            let values = buffers.of(&device, &values);
+            let shape = buffers.of(
+                &device,
+                &[SIDE.to_le_bytes(), SAMPLES.to_le_bytes()].concat(),
+            );
+
+            let mut pass = RenderPassDescriptor::default();
+            let c = &mut pass.color_attachments[0];
+            c.texture = Some(msaa.clone());
+            c.load_action = LoadAction::Clear;
+            c.clear_color = ClearColor::new(clear[0], clear[1], clear[2], clear[3]);
+            c.store_action = StoreAction::MultisampleResolve;
+            c.resolve_texture = Some(resolved.clone());
+
+            let queue = device.new_command_queue(2).expect("a queue");
+            let cb = queue.command_buffer().expect("a command buffer");
+            let mut encoder = cb
+                .render_command_encoder(&pass)
+                .unwrap_or_else(|e| panic!("{name}: render_command_encoder: {e}"));
+            encoder
+                .set_render_pipeline_state(&state)
+                .unwrap_or_else(|e| panic!("{name}: set_render_pipeline_state: {e}"));
+            encoder
+                .set_fragment_buffer(Some(&values), 0, 0)
+                .unwrap_or_else(|e| panic!("{name}: set values: {e}"));
+            encoder
+                .set_fragment_buffer(Some(&shape), 0, 1)
+                .unwrap_or_else(|e| panic!("{name}: set shape: {e}"));
+            encoder
+                .draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
+                .unwrap_or_else(|e| panic!("{name}: 4x BGRA10_XR shader blend draw: {e}"));
+            encoder.end_encoding();
+            run(name, &cb);
+
+            let row = (SIDE as usize) * 8;
+            let image = (row * (SIDE as usize)) as u64;
+            let mut bytes = vec![0u8; row * (SIDE as usize)];
+            let region = Region {
+                origin: [0; 3],
+                size: [SIDE, SIDE, 1],
+            };
+            resolved
+                .get_bytes(&mut bytes, row as u64, image, region, 0, 0)
+                .unwrap_or_else(|e| panic!("{name}: get_bytes: {e}"));
+            for (px, chunk) in bytes.chunks_exact(8).enumerate() {
+                let b = u16::from_le_bytes([chunk[0], chunk[1]]) >> 6;
+                let g = u16::from_le_bytes([chunk[2], chunk[3]]) >> 6;
+                let r = u16::from_le_bytes([chunk[4], chunk[5]]) >> 6;
+                let a = u16::from_le_bytes([chunk[6], chunk[7]]) >> 6;
+                let got = [u32::from(r), u32::from(g), u32::from(b), u32::from(a)];
+                for ch in 0..4 {
+                    assert!(
+                        got[ch].abs_diff(want[ch]) <= 1,
+                        "{name}: pixel {px} channel {ch}: got {got:?}, want {want:?}"
+                    );
+                }
+            }
+            println!(
+                "extended_range_shader_blend_msaa: {name}: feedback_loop={} render_pass_inputs={} \
+                 4x BGRA10_XR blend exact",
+                core.feedback_loop, core.render_pass_inputs
+            );
+            drop((cb, queue, state, resolved, msaa, buffers));
+        });
+    }
 }
