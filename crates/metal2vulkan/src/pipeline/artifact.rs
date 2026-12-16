@@ -229,7 +229,8 @@ pub struct ModuleStats {
     pub instructions: u64,
     /// Structured constructs: selection, switch and loop headers.
     pub constructs: u32,
-    /// Loops. The structurizer makes none of its own, so this is the input's own loop count.
+    /// Loops: the input's own, the structurizer makes none, and one for each piece of a kernel's
+    /// threadgroup memory, in which its threads zero it.
     pub loops: u32,
     /// Whether the module is inert: it holds no loop, and no instruction of any of its functions
     /// writes memory other than an invocation's own and its workgroup's (`Function`, `Private`

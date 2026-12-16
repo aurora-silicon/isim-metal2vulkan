@@ -721,8 +721,8 @@ pub enum Feature {
     /// Threadgroup memory above the device limit.
     ThreadgroupMemorySize,
     /// Threadgroup memory that reads zero until the program writes it, on
-    /// `Device::from_queries`' profile: a null initializer of each `Workgroup` variable that holds
-    /// it, which needs `shaderZeroInitializeWorkgroupMemory`.
+    /// `Device::from_queries`' profile without `shaderZeroInitializeWorkgroupMemory`, which a null
+    /// initializer of each `Workgroup` variable that holds it needs.
     ZeroedThreadgroupMemory,
     /// `coherent(device)` accesses (Vulkan memory model).
     CoherentMemory,

@@ -1,8 +1,9 @@
 //! Whether a kernel's module is inert (`ModuleStats::inert`, `spirv::verify::effects`): no loop,
 //! and no write but to its invocations' own and its threadgroups' memory. A kernel that does
-//! nothing, one that writes only threadgroup or private memory, and one that changes threadgroup
-//! memory atomically are inert; one that stores or writes atomically to a device buffer is not,
-//! and neither is one that loops, though it writes only threadgroup memory. The compiled artifact
+//! nothing and one that writes only private memory are inert; one that stores or writes atomically
+//! to a device buffer is not, and neither is one that loops, though it writes only threadgroup
+//! memory: its own loop, or the one in which its threads zero that memory
+//! (`lower::access::local::emit_entry`). The compiled artifact
 //! states it and its encoding keeps it. `llvm-as` assembles the module; without it the test skips
 //! visibly.
 
@@ -22,9 +23,9 @@ const PROFILES: [&str; 4] = [
 /// Each kernel and whether its module is inert.
 const KERNELS: [(&str, bool); 7] = [
     ("inert_empty", true),
-    ("inert_threadgroup_store", true),
+    ("zeroes_threadgroup_store", false),
     ("inert_private_store", true),
-    ("inert_threadgroup_atomic", true),
+    ("zeroes_threadgroup_atomic", false),
     ("writes_device_store", false),
     ("writes_device_atomic", false),
     ("loops_threadgroup_only", false),
@@ -54,7 +55,7 @@ fn module() -> String {
     );
     s.push_str(&kernel("inert_empty", ""));
     s.push_str(&kernel(
-        "inert_threadgroup_store",
+        "zeroes_threadgroup_store",
         &format!("{TG_WORD}  store i32 %1, ptr addrspace(3) %p, align 4\n"),
     ));
     s.push_str(&kernel(
@@ -70,7 +71,7 @@ fn module() -> String {
 ",
     ));
     s.push_str(&kernel(
-        "inert_threadgroup_atomic",
+        "zeroes_threadgroup_atomic",
         &format!("{TG_WORD}  %o = atomicrmw add ptr addrspace(3) %p, i32 1 monotonic, align 4\n"),
     ));
     s.push_str(&kernel(
@@ -149,7 +150,7 @@ fn a_kernel_is_inert_where_it_loops_nowhere_and_writes_only_its_threadgroups_mem
             assert_eq!(a.stats.inert, inert, "{what}: {:?}", a.stats);
             assert_eq!(
                 a.stats.loops > 0,
-                entry.starts_with("loops"),
+                entry.contains("threadgroup"),
                 "{what}: {:?}",
                 a.stats
             );

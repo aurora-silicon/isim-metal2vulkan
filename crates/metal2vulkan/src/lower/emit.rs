@@ -1677,6 +1677,8 @@ pub fn emit_module(e: &Entry, plan: &Plan, m: &mut Meter) -> Result<Emitted, Err
                 .begin_hooks(&fb)
                 // The push fields, the floor's tail folded into them (`EmitCx::fold_tail`).
                 .and_then(|()| em.cx.load_push_fields(&mut fb))
+                // A kernel's threadgroup memory starts at zero, which its threads write first.
+                .and_then(|()| access::local::emit_entry(&mut em.cx, &mut fb))
                 .and_then(|()| dispatch::emit_entry(&mut em.cx, &mut fb))
                 // What the invocation draws before any hook reads an index.
                 .and_then(|()| stage_io::emit_draw_entry(&mut em.cx, &mut fb))

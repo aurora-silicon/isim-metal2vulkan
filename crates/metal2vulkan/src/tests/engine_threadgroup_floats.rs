@@ -419,8 +419,8 @@ type Case<'a> = (&'a [u8], &'a str, Spec<'a>);
 type Spec<'a> = &'a [(SpecKey, u64)];
 
 /// Each kernel through `from_queries` is of `float` words: one `Workgroup` `float` array (of 64
-/// words for the static 64), 12 access chains into it (one a lane: 1 + 4 stored, 1 + 4 + 2
-/// loaded), the `.floats` census names, no threadgroup check, and the exact answers.
+/// words for the static 64), 13 access chains into it (one a lane: 1 + 4 stored, 1 + 4 + 2
+/// loaded; one its threads zero it through), the `.floats` census names, no threadgroup check, and the exact answers.
 #[test]
 fn an_arena_of_float_accesses_is_a_float_array_through_from_queries() {
     let Some(st) = assemble("tg_static", &static_kernel(64)) else {
@@ -447,7 +447,7 @@ fn an_arena_of_float_accesses_is_a_float_array_through_from_queries() {
             if entry == "tg_static" {
                 assert_eq!(s.lengths, vec![68], "{what}: {s:?}");
             }
-            assert_eq!(s.chains, 12, "{what}: {s:?}");
+            assert_eq!(s.chains, 13, "{what}: {s:?}");
             let (plan, m) = typed_module(bc, entry, &prof).expect("module");
             let tg = plan.families.access.local.tg.as_ref().expect("an arena");
             assert_eq!(tg.words, TgWords::Floats, "{what}");

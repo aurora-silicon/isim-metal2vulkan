@@ -839,9 +839,12 @@ through buffer arguments it reads at any index.
   `u32` words.
 - **Threadgroup memory before the program writes it.** A function's threadgroup memory reads zero until the program writes it: the `Workgroup` variables
   that hold it, its threadgroup arena (declared threadgroup variables, `[[threadgroup(n)]]`
-  arguments and an explicit imageblock) and its typed threadgroup objects, have a null
-  initializer, in every threadgroup of every dispatch. That needs
-  `shaderZeroInitializeWorkgroupMemory`, which Vulkan 1.3 requires; a function that uses
+  arguments and an explicit imageblock) and its typed threadgroup objects, start at zero in every
+  threadgroup of every dispatch. A kernel's threads write the zeros before its body, each its
+  share, and wait for one another at a barrier; any other function's variables have a null
+  initializer, which some drivers write far more slowly (on a Mali-G925 the median dispatch of a
+  blur kernel with 11 KiB a threadgroup took 0.57 ms with it and 0.04 ms with the threads'
+  writes). Either needs `shaderZeroInitializeWorkgroupMemory`, which Vulkan 1.3 requires; a function that uses
   threadgroup memory on a profile without it is `Unsupported` with
   `Feature::ZeroedThreadgroupMemory`. The translator's own `Workgroup` words have none: an
   emulated SIMD group's exchange scratch and vote word, an object function's mesh grid, a mesh

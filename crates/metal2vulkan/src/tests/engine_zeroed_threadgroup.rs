@@ -1,12 +1,12 @@
 //! Threadgroup memory before the program writes it (`device::profile::ThreadgroupStart`).
 //!
-//! - Through `Device::from_queries` every `Workgroup` variable that holds a function's threadgroup
-//!   memory has a null initializer: the arena of a declared array and a `[[threadgroup(0)]]`
+//! - Through `Device::from_queries` the threads of a kernel write zeros into every `Workgroup`
+//!   variable that holds its threadgroup memory before its body runs, and none has an initializer
+//!   (`lower::access::local::emit_entry`): the arena of a declared array and a `[[threadgroup(0)]]`
 //!   region, whose length specialization gives, and a typed threadgroup object. A thread that
 //!   reads its words before any thread writes them reads zero on the CPU interpreter, in both
 //!   scheduling orders and in each of two threadgroups, and the module passes `spirv-val`.
-//! - The emulated-SIMD-group variant of the same kernel lowers under the zero form: its arena is
-//!   null-initialized and its exchange scratch, which the emulation writes before it reads, is not.
+//! - The emulated-SIMD-group variant of the same kernel zeroes its arena the same way.
 //! - A profile without `shaderZeroInitializeWorkgroupMemory` refuses such a function through
 //!   `Device::from_queries` (`Unsupported{ZeroedThreadgroupMemory}`).
 //!
@@ -239,7 +239,7 @@ fn run_in(m: &TypedModule, res: &Resources, order: Order) -> Result<Vec<u32>, In
 const REGION: [(SpecKey, u64); 1] = [(SpecKey::TgLength(0), 4 * THREADS as u64)];
 
 /// Through `from_queries` the arena of a declared array beside a region, and a typed threadgroup
-/// object, are null-initialized, and every word read before the program writes it reads zero, in
+/// object, are zeroed by the kernel's threads, and every word read before the program writes it reads zero, in
 /// both scheduling orders; the modules pass `spirv-val`.
 #[test]
 fn threadgroup_memory_reads_zero_until_the_program_writes_it_through_from_queries() {
@@ -268,7 +268,7 @@ fn threadgroup_memory_reads_zero_until_the_program_writes_it_through_from_querie
             let (plan, m) =
                 typed_module(bc, entry, &prof).unwrap_or_else(|e| panic!("{what}: {e}"));
             let local = &plan.families.access.local;
-            assert!(local.zeroed, "{what}");
+            assert!(local.zeroed && local.zeroed_by_threads, "{what}");
             if entry == "tg_typed" {
                 assert!(
                     local
@@ -280,7 +280,7 @@ fn threadgroup_memory_reads_zero_until_the_program_writes_it_through_from_querie
             } else {
                 assert!(local.tg.as_ref().is_some_and(|tg| !tg.regions.is_empty()));
             }
-            assert_eq!(workgroup_inits(&m), vec![(true, true)], "{what}");
+            assert_eq!(workgroup_inits(&m), vec![(false, false)], "{what}");
             let res = resources(&plan, words, spec);
             for order in [Order::Forward, Order::Reverse] {
                 let out = run_in(&m, &res, order).unwrap_or_else(|e| panic!("{what}: {e:?}"));
@@ -291,12 +291,11 @@ fn threadgroup_memory_reads_zero_until_the_program_writes_it_through_from_querie
 }
 
 /// The emulated-SIMD-group variant of a kernel whose arena holds a declared array beside a
-/// region lowers through `from_queries`: the arena, its length a specialization operation, is
-/// null-initialized, and the exchange scratch, of a length the threadgroup's size gives, has no
-/// initializer. A null of the scratch's type would be one too, so the scratch staying
-/// uninitialized is the translator's choice (it writes every word it reads), not the builder's.
+/// region lowers through `from_queries`, and its threads zero the arena, its length a
+/// specialization operation: neither it nor the exchange scratch, which the emulation writes
+/// before it reads, has an initializer.
 #[test]
-fn the_emulated_variant_zeroes_its_arena_and_not_its_scratch() {
+fn the_emulated_variant_zeroes_its_arena_by_its_threads() {
     let Some(bc) = assemble("tg_unwritten_simd", &unwritten(true)) else {
         return;
     };
@@ -315,9 +314,8 @@ fn the_emulated_variant_zeroes_its_arena_and_not_its_scratch() {
             crate::device::subgroup::Tier::Emulated,
             "{what}"
         );
-        let mut inits = workgroup_inits(&m);
-        inits.sort_unstable();
-        assert_eq!(inits, vec![(false, false), (true, true)], "{what}");
+        assert!(plan.families.access.local.zeroed_by_threads, "{what}");
+        assert_eq!(workgroup_inits(&m), vec![(false, false); 2], "{what}");
     }
 }
 
