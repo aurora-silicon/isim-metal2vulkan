@@ -10,9 +10,9 @@
 //! encoder that owes none and draws nothing records no rendering: its loads keep the texels and
 //! its stores store them, which no rendering changes (`Metrics::renderings_not_begun`).
 //!
-//! Render command encoders record inline except for colour passes that may omit scratch
-//! stores. Their first drawing subpass goes into a secondary, so the primary can begin the
-//! compatible render pass with the right stores once the draws are known.
+//! Render command encoders record inline except for passes that may omit memoryless
+//! stores. Their first drawing segment goes into a secondary, so the primary can begin the
+//! compatible render pass or dynamic rendering with the right stores once the draws are known.
 //!
 //! The pass orders itself as a blit's copy does. Its first barrier runs it after every earlier
 //! command, makes their writes visible to it, and moves each attachment whose home is
@@ -1339,7 +1339,7 @@ fn begin(
     let can_upgrade_own_inputs =
         !core.feedback_loop && crate::render_pass::can_defer_own_inputs(core, &pass, descriptor);
     if !core.feedback_loop && !can_upgrade_own_inputs {
-        pass.objects = Some(crate::render_pass::begun(core, &pass, descriptor)?);
+        pass.objects = Some(crate::render_pass::begun(core, &pass)?);
     }
     // The attachments, and where the pass resolves the resolve textures, which the pass writes:
     // a pass that resolves nothing walks no resolve.
@@ -1599,12 +1599,18 @@ fn begin(
     if let Some(trace) = building.pass_trace() {
         trace.render(device, command, &pass, descriptor);
     }
-    if let Some(secondary) = pass
-        .objects
-        .as_ref()
-        .and_then(|objects| objects.inheritance())
-        .and_then(|inheritance| building.secondary(&inheritance))
-    {
+    let secondary = if let Some(objects) = &pass.objects {
+        objects
+            .inheritance()
+            .and_then(|inheritance| building.secondary(&inheritance))
+    } else if core.feedback_loop && !pass.discard.is_empty() {
+        let mut rendering = pass.inheritance_rendering();
+        let inheritance = vk::CommandBufferInheritanceInfo::default().push_next(&mut rendering);
+        building.secondary(&inheritance)
+    } else {
+        None
+    };
+    if let Some(secondary) = secondary {
         return Ok(Recording {
             pass,
             command: secondary,
@@ -3098,7 +3104,11 @@ impl RenderCommandEncoder {
     ///
     /// Err: as [`set_color_store_action`](Self::set_color_store_action).
     pub fn set_depth_store_action(&mut self, action: StoreAction) -> Result<(), Error> {
-        later_store(action, self.pass.depth.as_ref())
+        later_store(action, self.pass.depth.as_ref())?;
+        if let Some(deferred) = &mut self.deferred {
+            *deferred = Deferred::Store;
+        }
+        Ok(())
     }
 
     /// `setStencilStoreAction:`: the store action of the stencil attachment, as
@@ -3106,7 +3116,11 @@ impl RenderCommandEncoder {
     ///
     /// Err: as [`set_color_store_action`](Self::set_color_store_action).
     pub fn set_stencil_store_action(&mut self, action: StoreAction) -> Result<(), Error> {
-        later_store(action, self.pass.stencil.as_ref())
+        later_store(action, self.pass.stencil.as_ref())?;
+        if let Some(deferred) = &mut self.deferred {
+            *deferred = Deferred::Store;
+        }
+        Ok(())
     }
 
     /// `memoryBarrierWithScope:afterStages:beforeStages:` and
@@ -3424,6 +3438,9 @@ impl RenderCommandEncoder {
         if (moves.iter()).any(|m| self.pass.clears(m.moved.image)) {
             self.rendering()?;
         }
+        // Flush any deferred secondary with conservative stores and the pre-move layouts
+        // before mutating attachment layouts for the resumed rendering.
+        self.execute_deferred(false);
         let mut images = Vec::new();
         for m in &moves {
             let Moved {
@@ -6337,15 +6354,14 @@ impl RenderCommandEncoder {
         self.command = primary;
         let device = &self.core.device;
         if ready {
-            let objects = self.pass.objects.as_ref().expect("a deferred render pass");
             // SAFETY: the primary is still outside rendering after the moves at begin.
-            // The secondary inherits the drawing subpass and framebuffer of a compatible
-            // pass and is executed only here. Building holds all of them until retirement.
+            // The secondary inherits the drawing subpass or dynamic rendering info of a
+            // compatible pass and is executed only here. Building holds all of them until
+            // retirement.
             let mask = unsafe {
-                let mask = objects.begin_secondary(
+                let mask = self.pass.begin_secondary(
                     device,
                     primary,
-                    &self.pass,
                     finished && matches!(deferred, Deferred::MayDiscard),
                 );
                 device.cmd_execute_commands(primary, &[secondary]);

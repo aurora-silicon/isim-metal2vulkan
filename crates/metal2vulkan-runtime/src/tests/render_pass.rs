@@ -24,6 +24,7 @@
 //! - The begin's twin that loads every attachment is made at the encoder's first early end of its
 //!   rendering, not as the pass begins.
 
+use crate::pass::DiscardMask;
 use crate::render_pass::{Form, Kept, Shape, KEPT};
 use ash::vk;
 
@@ -127,7 +128,11 @@ fn optional_stores_only_change_the_selected_colour_descriptions() {
     let skip = vk::AttachmentStoreOp::DONT_CARE;
     for inputs in [false, true] {
         let initial = Shape::of(&form, inputs);
-        let final_pass = initial.discarding(0b1100);
+        let final_pass = initial.discarding(DiscardMask {
+            colors: 0b1100,
+            depth: false,
+            stencil: false,
+        });
         assert!(initial != final_pass);
         assert!(initial.references() == final_pass.references());
         assert!(initial.loads() == final_pass.loads());
@@ -145,7 +150,11 @@ fn optional_stores_for_multisample_resolve_keep_the_resolve_store() {
     let skip = vk::AttachmentStoreOp::DONT_CARE;
     for inputs in [false, true] {
         let initial = Shape::of(&form, inputs).with_resolve(0);
-        let final_pass = initial.discarding(0b1);
+        let final_pass = initial.discarding(DiscardMask {
+            colors: 0b1,
+            depth: false,
+            stencil: false,
+        });
         assert!(initial != final_pass);
         assert!(initial.references() == final_pass.references());
         assert!(initial.loads() == final_pass.loads());
@@ -154,6 +163,55 @@ fn optional_stores_for_multisample_resolve_keep_the_resolve_store() {
         assert!(initial.stores() == [store, store]);
         assert!(initial.resumed().stores() == [store, store]);
         assert!(final_pass.stores() == [skip, store]);
+    }
+}
+
+#[test]
+fn optional_stores_update_depth_and_stencil_independently() {
+    let mut form = form(&[A, B], 0, D, D);
+    form.samples = vk::SampleCountFlags::TYPE_1;
+    let store = vk::AttachmentStoreOp::STORE;
+    let skip = vk::AttachmentStoreOp::DONT_CARE;
+    for inputs in [false, true] {
+        let initial = Shape::of(&form, inputs);
+        assert!(initial.stores() == [store, store, store]);
+        assert!(initial.stencil_stores() == [skip, skip, store]);
+
+        let depth_only = initial.discarding(DiscardMask {
+            colors: 0,
+            depth: true,
+            stencil: false,
+        });
+        assert!(initial != depth_only);
+        assert!(initial.references() == depth_only.references());
+        assert!(initial.loads() == depth_only.loads());
+        assert!(initial.two_subpasses() == depth_only.two_subpasses());
+        assert!(depth_only.stores() == [store, store, skip]);
+        assert!(depth_only.stencil_stores() == [skip, skip, store]);
+
+        let stencil_only = initial.discarding(DiscardMask {
+            colors: 0,
+            depth: false,
+            stencil: true,
+        });
+        assert!(initial != stencil_only);
+        assert!(initial.references() == stencil_only.references());
+        assert!(initial.loads() == stencil_only.loads());
+        assert!(initial.two_subpasses() == stencil_only.two_subpasses());
+        assert!(stencil_only.stores() == [store, store, store]);
+        assert!(stencil_only.stencil_stores() == [skip, skip, skip]);
+
+        let color_and_both = initial.discarding(DiscardMask {
+            colors: 0b10,
+            depth: true,
+            stencil: true,
+        });
+        assert!(initial != color_and_both);
+        assert!(initial.references() == color_and_both.references());
+        assert!(initial.loads() == color_and_both.loads());
+        assert!(initial.two_subpasses() == color_and_both.two_subpasses());
+        assert!(color_and_both.stores() == [store, skip, skip]);
+        assert!(color_and_both.stencil_stores() == [skip, skip, skip]);
     }
 }
 

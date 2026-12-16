@@ -3,7 +3,7 @@
 //! Bottom-to-bottom intervals include stalls on earlier work. A render interval includes every
 //! interruption of that encoder. No extra submission, render-pass split or blocking readback.
 use crate::device::Core;
-use crate::pass::{Pass, RenderPassDescriptor};
+use crate::pass::{DiscardMask, Pass, RenderPassDescriptor};
 use crate::{readback, times};
 use ash::vk;
 use std::fmt::Write;
@@ -133,10 +133,20 @@ impl Trace {
         });
     }
 
-    /// Colour slots whose final store changed to DONT_CARE, decided at encoder end.
-    pub(crate) fn discard(&mut self, mask: u32) {
-        if self.open && mask != 0 {
-            let _ = write!(self.spans.last_mut().unwrap().label, "~{mask:x}");
+    /// Attachments whose final store changed to DONT_CARE, decided at encoder end.
+    pub(crate) fn discard(&mut self, mask: DiscardMask) {
+        if self.open && !mask.is_empty() {
+            let label = &mut self.spans.last_mut().unwrap().label;
+            let _ = write!(label, "~{:x}", mask.colors);
+            if mask.depth || mask.stencil {
+                label.push(':');
+                if mask.depth {
+                    label.push('d');
+                }
+                if mask.stencil {
+                    label.push('s');
+                }
+            }
         }
     }
 
@@ -241,4 +251,74 @@ fn completed_passes_do_not_need_calibration() {
     let line = trace.line(Some(3), Some((4, 95)), 100, duration).unwrap();
     assert!(line.starts_with("m2v-passes start=4 ns=91 "));
     assert!(trace.line(None, None, 0, |_| unreachable!()).is_none());
+}
+
+#[test]
+fn discard_label_reports_colour_depth_and_stencil_bits() {
+    let cases = [
+        (DiscardMask::EMPTY, "R"),
+        (
+            DiscardMask {
+                colors: 0b10,
+                depth: false,
+                stencil: false,
+            },
+            "R~2",
+        ),
+        (
+            DiscardMask {
+                colors: 0x1,
+                depth: true,
+                stencil: false,
+            },
+            "R~1:d",
+        ),
+        (
+            DiscardMask {
+                colors: 0x1d,
+                depth: false,
+                stencil: false,
+            },
+            "R~1d",
+        ),
+        (
+            DiscardMask {
+                colors: 0,
+                depth: true,
+                stencil: false,
+            },
+            "R~0:d",
+        ),
+        (
+            DiscardMask {
+                colors: 0,
+                depth: false,
+                stencil: true,
+            },
+            "R~0:s",
+        ),
+        (
+            DiscardMask {
+                colors: 0b101,
+                depth: true,
+                stencil: true,
+            },
+            "R~5:ds",
+        ),
+    ];
+    for (mask, expected) in cases {
+        let mut trace = Trace {
+            pool: vk::QueryPool::null(),
+            recording: 0,
+            committed: 0,
+            spans: vec![Span {
+                label: "R".into(),
+                interrupts: 0,
+            }],
+            open: true,
+            truncated: false,
+        };
+        trace.discard(mask);
+        assert_eq!(trace.spans[0].label, expected);
+    }
 }

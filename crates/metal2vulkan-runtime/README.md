@@ -7742,13 +7742,14 @@ cache is answered compile-required on both.
   80,906 passes over 1,115 frames, 7.9%, and 4,886 of 73,212 over 1,036 frames, 6.7%).
   Each of those passes stores one colour attachment and does not care about a second one
   or its stencil attachment.
-  The render pass object path can discard cleared `Memoryless` colour attachments with
-  `DontCare` stores next to a stored colour, or with `MultisampleResolve` stores whose resolve
-  target is stored directly. The first drawing subpass records into a secondary
-  command buffer, so its compatible render pass can be chosen after recording. An interruption
-  forces the original stores and all resumed renderings stay inline. Visibility queries, depth,
-  stencil, layered rendering, stand-in or copy-out resolves, extra planes, late stores and dynamic
-  rendering retain the original stores. The initial zero clear of a `DontCare` colour remains.
+  Both the render pass object path and dynamic rendering can discard cleared or `DontCare`-loaded
+  `Memoryless` colour, depth, and stencil attachments with `DontCare` stores next to a stored
+  output, or with `MultisampleResolve` stores whose resolve target is stored directly. The first
+  drawing segment records into a secondary command buffer, so its compatible render pass or
+  dynamic rendering stores can be chosen after recording. An interruption forces the original
+  stores and all resumed renderings stay inline. Visibility queries, layered rendering, stand-in
+  or copy-out resolves, extra planes, and late stores retain the original stores. The initial zero
+  clear of a `DontCare` colour remains.
 - On a device without unified image layouts (`unifiedImageLayouts`, `VK_KHR_unified_image_layouts`;
   Floor: Image layouts), an attachment whose home layout is shader-read-only (a texture of
   shader-read and render-target usage) is moved to the attachment layout and back by every pass that

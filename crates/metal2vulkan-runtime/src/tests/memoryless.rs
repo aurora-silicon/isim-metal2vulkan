@@ -118,9 +118,6 @@ mod on_device {
         let step = pipeline(tag.function("mli_tag_step").unwrap());
         let fold = pipeline(fold.function("exf2_fetch_unwritten").unwrap());
         each_device(Label::MemorylessStores, |name, _, device| {
-            if device.core().feedback_loop {
-                return;
-            }
             device.grant_indices(IndexClass::Texture, 4096, 2).unwrap();
             let output = readable(&device, format, 1, 4096);
             let mut td = TextureDescriptor::new(TextureType::Type2D, format, SIDE, SIDE);
@@ -208,9 +205,6 @@ mod on_device {
         let mut pd = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
         pd.raster_sample_count = 4;
         each_device(Label::MemorylessMsaaResolve, |name, _, device| {
-            if device.core().feedback_loop {
-                return;
-            }
             let drawn = state(name, &device, &pd);
             let mut td = TextureDescriptor::new(
                 TextureType::Type2DMultisample,
@@ -286,6 +280,191 @@ mod on_device {
             pass.color_attachments[0].load_action = LoadAction::Load;
             let encoder = command.render_command_encoder(&pass).unwrap();
             assert!(!encoder.stores_deferred());
+            encoder.end_encoding();
+            run(name, &command);
+        });
+    }
+
+    /// A pass with `Memoryless` depth and stencil attachments defers their stores on both dynamic
+    /// rendering and render pass object paths, survives 0, 1, and 2 rendering interruptions with
+    /// intact depth and stencil contents, and downgrades on late store action changes, `Unknown`,
+    /// or `Load`.
+    #[test]
+    fn depth_and_stencil_memoryless_stores_survive_interruptions() {
+        use crate::tests::draw::on_device::{
+            descriptor, examples, read, run, state, target as shared_target, texels, vertices,
+            BLACK, BLUE, SIDE,
+        };
+        use crate::{
+            CompareFunction, CullMode, DepthStencilDescriptor, LoadAction, PrimitiveType,
+            RenderPassDescriptor, StencilOperation, StoreAction,
+        };
+        let Some(library) = examples() else {
+            return;
+        };
+        let mut pd = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        pd.depth_format = Some(PixelFormat::Depth32FloatStencil8);
+        pd.stencil_format = Some(PixelFormat::Depth32FloatStencil8);
+        each_device(Label::MemorylessDepthStencil, |name, _, device| {
+            let drawn = state(name, &device, &pd);
+            let output = shared_target(
+                &device,
+                PixelFormat::RGBA8Unorm,
+                TextureUsage::RENDER_TARGET,
+            );
+            let mut dsd_tex = TextureDescriptor::new(
+                TextureType::Type2D,
+                PixelFormat::Depth32FloatStencil8,
+                SIDE,
+                SIDE,
+            );
+            dsd_tex.usage = TextureUsage::RENDER_TARGET;
+            dsd_tex.storage_mode = StorageMode::Memoryless;
+            let memoryless_ds = device.new_texture_for_views(&dsd_tex).unwrap();
+            dsd_tex.storage_mode = StorageMode::Private;
+            let persistent_ds = device.new_texture_for_views(&dsd_tex).unwrap();
+
+            // First draw writes depth and replaces stencil with 0x55 in the top half.
+            let mut mark = DepthStencilDescriptor::default();
+            mark.depth_compare_function = CompareFunction::LessEqual;
+            mark.depth_write_enabled = true;
+            for face in [&mut mark.front_face_stencil, &mut mark.back_face_stencil] {
+                face.depth_stencil_pass_operation = StencilOperation::Replace;
+            }
+            // Second draw passes only where depth equals the written depth and stencil equals 0x55.
+            let mut test = DepthStencilDescriptor::default();
+            test.depth_compare_function = CompareFunction::Equal;
+            test.depth_write_enabled = false;
+            for face in [&mut test.front_face_stencil, &mut test.back_face_stencil] {
+                face.stencil_compare_function = CompareFunction::Equal;
+            }
+            let mark = device.new_depth_stencil_state(&mark);
+            let test = device.new_depth_stencil_state(&test);
+
+            let mut buffers = Buffers::new(&device);
+            let (positions, colors) = vertices(&device, &mut buffers);
+            let queue = device.new_command_queue(4).unwrap();
+
+            let mut pass = RenderPassDescriptor::default();
+            pass.color_attachments[0].texture = Some(output.clone());
+            pass.color_attachments[0].load_action = LoadAction::Clear;
+            pass.color_attachments[0].store_action = StoreAction::Store;
+            pass.depth_attachment.texture = Some(memoryless_ds.clone());
+            pass.depth_attachment.load_action = LoadAction::Clear;
+            pass.depth_attachment.store_action = StoreAction::DontCare;
+            pass.stencil_attachment.texture = Some(memoryless_ds.clone());
+            pass.stencil_attachment.load_action = LoadAction::Clear;
+            pass.stencil_attachment.store_action = StoreAction::DontCare;
+
+            // The default lazy input-attachment path stays inline for a
+            // depth/stencil-only mask. Exercise its output before forcing
+            // eager pass selection for the deferred-store checks.
+            let checked = crate::pass::Pass::check(device.core(), &pass).unwrap();
+            let lazy = !device.core().feedback_loop
+                && device.core().adreno_two_subpasses
+                && crate::render_pass::own_inputs(&checked);
+            for (prefer, interrupts) in [(false, 0), (true, 0), (true, 1), (true, 2)] {
+                pass.prefer_own_inputs = prefer;
+                let command = queue.command_buffer().unwrap();
+                let mut encoder = command.render_command_encoder(&pass).unwrap();
+                assert_eq!(
+                    encoder.stores_deferred(),
+                    prefer || !lazy,
+                    "{name}: deferred at begin"
+                );
+                encoder.set_cull_mode(CullMode::None);
+                encoder.set_render_pipeline_state(&drawn).unwrap();
+                encoder.set_vertex_buffer(Some(&positions), 0, 0).unwrap();
+                encoder.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
+                encoder.set_stencil_reference_value(0x55);
+                encoder.set_depth_stencil_state(Some(&mark)).unwrap();
+                // Draw 0: top half green, marks depth + stencil = 0x55.
+                encoder
+                    .draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
+                    .unwrap();
+                if interrupts >= 1 {
+                    encoder.interrupt_for_test().unwrap();
+                    assert!(!encoder.stores_deferred(), "{name}: flushed on interrupt 1");
+                }
+                if interrupts >= 2 {
+                    // Re-draw top half green before second interruption to verify repeated resumes.
+                    encoder
+                        .draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
+                        .unwrap();
+                    encoder.interrupt_for_test().unwrap();
+                    assert!(!encoder.stores_deferred(), "{name}: flushed on interrupt 2");
+                }
+                // Draw 1: full screen blue, passes only where depth & stencil match Draw 0 (top half).
+                encoder.set_depth_stencil_state(Some(&test)).unwrap();
+                encoder
+                    .draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0)
+                    .unwrap();
+                encoder.end_encoding();
+                run(name, &command);
+                let expected = texels(|_, y| if y < SIDE / 2 { BLUE } else { BLACK });
+                assert_eq!(
+                    read(&output, 4),
+                    expected,
+                    "{name}: depth+stencil with {interrupts} interruptions"
+                );
+            }
+
+            pass.prefer_own_inputs = true;
+            // Late depth/stencil store action updates, Unknown, and Load must downgrade deferral.
+            let command = queue.command_buffer().unwrap();
+            let mut encoder = command.render_command_encoder(&pass).unwrap();
+            assert!(encoder.stores_deferred());
+            encoder.set_depth_store_action(StoreAction::Store).unwrap();
+            assert!(!encoder.stores_deferred());
+            encoder.end_encoding();
+
+            let mut encoder = command.render_command_encoder(&pass).unwrap();
+            assert!(encoder.stores_deferred());
+            encoder
+                .set_stencil_store_action(StoreAction::Store)
+                .unwrap();
+            assert!(!encoder.stores_deferred());
+            encoder.end_encoding();
+
+            pass.depth_attachment.store_action = StoreAction::Unknown;
+            pass.stencil_attachment.store_action = StoreAction::Unknown;
+            let encoder = command.render_command_encoder(&pass).unwrap();
+            assert!(!encoder.stores_deferred());
+            encoder.end_encoding();
+
+            pass.depth_attachment.store_action = StoreAction::DontCare;
+            pass.depth_attachment.load_action = LoadAction::Load;
+            pass.stencil_attachment.store_action = StoreAction::DontCare;
+            pass.stencil_attachment.load_action = LoadAction::Load;
+            let encoder = command.render_command_encoder(&pass).unwrap();
+            assert!(!encoder.stores_deferred());
+            encoder.end_encoding();
+
+            // Persistent depth/stencil with DontCare does not defer by itself, whereas a memoryless
+            // colour attachment alongside persistent depth/stencil still defers colour stores.
+            pass.depth_attachment.texture = Some(persistent_ds.clone());
+            pass.depth_attachment.load_action = LoadAction::Clear;
+            pass.depth_attachment.store_action = StoreAction::DontCare;
+            pass.stencil_attachment.texture = Some(persistent_ds);
+            pass.stencil_attachment.load_action = LoadAction::Clear;
+            pass.stencil_attachment.store_action = StoreAction::DontCare;
+            let encoder = command.render_command_encoder(&pass).unwrap();
+            assert!(!encoder.stores_deferred());
+            encoder.end_encoding();
+
+            let mut scratch =
+                TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, SIDE, SIDE);
+            scratch.usage = TextureUsage::RENDER_TARGET;
+            scratch.storage_mode = StorageMode::Memoryless;
+            pass.color_attachments[1].texture =
+                Some(device.new_texture_for_views(&scratch).unwrap());
+            pass.color_attachments[1].load_action = LoadAction::Clear;
+            pass.color_attachments[1].store_action = StoreAction::DontCare;
+            let mixed = crate::pass::Pass::check(device.core(), &pass).unwrap();
+            assert_eq!(mixed.discard.colors, 1 << 1);
+            assert!(!mixed.discard.depth && !mixed.discard.stencil);
+            let encoder = command.render_command_encoder(&pass).unwrap();
+            assert!(encoder.stores_deferred());
             encoder.end_encoding();
             run(name, &command);
         });

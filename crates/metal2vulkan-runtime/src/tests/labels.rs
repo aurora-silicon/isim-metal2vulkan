@@ -724,6 +724,7 @@ labels! {
     MemoryAllocationCount = "memory_allocation_count",
     Memoryless = "memoryless",
     MemorylessBytes = "memoryless_bytes",
+    MemorylessDepthStencil = "memoryless_depth_stencil",
     MemorylessEmptyErrorTimes = "memoryless_empty_error_times",
     MemorylessErrorTimes = "memoryless_error_times",
     MemorylessGpuRun = "memoryless_gpu_run",

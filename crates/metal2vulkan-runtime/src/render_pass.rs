@@ -63,7 +63,7 @@
 use crate::counters::Gauge;
 use crate::device::{lock, Core};
 use crate::error::Error;
-use crate::pass::{LoadAction, Pass, RenderPassDescriptor, StoreAction, Target};
+use crate::pass::{DiscardMask, Pass, RenderPassDescriptor, Target};
 use crate::reaper::{Free, Job};
 use crate::texture::AttachmentView;
 use ash::vk;
@@ -196,11 +196,19 @@ impl Shape {
 
     /// Store operations do not participate in render pass compatibility. Colour slots may
     /// have holes, whereas attachment descriptions are packed.
-    pub(crate) fn discarding(&self, mask: u32) -> Shape {
+    pub(crate) fn discarding(&self, mask: DiscardMask) -> Shape {
         let mut shape = self.clone();
         for (i, at) in self.colors.iter().enumerate() {
-            if let Some(at) = at.filter(|_| mask & (1 << i) != 0) {
+            if let Some(at) = at.filter(|_| mask.color(i)) {
                 shape.attachments[at as usize].store = vk::AttachmentStoreOp::DONT_CARE;
+            }
+        }
+        if let Some(at) = self.depth_stencil {
+            if mask.depth {
+                shape.attachments[at as usize].store = vk::AttachmentStoreOp::DONT_CARE;
+            }
+            if mask.stencil {
+                shape.attachments[at as usize].stencil_store = vk::AttachmentStoreOp::DONT_CARE;
             }
         }
         shape
@@ -713,6 +721,10 @@ impl Shape {
         self.attachments.iter().map(|a| a.store).collect()
     }
 
+    pub(crate) fn stencil_stores(&self) -> Vec<vk::AttachmentStoreOp> {
+        self.attachments.iter().map(|a| a.stencil_store).collect()
+    }
+
     /// Each attachment's load and its stencil load.
     pub(crate) fn loads(&self) -> Vec<(vk::AttachmentLoadOp, vk::AttachmentLoadOp)> {
         (self.attachments.iter())
@@ -760,8 +772,8 @@ pub(crate) struct BegunHeld {
     shape: Shape,
     /// The twin that loads every attachment, once the encoder ended the rendering early.
     resume: OnceLock<Arc<Object>>,
-    /// An uninterrupted pass may omit the final stores of these memoryless colours.
-    discard: Option<(Arc<Object>, u32)>,
+    /// An uninterrupted pass may omit the final stores of these memoryless attachments.
+    discard: Option<(Arc<Object>, DiscardMask)>,
     framebuffer: Arc<Framebuffer>,
 }
 
@@ -845,10 +857,10 @@ impl Begun {
         command: vk::CommandBuffer,
         pass: &Pass,
         final_store: bool,
-    ) -> u32 {
+    ) -> DiscardMask {
         let (object, mask) = match &self.held.discard {
             Some((object, mask)) if final_store => (object, *mask),
-            _ => (&self.held.begin, 0),
+            _ => (&self.held.begin, DiscardMask::EMPTY),
         };
         // SAFETY: the caller records only the matching secondary in the drawing subpass.
         unsafe {
@@ -890,70 +902,6 @@ impl Begun {
                 device.cmd_next_subpass2(command, &contents, &vk::SubpassEndInfo::default());
             }
         }
-    }
-}
-
-/// Colour passes with persistent output (stored directly or resolved) and discardable memoryless
-/// attachments (`DontCare`, or `MultisampleResolve` whose resolve target is stored directly).
-/// Exclude visibility queries, late stores, internal copies, depth/stencil, layered rendering and
-/// extra planes. An interrupted encoder must retain every attachment in memory until resumed draws
-/// finish.
-fn discardable(pass: &Pass, desc: &RenderPassDescriptor) -> u32 {
-    if pass.layers != 1
-        || !pass.planes.is_empty()
-        || pass.depth.is_some()
-        || pass.stencil.is_some()
-        || desc.visibility_result_buffer.is_some()
-    {
-        return 0;
-    }
-    let mut stored = false;
-    let mut mask = 0;
-    for (i, target) in pass.colors.iter().enumerate() {
-        let Some(t) = target else { continue };
-        let a = &desc.color_attachments[i];
-        if t.stand_in.is_some() || t.ycbcr.is_some() {
-            return 0;
-        }
-        match a.store_action {
-            StoreAction::Store => {
-                if t.resolve.is_some() || a.resolve_texture.is_some() {
-                    return 0;
-                }
-                stored = true;
-            }
-            StoreAction::DontCare => {
-                if t.resolve.is_some() || a.resolve_texture.is_some() {
-                    return 0;
-                }
-                if matches!(a.load_action, LoadAction::Clear | LoadAction::DontCare)
-                    && t.texture.descriptor().storage_mode == crate::StorageMode::Memoryless
-                {
-                    mask |= 1 << i;
-                }
-            }
-            StoreAction::MultisampleResolve => {
-                let (Some(resolve), Some(_)) = (t.resolve.as_deref(), a.resolve_texture.as_ref())
-                else {
-                    return 0;
-                };
-                if resolve.stand_in.is_some() || resolve.copy.is_some() {
-                    return 0;
-                }
-                stored = true;
-                if matches!(a.load_action, LoadAction::Clear | LoadAction::DontCare)
-                    && t.texture.descriptor().storage_mode == crate::StorageMode::Memoryless
-                {
-                    mask |= 1 << i;
-                }
-            }
-            _ => return 0,
-        }
-    }
-    if stored {
-        mask
-    } else {
-        0
     }
 }
 
@@ -1038,18 +986,14 @@ pub(crate) fn can_defer_own_inputs(core: &Core, pass: &Pass, desc: &RenderPassDe
         && !pass.resolving
         && pass.colors.iter().flatten().count() >= 1
         && desc.visibility_result_buffer.is_none()
-        && discardable(pass, desc) == 0
+        && pass.discard.colors == 0
 }
 
 /// What a pass's begins name, on `core`'s device without the feedback loop.
 ///
 /// Err: [`Error::Vulkan`] where a render pass object or a framebuffer cannot be made.
-pub(crate) fn begun(
-    core: &Arc<Core>,
-    pass: &Pass,
-    desc: &RenderPassDescriptor,
-) -> Result<Begun, Error> {
-    begun_form(core, pass, Some(desc), own_inputs(pass))
+pub(crate) fn begun(core: &Arc<Core>, pass: &Pass) -> Result<Begun, Error> {
+    begun_form(core, pass, true, own_inputs(pass))
 }
 
 /// What a pass's begins name, in the explicit `inputs` form (`own_inputs` when true, `no_inputs`
@@ -1057,13 +1001,13 @@ pub(crate) fn begun(
 ///
 /// Err: [`Error::Vulkan`] where a render pass object or a framebuffer cannot be made.
 pub(crate) fn begun_for(core: &Arc<Core>, pass: &Pass, inputs: bool) -> Result<Begun, Error> {
-    begun_form(core, pass, None, inputs)
+    begun_form(core, pass, false, inputs)
 }
 
 fn begun_form(
     core: &Arc<Core>,
     pass: &Pass,
-    desc: Option<&RenderPassDescriptor>,
+    allow_discard: bool,
     inputs: bool,
 ) -> Result<Begun, Error> {
     let passes = &core.render_passes;
@@ -1158,8 +1102,12 @@ fn begun_form(
     };
     let begin = kept.pass(core, &shape)?;
     let framebuffer = kept.framebuffer(core, &begin, pass, &laid)?;
-    let mask = desc.map_or(0, |d| discardable(pass, d));
-    let discard = if mask != 0 {
+    let mask = if allow_discard {
+        pass.discard
+    } else {
+        DiscardMask::EMPTY
+    };
+    let discard = if !mask.is_empty() {
         // This variant is optional. The regular pass is still valid if it cannot be made.
         kept.pass(core, &shape.discarding(mask))
             .ok()
