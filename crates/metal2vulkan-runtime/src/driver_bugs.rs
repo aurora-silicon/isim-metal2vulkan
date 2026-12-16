@@ -69,6 +69,18 @@ const ROWS: &[Row] = rows! {
         versions: 0..,
         repro: "crates/metal2vulkan-devtools/examples/pipeline_library_repro/main.rs",
     },
+    // ARM Mali proprietary driver (tested on Immortalis-G925 / XRing O1, driverVersion
+    // 0x0c401000, Android 17): single-sample 2D colour OPTIMAL images with AFBC enabled produce
+    // persistent 16x16 black tiles on translucent/composited windows. Probing EXTENDED_USAGE |
+    // MUTABLE_FORMAT | STORAGE via ImageQuery for formats with optimal STORAGE_IMAGE support keeps
+    // them uncompressed and eliminates the tiles.
+    DriverBug {
+        bug: DriverBug::OptimalColorAfbc,
+        driver: vk::DriverId::ARM_PROPRIETARY,
+        versions: 0x0c40_1000..0x0c40_1001,
+        repro: "https://github.com/tiann/iDroid/pull/2258",
+        dies: "mali_optimal_color_afbc_bug_range",
+    },
 };
 
 /// The bugs of the rows that apply to a driver of ID `driver` at version `version`, in the table's

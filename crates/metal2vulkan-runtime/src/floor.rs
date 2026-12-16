@@ -1330,6 +1330,11 @@ pub enum DriverBug {
     /// [`Capabilities::pipeline_libraries`] is false and device creation enables neither
     /// extension of [`PIPELINE_LIBRARY_EXTENSIONS`].
     PipelineLibraries,
+    /// Single-sample 2D colour `OPTIMAL` images compressed with AFBC produce persistent 16×16
+    /// black tiles on composited/translucent surfaces. Image creation probes `MUTABLE_FORMAT |
+    /// EXTENDED_USAGE | STORAGE` via `ImageQuery` for formats that natively support
+    /// `STORAGE_IMAGE` to keep those images uncompressed without violating view usage rules.
+    OptimalColorAfbc,
 }
 
 /// No Metal counterpart: one item of the floor that a device lacks.

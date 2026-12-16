@@ -5900,7 +5900,37 @@ impl Made {
     ) -> Result<Objects, Unmade> {
         let device = &core.device;
         let mut list = plan.format_list();
-        let info = image_info(d, shape, plan, &mut list);
+        let mut info = image_info(d, shape, plan, &mut list);
+        if core.avoid_optimal_color_afbc
+            && info.tiling == vk::ImageTiling::OPTIMAL
+            && info.image_type == vk::ImageType::TYPE_2D
+            && info.samples == vk::SampleCountFlags::TYPE_1
+            && plan.aspects == vk::ImageAspectFlags::COLOR
+            && core
+                .format_features(info.format)
+                .1
+                .contains(vk::FormatFeatureFlags2::STORAGE_IMAGE)
+        {
+            // Only add STORAGE when the image's own format supports STORAGE_IMAGE in optimal
+            // tiling; views of other formats already pass VkImageViewUsageCreateInfo from
+            // plan.usage (without this extra STORAGE bit), preserving VUID-VkImageViewCreateInfo-usage-02274.
+            let try_flags = info.flags
+                | vk::ImageCreateFlags::EXTENDED_USAGE
+                | vk::ImageCreateFlags::MUTABLE_FORMAT;
+            let try_usage = info.usage | vk::ImageUsageFlags::STORAGE;
+            let probe = crate::facts::ImageQuery {
+                format: info.format,
+                ty: info.image_type,
+                tiling: info.tiling,
+                usage: try_usage,
+                flags: try_flags,
+                view_formats: plan.view_formats.clone(),
+            };
+            if core.image_format_properties(&probe).is_some() {
+                info.flags = try_flags;
+                info.usage = try_usage;
+            }
+        }
         let mut external = vk::ExternalMemoryImageCreateInfo::default();
         let planes = explicit_planes(bind);
         let mut explicit = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default();

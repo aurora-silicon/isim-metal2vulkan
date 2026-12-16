@@ -332,6 +332,9 @@ pub(crate) struct Core {
     /// (`floor::Capabilities::pipeline_libraries`): every render content is made as libraries,
     /// each of its `VkPipeline`s a fast link of them (`crate::render`).
     pub(crate) pipeline_libraries: bool,
+    /// `DriverBug::OptimalColorAfbc` applies to this device's driver: 2D single-sample colour
+    /// `OPTIMAL` images probe `EXTENDED_USAGE | MUTABLE_FORMAT | STORAGE` to keep them off AFBC.
+    pub(crate) avoid_optimal_color_afbc: bool,
     /// `VK_EXT_device_fault`'s command, where device creation enabled it (where the device lists
     /// it): a lost device's fault report, read once, at its first loss (`crate::fault`).
     pub(crate) fault: Option<ash::ext::device_fault::Device>,
@@ -1270,6 +1273,9 @@ impl Device {
             multi_viewport: capabilities.features.core.multi_viewport == vk::TRUE,
             render_passes,
             pipeline_libraries: capabilities.pipeline_libraries,
+            avoid_optimal_color_afbc: capabilities
+                .driver_bugs
+                .contains(&floor::DriverBug::OptimalColorAfbc),
             fault,
             mesh,
             indirect,
