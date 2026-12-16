@@ -406,14 +406,15 @@ declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr a
 !6 = !{i32 2, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"s"}
 "#;
 
-/// An implicit sample through a runtime sampler slot is one sample instruction. The only branch
-/// on a profile without native null descriptors guards the texture's occupancy. The slot's word
+/// An implicit sample through a runtime sampler slot is one sample instruction. The slot's word
 /// chooses a scale of 1 or the reciprocal size in ALU (`PrecisionNote::PixelSamplerScaling`).
-/// Multiplying by it gives the device's normalized coordinates without a second sample. An
-/// extended-range texture's codes are decoded in ALU and selected by the slot's word
-/// (`lower::texture::extended_unorm`). Neither choice needs a selection or phi. A second sample
-/// for pixel coordinates and a branch on the word at each site together took one fragment
-/// shader of several hundred such sites from 161,140 words to 315,131.
+/// Multiplying by it gives the device's normalized coordinates without a second sample, so the
+/// choice needs no selection or phi. A second sample for pixel coordinates and a branch on the
+/// word at each site together took one fragment shader of several hundred such sites from 161,140
+/// words to 315,131. An extended-range texture's codes are decoded in ALU, by a routine the site
+/// calls in a branch on the slot's word (`lower::texture::extended_unorm`): the site's one
+/// selection and phi beside the guard of the texture's occupancy, the only other branch, on a
+/// profile without native null descriptors.
 #[test]
 fn a_runtime_samplers_implicit_sample_is_one_sample() {
     let Some(bc) = assemble("slot_sample_fragment", SLOT_SAMPLE_FRAGMENT) else {
@@ -425,8 +426,8 @@ fn a_runtime_samplers_implicit_sample_is_one_sample() {
         assert_eq!(count(&a, OP_IMAGE_SAMPLE_EXPLICIT_LOD), 0, "{stem}");
         assert_eq!(count(&a, OP_IMAGE_GATHER), 0, "{stem}");
         let guard = usize::from(!p.fields().descriptors.null_descriptor);
-        assert_eq!(count(&a, OP_SELECTION_MERGE), guard, "{stem}");
-        assert_eq!(count(&a, OP_PHI), guard, "{stem}");
+        assert_eq!(count(&a, OP_SELECTION_MERGE), guard + 1, "{stem}");
+        assert_eq!(count(&a, OP_PHI), guard + 1, "{stem}");
         assert_eq!(
             uncontracted_differences(&a.module.words),
             (1, 1),

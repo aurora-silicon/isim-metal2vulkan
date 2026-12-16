@@ -1230,9 +1230,9 @@ pub struct Function {
     /// `Function`-storage variables, declared at the top of the entry block.
     pub vars: Vec<VarId>,
     /// Whether the function is a kept routine (`ModuleBuilder::kept_routine`): one combined
-    /// binding's sample emulation, which `serialize` declares
-    /// `DontInline`, so a driver that honours the control compiles it once and calls it from each
-    /// site.
+    /// binding's sample emulation, or a shape of site's extended-range decode, which `serialize`
+    /// declares `DontInline`, so a driver that honours the control compiles it once and calls it
+    /// from each site.
     pub kept: bool,
 }
 

@@ -391,3 +391,54 @@ fn half_value(bits: u16) -> f32 {
     };
     (sign * magnitude) as f32
 }
+
+/// What a texture of another format pays for the decode of a `BGR10_XR` or `BGRA10_XR` texture's
+/// codes (`lower::texture::extended_unorm`) at a site: one branch. On every committed profile, the
+/// block of a kernel's sample or gather ends in a branch on a word of the texture, with no
+/// floating-point arithmetic between the two, so the decode's arithmetic is in the routine the
+/// branch calls alone.
+#[test]
+fn a_site_branches_around_the_extended_range_decode() {
+    use crate::pipeline::testing::{compile_with, link_standalone};
+    use crate::spirv::testing::committed_profiles;
+    use crate::tests::engine_identity_contain::insts;
+    use samples::{sample_kernel, words, Through};
+    const LABEL: u32 = 248;
+    const BRANCH_CONDITIONAL: u32 = 250;
+    // OpImageSampleImplicitLod, OpImageSampleExplicitLod and OpImageGather.
+    const ACCESSES: [u32; 3] = [87, 88, 96];
+    // OpFNegate, and OpFAdd, OpFSub, OpFMul, OpFDiv, OpVectorTimesScalar.
+    const FLOATS: [u32; 6] = [127, 129, 131, 133, 136, 142];
+    let linear = words(true, 1, false, 0);
+    let mut cases = Vec::new();
+    for (half, gather) in [(false, false), (true, false), (false, true), (true, true)] {
+        let text = sample_kernel(Through::Constexpr(linear), half, (0, 0), gather);
+        let Some(bc) = assemble("site", &text) else {
+            return;
+        };
+        cases.push((format!("half {half}, gather {gather}"), bc));
+    }
+    for (stem, p) in committed_profiles().expect("profiles") {
+        for (case, bc) in &cases {
+            let what = format!("{case} on {stem}");
+            let a = compile_with(bc, "k", &p, &LowerInputs::new())
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            let (_, words) = link_standalone(&a, &p).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let (mut accesses, mut floats, mut after) = (0, 0, false);
+            for (op, _) in insts(&words) {
+                match op {
+                    LABEL => after = false,
+                    BRANCH_CONDITIONAL if after => accesses += 1,
+                    _ if ACCESSES.contains(&op) => after = true,
+                    _ if after && FLOATS.contains(&op) => floats += 1,
+                    _ => {}
+                }
+            }
+            assert_eq!(
+                (accesses, floats),
+                (1, 0),
+                "{what}: accesses whose block ends in a branch, float arithmetic before it"
+            );
+        }
+    }
+}
