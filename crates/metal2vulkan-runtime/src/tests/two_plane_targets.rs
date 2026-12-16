@@ -1338,4 +1338,151 @@ mod on_device {
             drop((color0, c1, c2, c3, state, queue));
         });
     }
+
+    /// A slot-0 `RGB10A8_2P_XR10` `DestinationColor` / `Zero` / `Add` multiply drawn in a mixed
+    /// `no_inputs` pass (colour 2 is a linear `Shared`-buffer texture whose input usage is
+    /// refused via `Core::linear_inputs_refused`, forcing the bare variant on `render_pass_inputs`
+    /// devices). On ordered `render_pass_inputs` devices, the own-inputs variant computes the
+    /// multiply in the shader (`blend_enable` false) while the bare variant retains fixed-function
+    /// two-plane multiply (`blend_enable` true) and writes `(1 - s, 384/1023)`: both pipeline
+    /// creation (monolithic and GPL) and the draw must pick the bare variant's blend state so the
+    /// rendered colour words and alpha plane hold the multiplied pixels.
+    #[test]
+    fn every_device_multiplies_slot_0_two_plane_target_in_a_no_inputs_pass() {
+        use metal2vulkan::metal::ColorWriteMask;
+        let Some(groups) = library(&engine_dir().join("color_groups.ll")) else {
+            return;
+        };
+        let Some(reads) = library(&engine_dir().join("fpv_swizzled_reads.ll")) else {
+            return;
+        };
+        let function = |name| {
+            StageSource::Function(FunctionDescriptor::new(
+                groups.function(name).expect("the function"),
+            ))
+        };
+        let mut att0 = ColorAttachmentDescriptor::new(TWO);
+        att0.blending_enabled = true;
+        att0.source_rgb_blend_factor = BlendFactor::DestinationColor;
+        att0.source_alpha_blend_factor = BlendFactor::DestinationColor;
+        att0.destination_rgb_blend_factor = BlendFactor::Zero;
+        att0.destination_alpha_blend_factor = BlendFactor::Zero;
+        let mut att2 = ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm);
+        att2.write_mask = ColorWriteMask::NONE;
+
+        let mut d = RenderPipelineDescriptor::new(function("cg_cover"));
+        d.fragment = Some(function("cg_five"));
+        d.color_attachments[0] = Some(att0);
+        d.color_attachments[1] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA32Float));
+        d.color_attachments[2] = Some(att2);
+
+        let cleared = codes(CLEAR.map(|v| through_half(v as f32)));
+        each_device(Label::TwoPlaneMultiplyNoInputs, |name, _, device| {
+            let core = device.core();
+            (core.linear_inputs_refused).store(true, std::sync::atomic::Ordering::Relaxed);
+            let state = state(name, &device, &d);
+            if core.render_pass_inputs && core.raster_order {
+                assert_eq!(
+                    state.blend_enabled(true, 0),
+                    Some(false),
+                    "{name}: own-inputs slot-0 two-plane multiply uses shader blending"
+                );
+                assert_eq!(
+                    state.blend_enabled(false, 0),
+                    Some(true),
+                    "{name}: bare slot-0 two-plane multiply must retain fixed-function blending"
+                );
+            }
+
+            let _textures = (device.grant_indices(IndexClass::Texture, 1, 2))
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let target0 = target(&device, 1);
+            let source = texture(
+                &device,
+                PixelFormat::RGBA32Float,
+                TextureUsage::RENDER_TARGET,
+            );
+            let answer = (device.minimum_linear_texture_alignment(PixelFormat::RGBA8Unorm))
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let pitch = (u64::from(SIDE) * 4).next_multiple_of(answer.max(1));
+            let (at, bytes) = (65_536, u64::from(SIDE) * pitch + 65_536);
+            let block = (device.take_block(MemoryClass::Shared, at + bytes))
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let buffer = (device.new_buffer(block.id, at, bytes, None))
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let mut t =
+                TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, SIDE, SIDE);
+            t.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
+            t.storage_mode = StorageMode::Shared;
+            let other = (buffer.new_texture(&t, Some(2), 0, pitch))
+                .unwrap_or_else(|e| panic!("{name}: colour 2: {e}"));
+            let mixed = core.render_pass_inputs && target0.takes_input() && !other.takes_input();
+
+            let queue = device.new_command_queue(4).expect("a queue");
+            let colors = [Some(&target0), Some(&source), Some(&other)];
+            let clear_cb = queue.command_buffer().expect("a command buffer");
+            let encoder = (clear_cb.render_command_encoder(&pass(&colors, Some(CLEAR))))
+                .unwrap_or_else(|e| panic!("{name}: clear: {e}"));
+            encoder.end_encoding();
+            run(name, &clear_cb);
+            drop(clear_cb);
+
+            let counters = device.counters();
+            let before = counters.metrics();
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut encoder = (command_buffer.render_command_encoder(&pass(&colors, None)))
+                .unwrap_or_else(|e| panic!("{name}: draw pass: {e}"));
+            let draw = |r: Result<(), crate::Error>| r.unwrap_or_else(|e| panic!("{name}: {e}"));
+            draw(encoder.set_render_pipeline_state(&state));
+            draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+            encoder.end_encoding();
+            run(name, &command_buffer);
+
+            let after = counters.metrics();
+            if mixed {
+                assert_eq!(
+                    after.attachment_in_place_reads - before.attachment_in_place_reads,
+                    0,
+                    "{name}: mixed no-inputs pass must draw the bare fixed-function multiply"
+                );
+                assert_eq!(
+                    after.attachment_loop_reads - before.attachment_loop_reads,
+                    0,
+                    "{name}: bare fixed-function multiply must not read through the feedback loop"
+                );
+            }
+
+            let tints: Vec<[f32; 4]> = (read(&source, 16).as_chunks::<16>().0.iter())
+                .map(|t| {
+                    let f = |c: usize| f32::from_le_bytes(t[4 * c..4 * c + 4].try_into().unwrap());
+                    [f(3), f(0), f(1), f(2)]
+                })
+                .collect();
+            let words = read(&target0, 4);
+            let plane = plane_bytes(name, &device, &reads, &target0);
+            for (i, t) in tints.iter().enumerate() {
+                let (color, top) = word(&words, i);
+                assert_eq!(top, 0, "{name}: target 0 texel {i}: the draw's top bits");
+                let got = (color, u32::from(plane[i]));
+                let rgb = cleared.0.map(|v| (v as f32 - 384.0) / 510.0);
+                let [r, g, b, a] = (*t).map(through_half);
+                let want = codes([
+                    r * rgb[0],
+                    g * rgb[1],
+                    b * rgb[2],
+                    a * cleared.1 as f32 / 255.0,
+                ]);
+                assert!(
+                    near(got, want),
+                    "{name}: target 0 texel {i}: {got:?}, Metal's {want:?}, of {t:?}"
+                );
+            }
+            println!(
+                "two_plane_multiply_no_inputs: {name}: render_pass_inputs={} raster_order={} \
+                 mixed={} both planes exact",
+                core.render_pass_inputs, core.raster_order, mixed
+            );
+            drop((state, command_buffer, queue, target0, source, other, buffer, block));
+        });
+    }
 }

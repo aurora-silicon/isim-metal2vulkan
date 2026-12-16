@@ -127,7 +127,8 @@ use metal2vulkan::metal::{
     BindingAccess, PrimitiveTopologyClass, TessellationControlPointIndexType, TextureUsage,
 };
 use metal2vulkan::pipeline::{
-    specialize, Axis, BufferKind, CombinedSampler, DescriptorSetLayout, MeshPipelineDescriptor,
+    specialize, Axis, BufferKind, CombinedSampler, DescriptorSetLayout, GraphicsState,
+    MeshPipelineDescriptor,
     NumberedSampler, PrecisionNote, PushField, PushLoc, RenderPipeline, RenderPipelineDescriptor,
     RenderPipelineKeys, RuntimeFact, SamplerRef, SlotClass, SlotInterface, SlotRef, SpecKey, Stage,
     StageEntries, StageSource, VertexStride,
@@ -178,6 +179,16 @@ impl RenderPipelineState {
                 (f.library()).map_or(f.bitcode().len(), |library| library.bytes().len())
             })
         })
+    }
+
+    /// For the tests: whether the colour blend state for `color` of the own-inputs form
+    /// (`inputs` true) or the no-inputs form (`inputs` false) enables Vulkan blending.
+    pub(crate) fn blend_enabled(&self, inputs: bool, color: usize) -> Option<bool> {
+        self.inner
+            .compiled
+            .blends_of(inputs)
+            .get(color)
+            .map(|state| state.blend_enable == vk::TRUE)
     }
 }
 
@@ -920,6 +931,9 @@ struct Bare {
     /// The second translation's stage modules, and its words twin's where the content has one
     /// (empty where it has none); `None` where the content's own modules serve.
     modules: Option<(Vec<Module>, Vec<Module>)>,
+    /// The second translation's colour blend attachment states; `None` where the content's own
+    /// fixed-function blend states serve (`Fixed::blends`).
+    blends: Option<Vec<vk::PipelineColorBlendAttachmentState>>,
     cells: Cells,
     /// The words twin's `VkPipeline`s of this form, where the content has a words twin.
     word_cells: Cells,
@@ -2199,6 +2213,30 @@ impl Fixed {
         }
     }
 
+    /// The Vulkan colour blend attachment states of `graphics`.
+    fn blends(graphics: &GraphicsState) -> Vec<vk::PipelineColorBlendAttachmentState> {
+        let factor =
+            |factor: metal2vulkan::vk::BlendFactor| vk::BlendFactor::from_raw(factor.as_raw());
+        let op = |op: metal2vulkan::vk::BlendOp| vk::BlendOp::from_raw(op.as_raw());
+        (graphics.color_blend_attachments().into_iter())
+            .map(|(mask, blend)| {
+                let state = vk::PipelineColorBlendAttachmentState::default()
+                    .color_write_mask(vk::ColorComponentFlags::from_raw(mask.as_raw()));
+                match blend {
+                    Some(blend) => state
+                        .blend_enable(true)
+                        .src_color_blend_factor(factor(blend.src_color))
+                        .dst_color_blend_factor(factor(blend.dst_color))
+                        .color_blend_op(op(blend.color_op))
+                        .src_alpha_blend_factor(factor(blend.src_alpha))
+                        .dst_alpha_blend_factor(factor(blend.dst_alpha))
+                        .alpha_blend_op(op(blend.alpha_op)),
+                    None => state,
+                }
+            })
+            .collect()
+    }
+
     /// The fixed-function state the translator states for `pipeline`.
     fn of(pipeline: &RenderPipeline) -> Fixed {
         let g = &pipeline.graphics;
@@ -2229,26 +2267,7 @@ impl Fixed {
                 offset: attribute.offset,
             })
             .collect();
-        let factor =
-            |factor: metal2vulkan::vk::BlendFactor| vk::BlendFactor::from_raw(factor.as_raw());
-        let op = |op: metal2vulkan::vk::BlendOp| vk::BlendOp::from_raw(op.as_raw());
-        let blends = (g.color_blend_attachments().into_iter())
-            .map(|(mask, blend)| {
-                let state = vk::PipelineColorBlendAttachmentState::default()
-                    .color_write_mask(vk::ColorComponentFlags::from_raw(mask.as_raw()));
-                match blend {
-                    Some(blend) => state
-                        .blend_enable(true)
-                        .src_color_blend_factor(factor(blend.src_color))
-                        .dst_color_blend_factor(factor(blend.dst_color))
-                        .color_blend_op(op(blend.color_op))
-                        .src_alpha_blend_factor(factor(blend.src_alpha))
-                        .dst_alpha_blend_factor(factor(blend.dst_alpha))
-                        .alpha_blend_op(op(blend.alpha_op)),
-                    None => state,
-                }
-            })
-            .collect();
+        let blends = Fixed::blends(g);
         let colors = (g.color_attachments.iter())
             .map(|attachment| {
                 attachment
@@ -2781,20 +2800,24 @@ impl RenderCompiled {
                     None
                 }
                 (inputs_used, bare_pipe) => {
-                    let modules = match (inputs_used, bare_pipe) {
-                        (false, _) => None,
-                        (true, Some(bare_pipe)) => Some(Bare::modules(
-                            core,
-                            bare_pipe,
-                            &draws,
-                            (window, twin),
-                            &content,
-                        )?),
+                    let (modules, blends) = match (inputs_used, bare_pipe) {
+                        (false, _) => (None, None),
+                        (true, Some(bare_pipe)) => (
+                            Some(Bare::modules(
+                                core,
+                                bare_pipe,
+                                &draws,
+                                (window, twin),
+                                &content,
+                            )?),
+                            Some(Fixed::blends(&bare_pipe.graphics)),
+                        ),
                         (true, None) => unreachable!(),
                     };
                     Some(Box::new(Bare {
                         pass: bare_pass,
                         modules,
+                        blends,
                         cells: Cells::default(),
                         word_cells: Cells::default(),
                     }))
@@ -3031,6 +3054,16 @@ impl RenderCompiled {
                 None => own,
             },
             _ => own,
+        }
+    }
+
+    /// The colour blend attachment states of the own inputs form where `inputs`, else of the no
+    /// inputs form ([`Bare::blends`], falling back to [`Fixed::blends`] where the bare form
+    /// shares the own inputs form's blend state).
+    fn blends_of(&self, inputs: bool) -> &[vk::PipelineColorBlendAttachmentState] {
+        match (&self.bare, inputs) {
+            (Some(bare), false) => bare.blends.as_deref().unwrap_or(&self.fixed.blends),
+            _ => &self.fixed.blends,
         }
     }
 
@@ -3549,7 +3582,8 @@ impl RenderCompiled {
             multisample = multisample.push_next(&mut locations);
         }
         let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default();
-        let mut blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&fixed.blends);
+        let mut blend =
+            vk::PipelineColorBlendStateCreateInfo::default().attachments(self.blends_of(inputs));
         if let Some(op) = fixed.logic_op {
             blend = blend.logic_op_enable(true).logic_op(op);
         }
