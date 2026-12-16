@@ -331,6 +331,107 @@ pub(crate) mod on_device {
         }
     }
 
+    /// An ordinary draw in one scissor must not force a full restart in another. Neither
+    /// a second ordinary draw nor a disjoint fetch can erase the first draw's hazard.
+    #[test]
+    fn split_fetch_checks_all_intervening_scissors() {
+        use crate::ScissorRect;
+        let format = PixelFormat::RGBA32Uint;
+        let (Some(fetch), Some(seed)) = (
+            fetching("exf_fetch_count", "exf_fetch_count", format),
+            fetching("mli_memoryless_step", "mli_count_seed", format),
+        ) else {
+            return;
+        };
+        each_device(Label::FetchScissors, |name, _, device| {
+            if !device.core().render_pass_inputs || device.core().raster_order {
+                return;
+            }
+            device.grant_indices(IndexClass::Texture, 4096, 1).unwrap();
+            let color = readable(&device, format, 1, 4096);
+            if !color.takes_input() {
+                return;
+            }
+            let fetch = state(name, &device, &fetch);
+            let seed = state(name, &device, &seed);
+            let mut buffers = Buffers::new(&device);
+            let whole = [-1.0, -1.0, 3.0, -1.0, -1.0, 3.0];
+            let xyz = buffers.of(&device, &floats(&whole.repeat(2)));
+            let colors = buffers.of(&device, &floats(&[0.0; 24]));
+            let indices = buffers.of(&device, &[0, 0, 1, 0, 2, 0, 0, 0, 1, 0, 2, 0]);
+            let queue = device.new_command_queue(4).unwrap();
+            let mut pass = RenderPassDescriptor::default();
+            let target = &mut pass.color_attachments[0];
+            target.texture = Some(color.clone());
+            target.load_action = LoadAction::Clear;
+            target.clear_color = ClearColor {
+                red: 0.0,
+                green: 0.0,
+                blue: 0.0,
+                alpha: 0.0,
+            };
+            let counters = device.counters();
+            // Finish with either another split or a single triangle recorded whole.
+            for (indexed, last) in [(false, 6), (true, 6), (false, 3), (true, 3)] {
+                let before = counters.metrics();
+                let command = queue.command_buffer().unwrap();
+                let mut encoder = command.render_command_encoder(&pass).unwrap();
+                encoder.set_vertex_buffer(Some(&xyz), 0, 0).unwrap();
+                encoder.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
+                // The first split orders the load. Columns 6–7 are clear of both writes,
+                // but column 1 overlaps the first even after the second split.
+                for (pipeline, x, width, n) in [
+                    (&fetch, 0, 8, 6),
+                    (&seed, 0, 2, 3),
+                    (&seed, 4, 2, 3),
+                    (&fetch, 6, 2, 6),
+                    (&fetch, 1, 2, last),
+                ] {
+                    encoder.set_scissor_rect(ScissorRect {
+                        x,
+                        y: 0,
+                        width,
+                        height: u64::from(SIDE),
+                    });
+                    encoder.set_render_pipeline_state(pipeline).unwrap();
+                    if indexed {
+                        let index = IndexBuffer {
+                            buffer: &indices,
+                            offset: 0,
+                            index_type: IndexType::UInt16,
+                        };
+                        encoder
+                            .draw_indexed_primitives(PrimitiveType::Triangle, n, index, 1, 0, 0)
+                            .unwrap();
+                    } else {
+                        encoder
+                            .draw_primitives(PrimitiveType::Triangle, 0, n, 1, 0)
+                            .unwrap();
+                    }
+                }
+                encoder.end_encoding();
+                run(name, &command);
+                let after = counters.metrics();
+                assert_eq!(
+                    after.fetch_restarts_skipped - before.fetch_restarts_skipped,
+                    1
+                );
+                assert_eq!(after.rendering_interrupts - before.rendering_interrupts, 2);
+                // One triangle maps n to 3n + 1 in each lane, two to 9n + 4.
+                let (one, four) = if last == 6 { (13, 40) } else { (4, 13) };
+                let row: Vec<_> = [1u32, one, four, 4, 1, 1, 40, 40]
+                    .into_iter()
+                    .flat_map(|n| (1..=4).flat_map(move |k| (n * k).to_le_bytes()))
+                    .collect();
+                assert_eq!(
+                    read(&color, 16),
+                    row.repeat(SIDE as usize),
+                    "{name}: indexed={indexed}, last={last}"
+                );
+            }
+        });
+    }
+
     #[test]
     fn overlapping_fetches_in_one_draw_see_both_writes_in_place() {
         let Some(d) = fetching(
@@ -567,8 +668,8 @@ define <4 x i32> @strip_plain(i32 %instance) memory(none) {
     /// A four-vertex strip over the whole target, `instances` of it from a base instance other
     /// than 0, as Core Animation draws a path's coverage, whose fragments write
     /// `count * 3 + [[instance_id]]`: every texel holds that of each instance in Metal's order
-    /// only where each was drawn whole, under its own `[[instance_id]]` and after the one before
-    /// it. The second draw, indexed, needs no restart after the first.
+    /// only where both triangles use their instance's own `[[instance_id]]` and follow the
+    /// preceding instance. The second draw, indexed, needs no restart after the first.
     #[test]
     fn instances_of_a_fetching_strip_draw_in_order_under_their_own_ids() {
         let Some(library) = strips() else { return };
@@ -630,8 +731,13 @@ define <4 x i32> @strip_plain(i32 %instance) memory(none) {
             let after = device.counters().metrics();
             assert_eq!(
                 after.attachment_in_place_reads - before.attachment_in_place_reads,
-                5,
-                "{name}: one input read per instance"
+                5 * 2,
+                "{name}: one input read per triangle of each instance"
+            );
+            assert_eq!(
+                after.rendering_interrupts - before.rendering_interrupts,
+                1,
+                "{name}: only the first split restarts"
             );
             assert_eq!(
                 after.fetch_restarts_skipped - before.fetch_restarts_skipped,
@@ -651,7 +757,7 @@ define <4 x i32> @strip_plain(i32 %instance) memory(none) {
         });
     }
 
-    /// Fetching strips of one instance, which are recorded whole, as Core Animation blits a path's
+    /// Single-triangle strips, which are recorded whole, as Core Animation blits a path's
     /// coverage where its clip leaves one: after an ordinary draw over the same pixels one
     /// restarts the rendering, as a split draw does, and reads what that draw wrote. One after
     /// another fetching draw, or first in its pass, restarts nothing, and a draw of no vertices or
@@ -686,7 +792,7 @@ define <4 x i32> @strip_plain(i32 %instance) memory(none) {
             let queue = device.new_command_queue(4).expect("a queue");
             // Each pass's draws, whether each fetches, its vertices and instances and its base
             // instance, and the pass's restarts.
-            let (one, no_vertices, no_instances) = ([4, 1], [0, 1], [4, 0]);
+            let (one, no_vertices, no_instances) = ([3, 1], [0, 1], [3, 0]);
             for (draws, restarts) in [
                 (&[(true, one, 5), (true, one, 6)][..], 0),
                 (&[(false, one, 3), (true, one, 5), (true, one, 6)], 1),
@@ -734,6 +840,19 @@ define <4 x i32> @strip_plain(i32 %instance) memory(none) {
                 let mut encoder = command
                     .render_command_encoder(&pass)
                     .expect("a render encoder");
+                // A four-vertex strip would split. Scale the first triangle to cover
+                // the entire target while keeping each draw whole.
+                let side = f64::from(SIDE);
+                encoder
+                    .set_viewport(crate::Viewport {
+                        origin_x: 0.0,
+                        origin_y: -side,
+                        width: 2.0 * side,
+                        height: 2.0 * side,
+                        znear: 0.0,
+                        zfar: 1.0,
+                    })
+                    .unwrap();
                 for &(fetches, [vertices, instances], base) in draws {
                     encoder
                         .set_render_pipeline_state(if fetches { &fetch } else { &plain })

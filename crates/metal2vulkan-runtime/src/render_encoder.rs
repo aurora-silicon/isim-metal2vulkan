@@ -1093,14 +1093,11 @@ pub struct RenderCommandEncoder {
     /// that it has no rasterization-order flag (`crate::render`): with the feature, it is their
     /// writes alone that a later draw's read in place needs the barrier for.
     in_place_unflagged: bool,
-    /// The last draw recorded in the current rendering instance was a piece, an instance or a
-    /// triangle, of a framebuffer-fetch draw split into them (`separate_fetches`), with no other
-    /// draw since: the next such draw orders its reads after it by the in-pass barrier, as each
-    /// of its own pieces does, and needs no restart ([`Self::order_fetch_split`]).
-    fetch_split_tail: bool,
-    /// The last draw recorded in the current rendering instance fetched in place, whole or a
-    /// piece of a split draw: a framebuffer-fetch draw recorded whole orders its reads after it
-    /// by the in-pass barrier. After any other draw it restarts ([`Self::order_fetch_split`]).
+    /// Scissor cells an ordinary draw may have written since the last split restart.
+    /// Until the first split, every cell requires a restart.
+    fetch_hazards: u32,
+    /// A whole fetch can follow the last fetch using just the in-pass barrier.
+    /// A disjoint split leaves earlier ordinary writes pending for a whole fetch.
     fetch_tail: bool,
     /// A draw was recorded in the current rendering instance: since the pass began, or since the
     /// last interrupt began it again.
@@ -1227,7 +1224,7 @@ impl CommandBuffer {
                     pixel_owed: false,
                     in_place_first_pending: true,
                     in_place_unflagged: false,
-                    fetch_split_tail: false,
+                    fetch_hazards: FETCH_RESTART,
                     fetch_tail: false,
                     drew_here: false,
                     inputs: None,
@@ -3344,19 +3341,15 @@ impl RenderCommandEncoder {
     /// Restart before splitting a framebuffer-fetch draw. `ordered` clears `drew`, so first
     /// mark pending writes stale in case a fetched attachment uses a shadow.
     ///
-    /// No restart where the draw before this one, in this rendering instance, was itself a
-    /// split framebuffer-fetch draw (`tail`): the in-pass barrier, which orders each split
-    /// instance's or triangle's reads after the one before it, orders this draw's first the same
-    /// way. Each restart stores and loads every attachment over the whole render area, a tiler's
-    /// costliest step, and Core Animation's material and blur layers draw one such draw after
-    /// another (`Metrics::fetch_restarts_skipped` counts the restarts so left out). The first
-    /// split of a rendering instance still orders the load.
+    /// The in-pass barrier orders each split piece after earlier pieces. An intervening
+    /// ordinary draw needs a restart if it may have written a pixel this fetch reads.
+    /// Keep the union of those writes across disjoint splits.
     ///
     /// A framebuffer-fetch draw with nothing to split restarts too where an ordinary draw came
     /// before it in this rendering instance: on Adreno 750 the in-pass barrier alone does not
     /// always show its reads what that draw wrote. Core Animation blits a path's coverage in as
     /// many instances as its clip leaves, and where that is one the path went missing.
-    fn order_fetch_split(&mut self, tail: bool) -> Result<(), Error> {
+    fn order_fetch_split(&mut self, hazards: u32) -> Result<u32, Error> {
         // The first split immediately calls `ordered()`, which interrupts rendering; open inline
         // rather than allocating a deferred secondary only to flush it.
         if !self.begun {
@@ -3367,14 +3360,23 @@ impl RenderCommandEncoder {
         if self.drew {
             self.shadowed.iter_mut().for_each(Shadowed::barrier);
         }
-        if tail && self.drew_here {
+        if self.drew_here
+            && hazards != FETCH_RESTART
+            && (hazards == 0 || (!self.owed && !self.wrote && hazards & self.scissor_cells() == 0))
+        {
             self.pixel_owed = true;
             if let Some(building) = self.building.as_mut() {
                 building.count(Metric::FetchRestartsSkipped);
             }
-            return Ok(());
+            return Ok(hazards);
         }
-        self.ordered()
+        self.ordered()?;
+        Ok(0)
+    }
+
+    /// A conservative mask of cells covered by any of the draw's scissors.
+    fn scissor_cells(&self) -> u32 {
+        scissor_cells(self.pass.area, self.drawn_over(self.viewport_count))
     }
 
     /// The pass writes memory outside its draws, a copy of a texture over a buffer or of a
@@ -4414,13 +4416,24 @@ impl RenderCommandEncoder {
     /// and the base instance) where the call is direct.
     fn draw(
         &mut self,
-        (topology, restart): (vk::PrimitiveTopology, bool),
+        primitives: (vk::PrimitiveTopology, bool),
         call: Call<'_>,
         instances: Option<[u32; 2]>,
     ) -> Result<(), Error> {
-        // Whether the draw before this one was a split framebuffer-fetch draw; any draw
-        // ends that, and a split one sets it again once its pieces are recorded.
-        let fetch_split_tail = std::mem::take(&mut self.fetch_split_tail);
+        self.draw_part(primitives, call, instances, false)
+    }
+
+    // Pieces of a split share the outer draw's restart decision. Only a standalone
+    // whole fetch needs its own check for earlier ordinary writes.
+    fn draw_part(
+        &mut self,
+        (topology, restart): (vk::PrimitiveTopology, bool),
+        call: Call<'_>,
+        instances: Option<[u32; 2]>,
+        split_piece: bool,
+    ) -> Result<(), Error> {
+        // Any unsupported, failed or interrupted draw conservatively ends the split run.
+        let fetch_hazards = std::mem::replace(&mut self.fetch_hazards, FETCH_RESTART);
         let Some(state) = &self.pipeline else {
             return Err(Error::Refused(Refusal::NoPipeline));
         };
@@ -4614,7 +4627,7 @@ impl RenderCommandEncoder {
             _ => None,
         });
         if let Some([count, base]) = instances.filter(|_| split_instances || pieces.is_some()) {
-            self.order_fetch_split(fetch_split_tail)?;
+            let kept = self.order_fetch_split(fetch_hazards)?;
             let saved = self.winding;
             let (n, step, width) = pieces.unwrap_or((1, 0, 0));
             for instance in 0..count {
@@ -4651,14 +4664,20 @@ impl RenderCommandEncoder {
                             Winding::CounterClockwise => Winding::Clockwise,
                         });
                     }
-                    let result = self.draw((topology, restart), piece, Some([1, base + instance]));
+                    let result = self.draw_part(
+                        (topology, restart),
+                        piece,
+                        Some([1, base + instance]),
+                        true,
+                    );
                     if self.winding != saved {
                         self.set_front_facing_winding(saved);
                     }
                     result?;
                 }
             }
-            self.fetch_split_tail = true;
+            self.fetch_hazards = kept;
+            self.fetch_tail = kept == 0;
             return Ok(());
         }
         let count = match call {
@@ -4674,8 +4693,8 @@ impl RenderCommandEncoder {
         let empty = count == Some(0) || instance_count == 0;
         // A fetching draw recorded whole reads what an ordinary draw before it wrote only after a
         // restart, as a split one does.
-        if separate_fetches && !empty && self.drew_here && !self.fetch_tail {
-            self.order_fetch_split(false)?;
+        if separate_fetches && !split_piece && !empty && self.drew_here && !self.fetch_tail {
+            self.order_fetch_split(FETCH_RESTART)?;
         }
         let Some(state) = &self.pipeline else {
             return Err(Error::Refused(Refusal::NoPipeline));
@@ -4903,6 +4922,19 @@ impl RenderCommandEncoder {
         let pipeline = compiled.pipeline(topology, self.raster, words, own_inputs)?;
         let discards = compiled.discards();
         let writes_memory = draws.writes_memory;
+        // Only extend the split run past ordinary colour draws. Other draws (including
+        // executions, storage writes and shadow fetches) keep the old restart rule.
+        let track_ordinary = fetch_hazards != FETCH_RESTART
+            && !writes_memory
+            && draws.fetched.is_empty()
+            && draws.in_place_colors.is_empty()
+            && draws.planes_fetched.is_empty()
+            && matches!(call, Call::Direct { .. } | Call::Indexed { .. })
+            && self.pixel_regions()
+            && self.pass.depth.is_none()
+            && self.pass.stencil.is_none()
+            && !self.results.open()
+            && !self.facts.attachments;
         let reaches_unbound = draws.reaches_unbound;
         let strides = draws.strides;
         let planes = draws.planes;
@@ -5029,6 +5061,9 @@ impl RenderCommandEncoder {
                 }
             }
         }
+        // Any interruption before the draw starts a new rendering. Its first split
+        // always has to order the load, even if no earlier scissor overlaps it.
+        let ordinary = track_ordinary && self.drew_here && !self.wrote && !self.owed;
         // A draw that may read beyond its slots while a read declaration covers an attachment the
         // pass holds out of its home layout, the draw's own moves included: such a read names the
         // texture's own element, whose layout is the home one
@@ -5103,7 +5138,7 @@ impl RenderCommandEncoder {
         // A pipeline that reads no input attachment takes no rasterization-order flag
         // (`crate::render`); a later read of what it wrote pays the in-pass barrier.
         self.in_place_unflagged |= own_inputs && !inputs;
-        self.fetch_tail = separate_fetches;
+        self.fetch_tail = separate_fetches && !split_piece;
         let (bind, first) =
             building.bind_graphics(&self.core, pipeline, (strides, self.core.feedback_loop));
         // Set 2 before the first draw of the command buffer whose pipeline reads it.
@@ -5548,6 +5583,9 @@ impl RenderCommandEncoder {
         }
         if self.facts.levels {
             building.count(Metric::LevelFieldCommands);
+        }
+        if ordinary {
+            self.fetch_hazards = fetch_hazards | self.scissor_cells();
         }
         Ok(())
     }
@@ -6675,7 +6713,7 @@ impl RenderCommandEncoder {
         self.wrote = false;
         self.in_place_first_pending = true;
         self.in_place_unflagged = false;
-        (self.drew_here, self.fetch_split_tail, self.fetch_tail) = (false, false, false);
+        (self.drew_here, self.fetch_hazards, self.fetch_tail) = (false, FETCH_RESTART, false);
         self.inputs_bound = false;
         self.dirty = ALL;
         self.topology = None;
@@ -6764,7 +6802,7 @@ impl RenderCommandEncoder {
         self.wrote = false;
         self.in_place_first_pending = true;
         self.in_place_unflagged = false;
-        (self.drew_here, self.fetch_split_tail, self.fetch_tail) = (false, false, false);
+        (self.drew_here, self.fetch_hazards, self.fetch_tail) = (false, FETCH_RESTART, false);
         recorded
     }
 
@@ -7744,6 +7782,24 @@ pub(crate) fn vk_viewport(v: &Viewport) -> vk::Viewport {
     }
 }
 
+/// The run has not started, or a draw for which the mask does not suffice ended it.
+/// A completely covered mask is equivalent: conservatively restart in either case.
+const FETCH_RESTART: u32 = u32::MAX;
+
+/// Cover a half-open pixel rectangle on a 4 by 8 grid. A shared cell may be a
+/// false positive, but any shared pixel must map to the same cell in both masks.
+fn scissor_cells([width, height]: [u32; 2], [x, y]: [[u32; 2]; 2]) -> u32 {
+    if x[0] >= x[1] || y[0] >= y[1] {
+        return 0;
+    }
+    let w = width.div_ceil(4);
+    let h = height.div_ceil(8);
+    let first = x[0] / w;
+    let last = (x[1] - 1) / w;
+    let row = ((2u32 << last) - 1) & (u32::MAX << first);
+    (y[0] / h..=(y[1] - 1) / h).fold(0, |mask, r| mask | (row << (4 * r)))
+}
+
 /// The Vulkan rectangle of the pixels `[x, y]`, per axis `[first, end)`, which lie in Metal's
 /// render area and so fit an `i32`.
 fn rect([x, y]: [[u32; 2]; 2]) -> vk::Rect2D {
@@ -7780,4 +7836,32 @@ pub(crate) fn viewport_pixels(v: &Viewport, extent: [u32; 2]) -> [[u32; 2]; 2] {
         axis(v.origin_x, v.width, extent[0]),
         axis(v.origin_y, v.height, extent[1]),
     ]
+}
+
+#[cfg(test)]
+mod scissor_tests {
+    use super::scissor_cells;
+
+    #[test]
+    fn a_scissor_covers_the_cells_of_all_its_pixels() {
+        for area @ [w, h] in [[1, 1], [3, 5], [8, 8], [9, 17]] {
+            for x in 0..=w {
+                for y in 0..=h {
+                    for right in x..=w {
+                        for bottom in y..=h {
+                            let mut pixels = 0;
+                            for px in x..right {
+                                for py in y..bottom {
+                                    let cell = scissor_cells(area, [[px, px + 1], [py, py + 1]]);
+                                    assert_eq!(cell.count_ones(), 1);
+                                    pixels |= cell;
+                                }
+                            }
+                            assert_eq!(scissor_cells(area, [[x, right], [y, bottom]]), pixels);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
