@@ -462,6 +462,9 @@ pub(crate) struct Draws {
     /// Whether a draw must be at base instance 0: a binding has a divisor other than 1 and the
     /// device does not report `supportsNonZeroFirstInstance` (VUID-vkCmdDraw-pNext-09461).
     pub(crate) first_instance_zero: bool,
+    /// Whether a binding steps by other than one instance (a divisor other than 1): its
+    /// attribute's index counts from the draw's base instance.
+    pub(crate) divided: bool,
     /// Whether the vertex function is post-tessellation: the content draws patches alone, through
     /// its patch-class `VkPipeline`, and reads the encoder's tessellation factor buffer.
     pub(crate) patches: bool,
@@ -1988,6 +1991,7 @@ fn draws(
         offsets,
         blocks,
         first_instance_zero: divided && !nonzero_first_instance,
+        divided,
         patches: pipeline.graphics.tessellation.is_some(),
         control_point_index_type: (pipeline.graphics.tessellation.as_ref())
             .map_or(TessellationControlPointIndexType::None, |t| {

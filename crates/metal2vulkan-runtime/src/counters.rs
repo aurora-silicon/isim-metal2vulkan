@@ -4930,10 +4930,10 @@ pub struct Metrics {
     /// moves of attachments to the feedback layout or of heap textures, and an execution's count
     /// kernel. No Metal counterpart: a Metal render encoder is one pass.
     pub rendering_interrupts: u64,
-    /// Restarts before a framebuffer-fetch draw split one triangle at a time (on a device without
-    /// rasterization order) that the encoder did not make, its rendering instance having drawn
-    /// nothing yet or its last draw being such a split draw (`crate::render_encoder`). No Metal
-    /// counterpart.
+    /// Restarts before a framebuffer-fetch draw split one instance or triangle at a time (on a
+    /// device without rasterization order) that the encoder did not make, its rendering instance
+    /// having drawn nothing yet or its last draw being such a split draw
+    /// (`crate::render_encoder`). No Metal counterpart.
     pub fetch_restarts_skipped: u64,
     /// Mesh draws refused because an object or mesh threadgroup was within Metal's maximum for its
     /// stage and past the state's on this device, which the stage's Vulkan limits hold

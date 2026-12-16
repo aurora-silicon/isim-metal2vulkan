@@ -495,6 +495,8 @@ labels! {
     FetchModifierPlane = "fetch_modifier_plane",
     FetchOrdered = "fetch_ordered",
     FetchOverlapping = "overlapping_fetch",
+    FetchOverlappingInstances = "overlapping_instances_fetch",
+    FetchInstancedStrip = "instanced_strip_fetch",
     FetchMixed = "mixed_fetch",
     FetchOver = "fetch_over",
     FetchRenderTarget = "fetch_render_target",

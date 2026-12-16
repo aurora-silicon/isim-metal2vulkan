@@ -1086,10 +1086,10 @@ pub struct RenderCommandEncoder {
     /// that it has no rasterization-order flag (`crate::render`): with the feature, it is their
     /// writes alone that a later draw's read in place needs the barrier for.
     in_place_unflagged: bool,
-    /// The last draw recorded in the current rendering instance was a triangle of a
-    /// framebuffer-fetch draw split one triangle at a time (`separate_fetch_triangles`), with no
-    /// other draw since: the next such draw orders its reads after it by the in-pass barrier, as
-    /// each of its own triangles does, and needs no restart ([`Self::order_fetch_split`]).
+    /// The last draw recorded in the current rendering instance was a piece, an instance or a
+    /// triangle, of a framebuffer-fetch draw split into them (`separate_fetches`), with no other
+    /// draw since: the next such draw orders its reads after it by the in-pass barrier, as each
+    /// of its own pieces does, and needs no restart ([`Self::order_fetch_split`]).
     fetch_split_tail: bool,
     /// A draw was recorded in the current rendering instance: since the pass began, or since the
     /// last interrupt began it again.
@@ -3313,8 +3313,8 @@ impl RenderCommandEncoder {
     ///
     /// No restart where the draw before this one, in this rendering instance, was itself a
     /// split framebuffer-fetch draw (`tail`): the in-pass barrier, which orders each split
-    /// triangle's reads after the one before it, orders this draw's first triangle the same way.
-    /// Each restart stores and loads every attachment over the whole render area, a tiler's
+    /// instance's or triangle's reads after the one before it, orders this draw's first the same
+    /// way. Each restart stores and loads every attachment over the whole render area, a tiler's
     /// costliest step, and Core Animation's material and blur layers draw one such draw after
     /// another (`Metrics::fetch_restarts_skipped` counts the restarts so left out). The first
     /// split of a rendering instance still orders the load.
@@ -4295,7 +4295,7 @@ impl RenderCommandEncoder {
         instances: Option<[u32; 2]>,
     ) -> Result<(), Error> {
         // Whether the draw before this one was a split framebuffer-fetch draw; any draw
-        // ends that, and a split one sets it again once its triangles are recorded.
+        // ends that, and a split one sets it again once its pieces are recorded.
         let fetch_split_tail = std::mem::take(&mut self.fetch_split_tail);
         let Some(state) = &self.pipeline else {
             return Err(Error::Refused(Refusal::NoPipeline));
@@ -4407,10 +4407,11 @@ impl RenderCommandEncoder {
                 Some((buffer, reached, place, vk::IndexType::from_raw(ty.as_raw())))
             }
         };
-        // Without rasterization ordering, preserve the order of framebuffer fetches by
-        // issuing one triangle at a time so the in-pass barrier can order their reads.
-        // Restart before the list to store and reload the attachments. On Adreno 750 this
-        // avoids black edges on in-place reads, without copying attachments per triangle.
+        // Without rasterization ordering, preserve the order of framebuffer fetches, and of the
+        // blends the shader computes over them, by issuing one instance, and of a list one
+        // triangle, at a time so the in-pass barrier can order their reads.
+        // Restart before the draw to store and reload the attachments. On Adreno 750 this
+        // avoids black edges on in-place reads, without copying attachments per piece.
         // Skip draws whose shaders can observe the split or whose results prevent it.
         if self.can_upgrade_own_inputs && !draws.in_place_colors.is_empty() {
             self.ensure_own_inputs(true)?;
@@ -4420,73 +4421,93 @@ impl RenderCommandEncoder {
         };
         let compiled = &state.inner.compiled;
         let draws = &compiled.draws;
-        let separate_fetch_triangles = self.own_inputs()
+        let separate_fetches = self.own_inputs()
             && !self.core.raster_order
             && self.pass.samples == vk::SampleCountFlags::TYPE_1
             && !self.results.open()
-            && topology == vk::PrimitiveTopology::TRIANGLE_LIST
-            && !restart
-            && instances.is_some_and(|[count, _]| count == 1)
             && !draws.in_place_colors.is_empty()
             && draws.planes_fetched.is_empty()
             && !draws.patches
             && !draws.reads_primitive_id
             && !draws.writes_memory
             && draws.stencil_bit.is_none();
-        if separate_fetch_triangles {
-            match call {
+        // The instances of one draw overlap as its triangles do (Core Animation clears, fills and
+        // blits a path's coverage with instanced strips that read it in place): one instance a
+        // draw, in Metal's order. Each keeps its own `[[instance_id]]`, which counts from the base
+        // instance in Vulkan as in Metal, and its own primitives, a strip's restarts included. A
+        // function that reads the base instance, or a binding that steps by other than one
+        // instance, would see the split.
+        let split_instances = separate_fetches
+            && !draws.reads_draw_bases
+            && !draws.divided
+            && instances
+                .is_some_and(|[count, base]| count > 1 && base.checked_add(count).is_some())
+            && matches!(
+                call,
                 Call::Direct {
-                    vertex_start,
-                    vertex_count,
-                } if !draws.reads_draw_bases
-                    && vertex_count > 3
-                    && vertex_count.is_multiple_of(3)
-                    && vertex_start.checked_add(vertex_count).is_some() =>
-                {
-                    self.order_fetch_split(fetch_split_tail)?;
-                    for offset in (0..vertex_count).step_by(3) {
-                        self.draw(
-                            (topology, restart),
-                            Call::Direct {
-                                vertex_start: vertex_start + offset,
-                                vertex_count: 3,
-                            },
-                            instances,
-                        )?;
-                    }
-                    self.fetch_split_tail = true;
-                    return Ok(());
+                    vertex_count: 1..,
+                    ..
+                } | Call::Indexed {
+                    index_count: 1..,
+                    ..
                 }
-                Call::Indexed {
-                    index_count,
-                    indices,
-                    base_vertex,
-                } if index_count > 3 && index_count.is_multiple_of(3) => {
-                    let size = match indices.index_type {
-                        IndexType::UInt16 => 2,
-                        IndexType::UInt32 => 4,
-                    };
-                    self.order_fetch_split(fetch_split_tail)?;
-                    for offset in (0..index_count).step_by(3) {
-                        let indices = IndexBuffer {
-                            offset: indices.offset + u64::from(offset) * size,
-                            ..indices
-                        };
-                        self.draw(
-                            (topology, restart),
+            );
+        // The triangles of each instance recorded, where they are split too.
+        let triangles = match call {
+            _ if !separate_fetches
+                || topology != vk::PrimitiveTopology::TRIANGLE_LIST
+                || restart
+                || !(split_instances || instances.is_some_and(|[count, _]| count == 1)) =>
+            {
+                None
+            }
+            Call::Direct {
+                vertex_start,
+                vertex_count,
+            } if !draws.reads_draw_bases && vertex_start.checked_add(vertex_count).is_some() => {
+                Some(vertex_count)
+            }
+            Call::Indexed { index_count, .. } => Some(index_count),
+            _ => None,
+        }
+        .filter(|&vertices| vertices > 3 && vertices.is_multiple_of(3))
+        .map(|vertices| vertices / 3);
+        if let Some([count, base]) = instances.filter(|_| split_instances || triangles.is_some()) {
+            self.order_fetch_split(fetch_split_tail)?;
+            for instance in 0..count {
+                for triangle in 0..triangles.unwrap_or(1) {
+                    let piece = match call {
+                        Call::Direct { vertex_start, .. } if triangles.is_some() => Call::Direct {
+                            vertex_start: vertex_start + 3 * triangle,
+                            vertex_count: 3,
+                        },
+                        Call::Indexed {
+                            indices,
+                            base_vertex,
+                            ..
+                        } if triangles.is_some() => {
+                            let size = match indices.index_type {
+                                IndexType::UInt16 => 2,
+                                IndexType::UInt32 => 4,
+                            };
                             Call::Indexed {
                                 index_count: 3,
-                                indices,
+                                indices: IndexBuffer {
+                                    offset: indices.offset + u64::from(3 * triangle) * size,
+                                    ..indices
+                                },
                                 base_vertex,
-                            },
-                            instances,
-                        )?;
-                    }
-                    self.fetch_split_tail = true;
-                    return Ok(());
+                            }
+                        }
+                        whole => whole,
+                    };
+                    self.draw((topology, restart), piece, Some([1, base + instance]))?;
                 }
-                _ => {}
             }
+            // The in-pass barrier orders an instance drawn whole as it orders a triangle, so a
+            // split draw after either needs no restart.
+            self.fetch_split_tail = true;
+            return Ok(());
         }
         let index_buffer = index.map(|(buffer, ..)| buffer);
         // A function of the draw's that uses a texture slot holding a texture of `Memoryless`
