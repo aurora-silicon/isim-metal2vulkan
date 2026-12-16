@@ -9,7 +9,7 @@
       "url": "https://raw.githubusercontent.com/KhronosGroup/Vulkan-Headers/v1.4.364/registry/vk.xml",
       "sha256": "4cfe3c137f3a95c15275b1cfda0aee407dbf131de2005a3552aa41c49f895c89"
     },
-    "rule": "features reduced to the unconditional VK_VERSION_1_0..1_3 feature requirements of vk.xml; limits and properties are the base profile's minimums, but where the Vulkan 1.2 specification states another (spec_corrections); plus the m2v_required_features block: each such requirement the base profile omits (added_features); plus the m2v_unrequired_properties block: the weakest value the specification permits for each property the product reads, and the profiles layer sets, that the base profile leaves without a requirement; plus the m2v_runtime_floor block: the device extensions, features and limits metal2vulkan-runtime's floor requires (crates/metal2vulkan-runtime/src/floor.rs), each limit at the value the floor needs; its queue family, timestamp bits and memory types have no profiles-schema form; where a feature a block requires fixes or conditions a property, the specification's value for a device with the feature (feature_limits)",
+    "rule": "features reduced to the unconditional VK_VERSION_1_0..1_3 feature requirements of vk.xml; limits and properties are the base profile's minimums, but where the Vulkan 1.2 specification states another (spec_corrections); plus the m2v_required_features block: each such requirement the base profile omits (added_features); plus the m2v_unrequired_properties block: the weakest value the specification permits for each property the product reads, and the profiles layer sets, that the base profile leaves without a requirement; plus the m2v_runtime_floor block: the device extensions, features and limits metal2vulkan-runtime's floor requires (crates/metal2vulkan-runtime/src/floor.rs), each limit at the value the floor needs; its queue family, timestamp bits, memory types and time domains have no profiles-schema form; where a feature a block requires fixes or conditions a property, the specification's value for a device with the feature (feature_limits)",
     "dropped_features": [
       "VkPhysicalDeviceVulkan12Features.descriptorIndexing",
       "VkPhysicalDeviceVulkan12Features.drawIndirectCount",
@@ -29,19 +29,9 @@
     "feature_limits": [
       "VkPhysicalDeviceProperties.maxClipDistances: 0 -> 8 (shaderClipDistance)",
       "VkPhysicalDeviceProperties.maxDrawIndexedIndexValue: 16777215 -> 4294967295 (fullDrawIndexUint32)",
-      "VkPhysicalDeviceProperties.maxFragmentDualSrcAttachments: 0 -> 1 (dualSrcBlend)",
       "VkPhysicalDeviceProperties.maxInterpolationOffset: 0.0 -> 0.4375 (sampleRateShading)",
       "VkPhysicalDeviceProperties.maxSamplerAnisotropy: 1 -> 16 (samplerAnisotropy)",
-      "VkPhysicalDeviceProperties.maxTessellationControlPerPatchOutputComponents: 0 -> 120 (tessellationShader)",
-      "VkPhysicalDeviceProperties.maxTessellationControlPerVertexInputComponents: 0 -> 64 (tessellationShader)",
-      "VkPhysicalDeviceProperties.maxTessellationControlPerVertexOutputComponents: 0 -> 64 (tessellationShader)",
-      "VkPhysicalDeviceProperties.maxTessellationControlTotalOutputComponents: 0 -> 2048 (tessellationShader)",
-      "VkPhysicalDeviceProperties.maxTessellationEvaluationInputComponents: 0 -> 64 (tessellationShader)",
-      "VkPhysicalDeviceProperties.maxTessellationEvaluationOutputComponents: 0 -> 64 (tessellationShader)",
-      "VkPhysicalDeviceProperties.maxTessellationGenerationLevel: 0 -> 64 (tessellationShader)",
-      "VkPhysicalDeviceProperties.maxTessellationPatchSize: 0 -> 32 (tessellationShader)",
       "VkPhysicalDeviceProperties.minInterpolationOffset: 0.0 -> -0.5 (sampleRateShading)",
-      "VkPhysicalDeviceProperties.pointSizeRange: [1.0, 1.0] -> [1.0, 63.0] (largePoints)",
       "VkPhysicalDeviceProperties.subPixelInterpolationOffsetBits: 0 -> 4 (sampleRateShading)"
     ],
     "required_formats": {
@@ -819,14 +809,14 @@
             "maxVertexInputAttributeOffset": 2047,
             "maxVertexInputBindingStride": 2048,
             "maxVertexOutputComponents": 64,
-            "maxTessellationGenerationLevel": 64,
-            "maxTessellationPatchSize": 32,
-            "maxTessellationControlPerVertexInputComponents": 64,
-            "maxTessellationControlPerVertexOutputComponents": 64,
-            "maxTessellationControlPerPatchOutputComponents": 120,
-            "maxTessellationControlTotalOutputComponents": 2048,
-            "maxTessellationEvaluationInputComponents": 64,
-            "maxTessellationEvaluationOutputComponents": 64,
+            "maxTessellationGenerationLevel": 0,
+            "maxTessellationPatchSize": 0,
+            "maxTessellationControlPerVertexInputComponents": 0,
+            "maxTessellationControlPerVertexOutputComponents": 0,
+            "maxTessellationControlPerPatchOutputComponents": 0,
+            "maxTessellationControlTotalOutputComponents": 0,
+            "maxTessellationEvaluationInputComponents": 0,
+            "maxTessellationEvaluationOutputComponents": 0,
             "maxGeometryShaderInvocations": 0,
             "maxGeometryInputComponents": 0,
             "maxGeometryOutputComponents": 0,
@@ -834,7 +824,7 @@
             "maxGeometryTotalOutputComponents": 0,
             "maxFragmentInputComponents": 64,
             "maxFragmentOutputAttachments": 4,
-            "maxFragmentDualSrcAttachments": 1,
+            "maxFragmentDualSrcAttachments": 0,
             "maxFragmentCombinedOutputResources": 4,
             "maxComputeSharedMemorySize": 16384,
             "maxComputeWorkGroupCount": [
@@ -922,7 +912,7 @@
             "discreteQueuePriorities": 2,
             "pointSizeRange": [
               1.0,
-              63.0
+              1.0
             ],
             "lineWidthRange": [
               1.0,
@@ -1120,8 +1110,7 @@
     "m2v_runtime_floor": {
       "extensions": {
         "VK_KHR_swapchain": 1,
-        "VK_EXT_robustness2": 1,
-        "VK_EXT_line_rasterization": 1
+        "VK_EXT_robustness2": 1
       },
       "features": {
         "VkPhysicalDeviceFeatures": {
@@ -1135,20 +1124,14 @@
           "shaderInt16": true,
           "independentBlend": true,
           "fragmentStoresAndAtomics": true,
-          "logicOp": true,
           "fullDrawIndexUint32": true,
           "imageCubeArray": true,
           "depthBiasClamp": true,
           "drawIndirectFirstInstance": true,
           "depthClamp": true,
           "shaderClipDistance": true,
-          "tessellationShader": true,
-          "shaderTessellationAndGeometryPointSize": true,
-          "largePoints": true,
-          "dualSrcBlend": true,
           "sampleRateShading": true,
           "vertexPipelineStoresAndAtomics": true,
-          "multiViewport": true,
           "occlusionQueryPrecise": true
         },
         "VkPhysicalDeviceVulkan11Features": {
@@ -1180,9 +1163,7 @@
           "vulkanMemoryModelDeviceScope": true,
           "shaderSubgroupExtendedTypes": true,
           "timelineSemaphore": true,
-          "hostQueryReset": true,
-          "shaderOutputLayer": true,
-          "shaderOutputViewportIndex": true
+          "hostQueryReset": true
         },
         "VkPhysicalDeviceVulkan13Features": {
           "subgroupSizeControl": true,
@@ -1199,9 +1180,6 @@
         "VkPhysicalDeviceRobustness2FeaturesEXT": {
           "nullDescriptor": true,
           "robustImageAccess2": true
-        },
-        "VkPhysicalDeviceLineRasterizationFeaturesEXT": {
-          "bresenhamLines": true
         }
       },
       "properties": {

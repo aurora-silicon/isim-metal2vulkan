@@ -145,8 +145,8 @@ fn a_uniform_slice_takes_the_output_and_nothing_else() {
     for (stem, without) in [
         ("lavapipe", device("lavapipe", &[F::ShaderOutputLayer])),
         (
-            "runtime-floor",
-            device("runtime-floor", &[F::ShaderOutputLayer]),
+            "runtime-typical",
+            device("runtime-typical", &[F::ShaderOutputLayer]),
         ),
     ] {
         layered(
@@ -193,14 +193,14 @@ fn a_uniform_viewport_takes_the_output_or_goes_nowhere() {
         needs(F::ShaderOutputViewportIndex),
         "multiViewport without the output",
     );
-    // Without `multiViewport`, below the floor too, which requires it: the raw index alone.
+    // Without `multiViewport`, as at the runtime's floor (Mesa's Dozen): the raw index alone.
     for dev in [
         device(
             "lavapipe",
             &[F::ShaderOutputViewportIndex, F::MultiViewport],
         ),
         device(
-            "runtime-floor",
+            "runtime-typical",
             &[F::ShaderOutputViewportIndex, F::MultiViewport],
         ),
     ] {
@@ -259,7 +259,7 @@ fn indices_are_stored_as_the_vertex_function_writes_them() {
             "lavapipe without geometryShader",
             device("lavapipe", &[F::GeometryShader]),
         ),
-        ("runtime-floor", device("runtime-floor", &[])),
+        ("runtime-typical", device("runtime-typical", &[])),
     ] {
         for (d, bc, entries) in &pipelines {
             for &entry in *entries {
@@ -286,9 +286,9 @@ fn indices_are_stored_as_the_vertex_function_writes_them() {
     }
     let (d, _, _) = &pipelines[0];
     layered(
-        device("runtime-floor", &[F::ShaderOutputLayer]).compile_render_pipeline(d, &budget),
+        device("runtime-typical", &[F::ShaderOutputLayer]).compile_render_pipeline(d, &budget),
         needs(F::ShaderOutputLayer),
-        "runtime-floor without shaderOutputLayer",
+        "runtime-typical without shaderOutputLayer",
     );
 }
 
@@ -310,7 +310,7 @@ fn indices_a_vertex_function_never_writes_are_stored_as_zero() {
     );
     for (stem, dev) in [
         ("lavapipe", device("lavapipe", &[])),
-        ("runtime-floor", device("runtime-floor", &[])),
+        ("runtime-typical", device("runtime-typical", &[])),
     ] {
         let a =
             compile(&bc, "rt6_unwritten", dev.profile()).unwrap_or_else(|e| panic!("{stem}: {e}"));
@@ -384,9 +384,9 @@ fn stores_read_undef(words: &[u32], b: BuiltIn) -> Vec<bool> {
 }
 
 /// A fragment function that reads the slice or viewport no stage writes reads 0 on a device that
-/// cannot declare the builtin, which it lists: below the floor, the viewport without
+/// cannot declare the builtin, which it lists: at the runtime's floor (Mesa's Dozen), the viewport without
 /// `multiViewport` and `shaderOutputViewportIndex`, and the slice without `shaderOutputLayer`,
-/// each of which the floor requires.
+/// none of which the floor requires.
 #[test]
 fn below_the_floor_a_read_of_an_index_no_stage_writes_is_zero() {
     let Some(amp) = assemble("vertex_amplification.ll") else {
@@ -396,13 +396,13 @@ fn below_the_floor_a_read_of_an_index_no_stage_writes_is_zero() {
         (
             "amp_fragment_layer",
             vec![StageBuiltin::Layer],
-            device("runtime-floor", &[F::ShaderOutputLayer]),
+            device("runtime-typical", &[F::ShaderOutputLayer]),
         ),
         (
             "amp_fragment",
             vec![StageBuiltin::ViewportIndex],
             device(
-                "runtime-floor",
+                "runtime-typical",
                 &[F::ShaderOutputViewportIndex, F::MultiViewport],
             ),
         ),

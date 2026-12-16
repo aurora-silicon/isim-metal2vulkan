@@ -24,14 +24,18 @@ pub const INSTANCE_EXTENSIONS: &[&CStr] = &[ash::khr::surface::NAME];
 /// them: the listing of portability devices, which the floor then checks as it checks any device.
 pub const OPTIONAL_INSTANCE_EXTENSIONS: &[&CStr] = &[ash::khr::portability_enumeration::NAME];
 
-/// The device extensions the runtime requires and device creation enables: presenting, null
-/// descriptors and image reads out of range answered by the device, and lines drawn
-/// by Bresenham's rule, Metal's (`VK_EXT_line_rasterization`'s `bresenhamLines`).
-pub const DEVICE_EXTENSIONS: &[&CStr] = &[
-    ash::khr::swapchain::NAME,
-    ash::ext::robustness2::NAME,
-    ash::ext::line_rasterization::NAME,
-];
+/// The device extensions the runtime requires and device creation enables: presenting, and null
+/// descriptors and image reads out of range answered by the device.
+pub const DEVICE_EXTENSIONS: &[&CStr] = &[ash::khr::swapchain::NAME, ash::ext::robustness2::NAME];
+
+/// The line rasterization extension, which device creation enables where the device lists it and
+/// reports [`BRESENHAM_LINES`]: a line is then drawn by Bresenham's rule, Metal's
+/// (`VK_LINE_RASTERIZATION_MODE_BRESENHAM_EXT`). On a device without it every line is drawn by the
+/// device's default rule, as a state under alpha to coverage or alpha to one draws its lines on
+/// every device, and a draw of lines records the same precision note either way
+/// (`RenderCommandEncoder::LINE_NOTE`). Mesa's Dozen (Vulkan on Direct3D 12, WSL 2's driver)
+/// lists none.
+pub const LINE_EXTENSIONS: &[&CStr] = &[ash::ext::line_rasterization::NAME];
 
 /// No Metal counterpart: the time domains a device with clock calibration reads together, by
 /// which a device's calibration extension qualifies: its own clock, and the host clock of
@@ -784,16 +788,6 @@ pub(crate) const REQUIRED: &[Feature] = &[
     // requires both of every graphics device.
     feature!(core.independent_blend => IndependentBlend),
     feature!(core.fragment_stores_and_atomics => FragmentStoresAndAtomics),
-    // A line drawn by Bresenham's rule, which is Metal's: the pixels whose diamond the line exits.
-    // Vulkan's default rule is the device's own, the rectangle of the line's width on a device
-    // whose `strictLines` is set (lavapipe, NVIDIA's driver). Vulkan 1.4 requires it of every
-    // device.
-    feature!(line_rasterization.bresenham_lines => BresenhamLines),
-    // A render pipeline's logic operation (private render state), the device's own `logicOp`. A
-    // device without it would compute the operation in the fragment function, which needs
-    // fragment interlock or raster-order attachment access, neither in the floor. Every floor
-    // driver reports it.
-    feature!(core.logic_op => LogicOp),
     // An indexed draw's 32-bit indices past `2^24 - 1`, which Metal draws. Vulkan 1.4 and
     // Roadmap 2022 require it of every device.
     feature!(core.full_draw_index_uint32 => FullDrawIndexUint32),
@@ -814,31 +808,6 @@ pub(crate) const REQUIRED: &[Feature] = &[
     // A vertex or post-tessellation vertex function's `[[clip_distance]]`, the device's own
     // clipping. Every floor driver reports it.
     feature!(core.shader_clip_distance => ShaderClipDistance),
-    // A render pipeline of a post-tessellation vertex function draws its patches through the
-    // device's tessellator: a synthesized control stage reads each patch's factors through their
-    // address, and the function is the evaluation stage. A device without it is below the floor.
-    feature!(core.tessellation_shader => TessellationShader),
-    // A post-tessellation vertex function's `[[point_size]]`, which a point draw of its patches
-    // takes. Without it the device draws every such point at size 1. Every floor driver reports
-    // it.
-    feature!(core.shader_tessellation_and_geometry_point_size => ShaderTessellationAndGeometryPointSize),
-    // A vertex function's `[[render_target_array_index]]` in a layered pass: one form, its `Layer`
-    // output (written 0 for an index at or past the pass's length), in every pass. Every venue's
-    // driver reports it.
-    feature!(vulkan12.shader_output_layer => ShaderOutputLayer),
-    // Several viewports and scissors (`setViewports:count:`), and a vertex function's
-    // `[[viewport_array_index]]`: one form, its `ViewportIndex` output (written 0 for an index at
-    // or past the encoder's viewport count). Every venue's driver reports both.
-    feature!(core.multi_viewport => MultiViewport),
-    feature!(vulkan12.shader_output_viewport_index => ShaderOutputViewportIndex),
-    // A point drawn at the size its vertex function writes, up to the device's `pointSizeRange`:
-    // without it a device draws only points of size 1.0. Vulkan 1.4 and Roadmap 2022 require it
-    // of every device.
-    feature!(core.large_points),
-    // A fragment function's second output for a colour attachment (`[[color(0), index(1)]]`)
-    // blends with its first, as Metal's dual-source blending does. A device without it is below
-    // the floor.
-    feature!(core.dual_src_blend => DualSrcBlend),
     // A fragment function that reads its `[[sample_id]]`, or an interpolant at a sample, runs once
     // per covered sample, as Metal runs it. Vulkan 1.4 and Roadmap 2022 require it of every device.
     feature!(core.sample_rate_shading => SampleRateShading),
@@ -959,6 +928,51 @@ pub(crate) const FILL_MODES: &[Feature] = &[feature!(core.fill_mode_non_solid =>
 /// `alphaToOneEnable` (each sample's alpha 1 after the coverage is taken), and refuses on a device
 /// without it (`Feature::AlphaToOne`). No answer chooses a second form.
 pub(crate) const ALPHA_TO_ONE: &[Feature] = &[feature!(core.alpha_to_one => AlphaToOne)];
+
+/// The features device creation enables where the device reports them, each for a state or a
+/// function the translator builds in one form, the device's own, and refuses on a device without
+/// it, an `Error::Translation` naming the feature. No answer chooses a second form. Every venue's
+/// driver of Vulkan 1.3 reports all of them; Mesa's Dozen (WSL 2) reports none.
+pub(crate) const ONE_FORM: &[Feature] = &[
+    // A render pipeline's logic operation (private render state), the device's own `logicOp`. A
+    // device without it would compute the operation in the fragment function, which needs
+    // fragment interlock or raster-order attachment access, neither in the floor; the translator
+    // refuses it (`PrivateRenderState(LogicOperation)`).
+    feature!(core.logic_op => LogicOp),
+    // A render pipeline of a post-tessellation vertex function draws its patches through the
+    // device's tessellator: a synthesized control stage reads each patch's factors through their
+    // address, and the function is the evaluation stage.
+    feature!(core.tessellation_shader => TessellationShader),
+    // A post-tessellation vertex function's `[[point_size]]`, which a point draw of its patches
+    // takes.
+    feature!(core.shader_tessellation_and_geometry_point_size => ShaderTessellationAndGeometryPointSize),
+    // A vertex function's `[[render_target_array_index]]` in a layered pass: one form, its `Layer`
+    // output (written 0 for an index at or past the pass's length), in every pass.
+    feature!(vulkan12.shader_output_layer => ShaderOutputLayer),
+    // Several viewports and scissors (`setViewports:count:`), and a vertex function's
+    // `[[viewport_array_index]]`: one form, its `ViewportIndex` output (written 0 for an index at
+    // or past the encoder's viewport count). On a device without `multiViewport` the encoder
+    // records viewport 0 alone, the one a draw of a function that selects none takes.
+    feature!(core.multi_viewport => MultiViewport),
+    feature!(vulkan12.shader_output_viewport_index => ShaderOutputViewportIndex),
+    // A fragment function's second output for a colour attachment (`[[color(0), index(1)]]`)
+    // blends with its first, as Metal's dual-source blending does.
+    feature!(core.dual_src_blend => DualSrcBlend),
+];
+
+/// The feature device creation enables where the device reports it, for a point drawn at the size
+/// its vertex function writes, up to the device's `pointSizeRange`. Without it a device draws only
+/// points of size 1.0 (its `pointSizeRange` is `[1, 1]`), a difference nothing refuses. Vulkan 1.4
+/// and Roadmap 2022 require it of every device; Mesa's Dozen (WSL 2) does not report it.
+pub(crate) const LARGE_POINTS: &[Feature] = &[feature!(core.large_points)];
+
+/// The feature of [`LINE_EXTENSIONS`], which device creation enables with the extension where the
+/// device lists it and reports the feature: a line drawn by Bresenham's rule, which is Metal's,
+/// the pixels whose diamond the line exits. Vulkan's default rule is the device's own, the
+/// rectangle of the line's width on a device whose `strictLines` is set (lavapipe, NVIDIA's
+/// driver). Vulkan 1.4 requires it of every device.
+pub(crate) const BRESENHAM_LINES: &[Feature] =
+    &[feature!(line_rasterization.bresenham_lines => BresenhamLines)];
 
 /// The feature of `VK_KHR_shader_quad_control` (one of [`OPTIONAL_EXTENSIONS`]), which device
 /// creation enables where the device lists the extension and reports it: a fragment function whose
@@ -1088,6 +1102,9 @@ pub(crate) const ENABLED: &[&[Feature]] = &[
     MIN_LOD_CLAMPS,
     FILL_MODES,
     ALPHA_TO_ONE,
+    ONE_FORM,
+    LARGE_POINTS,
+    BRESENHAM_LINES,
     QUAD_CONTROL,
     PIXEL_INTERLOCK,
     BARYCENTRICS,
@@ -1112,6 +1129,7 @@ fn named_features() -> impl Iterator<Item = (&'static Feature, VkFeature)> {
 /// Every extension device creation may enable, each where its own rule says.
 pub(crate) fn creation_extensions() -> impl Iterator<Item = &'static CStr> {
     (DEVICE_EXTENSIONS.iter())
+        .chain(LINE_EXTENSIONS)
         .chain(OPTIONAL_EXTENSIONS)
         .chain(ATTACHMENT_READ_EXTENSIONS)
         .chain(BORDER_SWIZZLE_EXTENSIONS)
@@ -1375,15 +1393,18 @@ pub struct Capabilities {
     /// reads its colours through the feedback loop.
     pub local_read_multisampled: bool,
     /// The features device creation enables: every one the floor requires, each of the optional,
-    /// step-rate, min-LOD, fill-mode, alpha-to-one, quad-control, pixel-interlock, linear-attachment
-    /// and fault-report ones the device reports, the attachment-read ones where
+    /// step-rate, min-LOD, fill-mode, alpha-to-one, one-form, large-point, quad-control,
+    /// pixel-interlock, linear-attachment and fault-report ones the device reports, Bresenham's
+    /// lines where the device lists [`LINE_EXTENSIONS`] and reports them, the attachment-read ones
+    /// where
     /// [`feedback_loop`](Self::feedback_loop) holds, the border-swizzle ones where the device reports
     /// both, the barycentric one where the device lists its extension and reports it, the
     /// mesh stages' three where the device lists `VK_EXT_mesh_shader` and reports all three,
     /// the tile image's colour read where [`tile_image_color_read`](Self::tile_image_color_read)
     /// holds, and `dynamicRenderingLocalRead` where [`local_read`](Self::local_read) holds.
     pub features: Features,
-    /// The device extensions device creation enables: [`DEVICE_EXTENSIONS`], then each of
+    /// The device extensions device creation enables: [`DEVICE_EXTENSIONS`], then
+    /// [`LINE_EXTENSIONS`] where the device lists it and reports [`BRESENHAM_LINES`], then each of
     /// [`OPTIONAL_EXTENSIONS`] the device lists, then [`ATTACHMENT_READ_EXTENSIONS`] where
     /// [`feedback_loop`](Self::feedback_loop) holds, then [`BORDER_SWIZZLE_EXTENSIONS`] where the
     /// device lists them and reports both the border swizzle's features, then
@@ -1890,6 +1911,8 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
         .chain(MIN_LOD_CLAMPS)
         .chain(FILL_MODES)
         .chain(ALPHA_TO_ONE)
+        .chain(ONE_FORM)
+        .chain(LARGE_POINTS)
         .chain(QUAD_CONTROL)
         .chain(PIXEL_INTERLOCK)
     {
@@ -1897,6 +1920,13 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
     }
     let listed =
         |extension: &CStr| (device.extensions.iter()).any(|name| name.as_c_str() == extension);
+    let bresenham = LINE_EXTENSIONS.iter().all(|&name| listed(name))
+        && (BRESENHAM_LINES.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
+    if bresenham {
+        for feature in BRESENHAM_LINES {
+            *(feature.field)(&mut features) = vk::TRUE;
+        }
+    }
     // The floor's limits hold the sampled-texture array's second elements
     // (`arrays::SAMPLED_ELEMENTS`): every device that meets it reads attachments.
     let attachment_reads = true;
@@ -1995,6 +2025,7 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
         features,
         extensions: DEVICE_EXTENSIONS
             .iter()
+            .chain(LINE_EXTENSIONS.iter().filter(|_| bresenham))
             .chain(
                 OPTIONAL_EXTENSIONS
                     .iter()

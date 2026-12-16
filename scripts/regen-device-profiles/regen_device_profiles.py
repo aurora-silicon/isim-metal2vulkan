@@ -104,7 +104,6 @@ RUNTIME_FLOOR = {
     "extensions": {
         "VK_KHR_swapchain": 1,
         "VK_EXT_robustness2": 1,
-        "VK_EXT_line_rasterization": 1,
     },
     "features": {
         "VkPhysicalDeviceFeatures": {member: True for member in (
@@ -112,11 +111,9 @@ RUNTIME_FLOOR = {
             "shaderStorageImageArrayDynamicIndexing", "shaderStorageImageWriteWithoutFormat",
             "shaderStorageImageExtendedFormats", "samplerAnisotropy",
             "shaderImageGatherExtended", "shaderInt16", "independentBlend",
-            "fragmentStoresAndAtomics", "logicOp", "fullDrawIndexUint32", "imageCubeArray",
+            "fragmentStoresAndAtomics", "fullDrawIndexUint32", "imageCubeArray",
             "depthBiasClamp", "drawIndirectFirstInstance", "depthClamp", "shaderClipDistance",
-            "tessellationShader", "shaderTessellationAndGeometryPointSize", "largePoints",
-            "dualSrcBlend", "sampleRateShading", "vertexPipelineStoresAndAtomics", "multiViewport",
-            "occlusionQueryPrecise")},
+            "sampleRateShading", "vertexPipelineStoresAndAtomics", "occlusionQueryPrecise")},
         "VkPhysicalDeviceVulkan11Features": {member: True for member in (
             "storageBuffer16BitAccess", "multiview", "shaderDrawParameters")},
         "VkPhysicalDeviceVulkan12Features": {member: True for member in (
@@ -134,8 +131,7 @@ RUNTIME_FLOOR = {
             "shaderStorageTexelBufferArrayNonUniformIndexing", "samplerMirrorClampToEdge",
             "shaderInt8", "storageBuffer8BitAccess", "scalarBlockLayout",
             "uniformBufferStandardLayout", "vulkanMemoryModel", "vulkanMemoryModelDeviceScope",
-            "shaderSubgroupExtendedTypes", "timelineSemaphore", "hostQueryReset",
-            "shaderOutputLayer", "shaderOutputViewportIndex")},
+            "shaderSubgroupExtendedTypes", "timelineSemaphore", "hostQueryReset")},
         "VkPhysicalDeviceVulkan13Features": {member: True for member in (
             "subgroupSizeControl", "computeFullSubgroups", "robustImageAccess",
             "shaderDemoteToHelperInvocation", "shaderTerminateInvocation",
@@ -143,7 +139,6 @@ RUNTIME_FLOOR = {
             "pipelineCreationCacheControl", "maintenance4")},
         "VkPhysicalDeviceRobustness2FeaturesEXT": {"nullDescriptor": True,
                                                    "robustImageAccess2": True},
-        "VkPhysicalDeviceLineRasterizationFeaturesEXT": {"bresenhamLines": True},
     },
     "properties": {
         "VkPhysicalDeviceProperties": {"limits": {
@@ -165,6 +160,27 @@ RUNTIME_FLOOR = {
             "maxPerStageUpdateAfterBindResources": 393224,
             "maxUpdateAfterBindDescriptorsInAllPools": 417216,
         },
+    },
+}
+
+# The block `runtime-typical` adds beside the floor's: what metal2vulkan-runtime enables where a
+# device reports it and every venue's Vulkan 1.3 driver reports (`floor.rs`: `LINE_EXTENSIONS`,
+# `ONE_FORM`, `LARGE_POINTS` and `BRESENHAM_LINES`), so the translator's and validation's tests of
+# those forms run on the floor's device with them. Mesa's Dozen (WSL 2) reports none of them; the
+# floor alone (`runtime-floor`) is that device. A runtime test
+# (`the_typical_profile_states_the_floor_and_its_one_form_features`) holds it equal to floor.rs.
+RUNTIME_TYPICAL_BLOCK = "m2v_runtime_typical"
+RUNTIME_TYPICAL = {
+    "extensions": {
+        "VK_EXT_line_rasterization": 1,
+    },
+    "features": {
+        "VkPhysicalDeviceFeatures": {member: True for member in (
+            "logicOp", "tessellationShader", "shaderTessellationAndGeometryPointSize",
+            "multiViewport", "dualSrcBlend", "largePoints")},
+        "VkPhysicalDeviceVulkan12Features": {member: True for member in (
+            "shaderOutputLayer", "shaderOutputViewportIndex")},
+        "VkPhysicalDeviceLineRasterizationFeaturesEXT": {"bresenhamLines": True},
     },
 }
 
@@ -444,6 +460,19 @@ SOURCES = [
         "minor": 3,
         "complete_required": True,
         "runtime_floor": True,
+    },
+    {
+        "name": "runtime-typical",
+        "kind": "derived",
+        "label": ("the runtime's floor with the features it enables where reported and every "
+                  "Vulkan 1.3 venue reports: logic operations, tessellation, layer and viewport "
+                  "outputs, several viewports, dual-source blending, large points and Bresenham "
+                  "lines"),
+        "base_profile": "VP_LUNARG_minimum_requirements_1_3",
+        "minor": 3,
+        "complete_required": True,
+        "runtime_floor": True,
+        "runtime_typical": True,
     },
     {
         "name": "nvidia-rtx50-linux",
@@ -1464,6 +1493,13 @@ def derive(registry, data, source, formats):
                                "(crates/metal2vulkan-runtime/src/floor.rs), each limit at the "
                                "value the floor needs; its queue family, timestamp bits, memory "
                                "types and time domains have no profiles-schema form")
+    if source.get("runtime_typical"):
+        capabilities[RUNTIME_TYPICAL_BLOCK] = copy.deepcopy(RUNTIME_TYPICAL)
+        required.append(RUNTIME_TYPICAL_BLOCK)
+        provenance["rule"] += (f"; plus the {RUNTIME_TYPICAL_BLOCK} block: the extension and "
+                               "features metal2vulkan-runtime enables where reported that every "
+                               "Vulkan 1.3 venue reports (floor.rs's LINE_EXTENSIONS, ONE_FORM, "
+                               "LARGE_POINTS and BRESENHAM_LINES)")
     # A feature a block requires that fixes a property (FEATURE_EXACT_PROPERTIES) or conditions a
     # limit (FEATURE_LIMITS) states its value where a block states the value without the feature.
     required_true = {member for block in capabilities.values()

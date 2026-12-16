@@ -135,7 +135,7 @@ fn every_entry_compiles_or_refuses_on_every_profile() {
         // lane's low four bits, and 16 samples, each with its level and a `ConstOffset` and none
         // with `Offset`; the module needs neither feature (a function past the arms' bound is
         // refused, `engine_offset_arms`).
-        let armed = stem == "runtime-floor";
+        let armed = stem == "runtime-floor" || stem == "runtime-typical";
         let a = compile(&bc, "sample_dynamic_offset", &p)
             .unwrap_or_else(|e| panic!("sample_dynamic_offset on {stem}: {e}"));
         link_and_validate(&a, &p)

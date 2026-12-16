@@ -144,6 +144,7 @@ use crate::texture::{StorageGap, Texture, TextureInner, TextureObject};
 use crate::visibility::Results;
 use ash::vk;
 use metal2vulkan::bind::alpha_test_code;
+use metal2vulkan::device::VkFeature;
 use metal2vulkan::metal::format::{integer_channels_word, FormatEmulation, BICUBIC_TEXELS_UNBOUND};
 use metal2vulkan::metal::state::{self, input_assembly, DepthStencilDescriptor};
 use metal2vulkan::metal::{
@@ -2913,9 +2914,11 @@ impl RenderCommandEncoder {
     }
 
     /// `setViewports:count:`: 1 to 16 viewports, each as [`set_viewport`](Self::set_viewport)
-    /// takes it. A vertex function's `[[viewport_array_index]]` selects one per primitive (the
-    /// floor's `multiViewport` and `shaderOutputViewportIndex`), viewport 0 for an index at or past
-    /// the count, as Metal draws it; a draw of any other function takes viewport 0. Each viewport's
+    /// takes it. A vertex function's `[[viewport_array_index]]` selects one per primitive
+    /// (`multiViewport` and `shaderOutputViewportIndex`, Floor's one-form features), viewport 0
+    /// for an index at or past the count, as Metal draws it; a draw of any other function takes
+    /// viewport 0. A device without `multiViewport` records viewport 0 alone, and the translator
+    /// refuses a function that selects one there. Each viewport's
     /// scissor is the rectangle of its index, the one rectangle where one is set, and none past the
     /// rectangles set where several are, each cut to the pixels its viewport covers. Metal requires
     /// one index at every vertex of a primitive; where a function writes several, the viewport is
@@ -5859,8 +5862,16 @@ impl RenderCommandEncoder {
         self.dirty = 0;
         // SAFETY: the command buffer records; each state is dynamic in every render pipeline.
         unsafe {
-            // As many scissors as viewports, as Vulkan's with-count states require.
-            let count = self.viewport_count;
+            // As many scissors as viewports, as Vulkan's with-count states require. A device
+            // without `multiViewport` (Floor's one-form features) records viewport 0 alone: the
+            // one a draw of a function that selects none takes, and the translator refuses a
+            // function that selects one there.
+            let multi_viewport = (self.core.translator.profile().enabled().features)
+                .contains(&VkFeature::MultiViewport);
+            let count = match multi_viewport {
+                true => self.viewport_count,
+                false => 1,
+            };
             if dirty & VIEWPORT != 0 {
                 let mut viewports = [vk::Viewport::default(); MAX_VIEWPORTS];
                 for (at, viewport) in viewports.iter_mut().zip(&self.viewports[..count]) {

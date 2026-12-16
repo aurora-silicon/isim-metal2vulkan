@@ -33,7 +33,7 @@ use crate::pipeline::testing::{
 };
 use crate::spirv::testing::check_words_valid;
 
-const PROFILES: [&str; 2] = ["moltenvk-m3", "runtime-floor"];
+const PROFILES: [&str; 2] = ["moltenvk-m3", "runtime-typical"];
 
 fn fixture() -> Option<Vec<u8>> {
     match llvm_assemble(&engine_dir().join("stage_io.ll")) {
@@ -254,14 +254,14 @@ fn locations_are_relocation_only() {
 /// The refusals of the fixture's feature-dependent entries name the capability (the primitive id's
 /// too), and the invariant position compiles with its `Invariant` decoration. The floor states
 /// clip distances, sample-rate shading, dual-source blending and the vertex `Layer` output, so each
-/// of those refusals is on `runtime-floor` without its feature (below the runtime's floor).
+/// of those refusals is on `runtime-typical` without its feature (the runtime's floor, as Mesa's Dozen on WSL 2).
 #[test]
 fn feature_dependent_entries_name_their_capability() {
     use crate::device::requirements::VkFeature as F;
     let Some(bc) = fixture() else { return };
-    let floor = prof("runtime-floor");
+    let floor = prof("runtime-typical");
     let needs = |entry: &str, feature: Feature, without: F| {
-        let p = profile_without("runtime-floor", &[without]).expect("below the runtime's floor");
+        let p = profile_without("runtime-typical", &[without]).expect("the runtime's floor");
         match compile(&bc, entry, &p) {
             Err(Error::Unsupported(u)) => {
                 assert_eq!(u.feature, feature, "{entry}");
@@ -291,18 +291,18 @@ fn feature_dependent_entries_name_their_capability() {
         Feature::SampleRateShading,
         F::SampleRateShading,
     );
-    // Without either enabling capability of a fragment `PrimitiveId` (`runtime-floor` states
+    // Without either enabling capability of a fragment `PrimitiveId` (`runtime-typical` states
     // `tessellationShader`; without it and the features that need it), the ID is the flat varying
     // the pipeline's vertex function writes (`engine_primitive_ids`).
     let untessellated = profile_without(
-        "runtime-floor",
+        "runtime-typical",
         &[
             F::TessellationShader,
             F::ShaderTessellationAndGeometryPointSize,
             F::MultiviewTessellationShader,
         ],
     )
-    .expect("below the runtime's floor");
+    .expect("the runtime's floor");
     let a = compile(&bc, "stage_io_fragment_primitive", &untessellated).expect("primitive");
     assert!(a
         .interface
@@ -579,7 +579,7 @@ fn a_device_below_metals_largest_point_announces_its_point_size() {
     for (stem, below) in [
         ("lavapipe", true),
         ("intel-irisxe-rplp-anv", true),
-        ("runtime-floor", true),
+        ("runtime-typical", true),
         ("moltenvk-m3", false),
         ("nvidia-rtx5080-laptop", false),
         ("amd-780m-radv", false),
@@ -599,7 +599,7 @@ fn a_device_below_metals_largest_point_announces_its_point_size() {
 /// A vertex function without outputs (a rasterization-disabled `vertex void`) writes the default
 /// point size too. A point-list pipeline's vertex stage must write `PointSize` on a device without
 /// `maintenance5`, under rasterizer discard as well
-/// (`VUID-VkGraphicsPipelineCreateInfo-topology-08773`); `runtime-floor` states no
+/// (`VUID-VkGraphicsPipelineCreateInfo-topology-08773`); `runtime-typical` states no
 /// `VK_KHR_maintenance5`, and the module does not know the topology. The owned `ob3_index_buffer` function returns `void` and stores to a buffer.
 #[test]
 fn a_vertex_function_without_outputs_writes_the_default_point_size() {
@@ -611,7 +611,7 @@ fn a_vertex_function_without_outputs_writes_the_default_point_size() {
         }
         Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected ob3_index_buffer.ll: {why}"),
     };
-    for stem in ["runtime-floor", "moltenvk-m3"] {
+    for stem in ["runtime-typical", "moltenvk-m3"] {
         let p = prof(stem);
         let a = compile(&bc, "ob3_index_buffer", &p).unwrap_or_else(|e| panic!("{stem}: {e}"));
         assert!(a.interface.io.outputs.is_empty(), "{stem}: a void function");

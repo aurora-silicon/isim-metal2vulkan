@@ -845,10 +845,12 @@ impl Device {
             .push_next(&mut vulkan11)
             .push_next(&mut vulkan12)
             .push_next(&mut vulkan13)
-            .push_next(&mut robustness2)
-            .push_next(&mut line_rasterization);
+            .push_next(&mut robustness2);
         // An optional extension's structure goes in only where the extension is enabled.
         let enabled = |name: &std::ffi::CStr| capabilities.extensions.contains(&name);
+        if enabled(ash::ext::line_rasterization::NAME) {
+            features = features.push_next(&mut line_rasterization);
+        }
         if enabled(ash::khr::shader_maximal_reconvergence::NAME) {
             features = features.push_next(&mut maximal_reconvergence);
         }
