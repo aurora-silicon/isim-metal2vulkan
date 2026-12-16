@@ -825,6 +825,7 @@ impl Device {
             mut maintenance8,
             mut pipeline_robustness,
             mut extended_dynamic_state,
+            mut extended_dynamic_state2,
             mut mesh,
             mut tile_image,
             mut local_read,
@@ -959,6 +960,9 @@ impl Device {
         }
         if enabled(ash::ext::extended_dynamic_state::NAME) {
             features = features.push_next(&mut extended_dynamic_state);
+        }
+        if enabled(ash::ext::extended_dynamic_state2::NAME) {
+            features = features.push_next(&mut extended_dynamic_state2);
         }
         if enabled(ash::ext::mesh_shader::NAME) {
             features = features.push_next(&mut mesh);

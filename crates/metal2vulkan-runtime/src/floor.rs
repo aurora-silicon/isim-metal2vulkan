@@ -393,6 +393,8 @@ pub(crate) fn shader_extension(name: &CStr) -> Option<VkExtension> {
         Some(VkExtension::ExtPipelineRobustness)
     } else if name == ash::ext::extended_dynamic_state::NAME {
         Some(VkExtension::ExtExtendedDynamicState)
+    } else if name == ash::ext::extended_dynamic_state2::NAME {
+        Some(VkExtension::ExtExtendedDynamicState2)
     } else if name == ash::ext::sample_locations::NAME {
         Some(VkExtension::ExtSampleLocations)
     } else if name == ash::ext::mesh_shader::NAME {
@@ -626,6 +628,10 @@ pub struct Features {
     /// `VkPhysicalDeviceExtendedDynamicStateFeaturesEXT`, of `VK_EXT_extended_dynamic_state`: read
     /// and enabled only where the device lists it ([`OPTIONAL_EXTENSIONS`]).
     pub extended_dynamic_state: vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT<'static>,
+    /// `VkPhysicalDeviceExtendedDynamicState2FeaturesEXT`, of `VK_EXT_extended_dynamic_state2`:
+    /// read where the device lists it, and `extendedDynamicState2` enabled on a Vulkan 1.2 device
+    /// ([`PROMOTED_DYNAMIC_STATES`]), never its logic-operation or patch-control-point features.
+    pub extended_dynamic_state2: vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT<'static>,
     /// `VkPhysicalDeviceMeshShaderFeaturesEXT`, of `VK_EXT_mesh_shader`: read where the device
     /// lists it, and `taskShader` and `meshShader` enabled with `multiDrawIndirect`
     /// ([`MESH_EXTENSIONS`]); none of its other features.
@@ -716,6 +722,9 @@ macro_rules! feature {
     };
     (@structure extended_dynamic_state) => {
         "VkPhysicalDeviceExtendedDynamicStateFeaturesEXT"
+    };
+    (@structure extended_dynamic_state2) => {
+        "VkPhysicalDeviceExtendedDynamicState2FeaturesEXT"
     };
     (@structure mesh) => {
         "VkPhysicalDeviceMeshShaderFeaturesEXT"
@@ -1100,6 +1109,13 @@ pub(crate) const PIPELINE_ROBUSTNESS: &[Feature] =
 /// epilog lookup calls through a null pointer.
 pub(crate) const EXTENDED_DYNAMIC_STATE: &[Feature] =
     &[feature!(extended_dynamic_state.extended_dynamic_state => ExtendedDynamicState)];
+
+/// The feature of `VK_EXT_extended_dynamic_state2` ([`PROMOTED_DYNAMIC_STATES`]), which the floor
+/// asks of a Vulkan 1.2 device and device creation enables there: the rasterizer-discard,
+/// depth-bias-enable and primitive-restart-enable states every render pipeline takes as dynamic,
+/// which Vulkan 1.3 made core.
+pub(crate) const EXTENDED_DYNAMIC_STATE2: &[Feature] =
+    &[feature!(extended_dynamic_state2.extended_dynamic_state2 => ExtendedDynamicState2)];
 /// The features of Metal's object and mesh functions ([`MESH_EXTENSIONS`]): enabled together where
 /// the device lists `VK_EXT_mesh_shader` and reports all three, and none otherwise. An object
 /// function is a task shader and a mesh function a mesh shader, and an object grid past the task
@@ -1148,6 +1164,7 @@ pub(crate) const ENABLED: &[&[Feature]] = &[
     FAULT_REPORTS,
     PIPELINE_ROBUSTNESS,
     EXTENDED_DYNAMIC_STATE,
+    EXTENDED_DYNAMIC_STATE2,
     INDIRECT_COMMAND_FEATURES,
     MESH_STAGES,
     TILE_IMAGE,
@@ -1165,6 +1182,7 @@ fn named_features() -> impl Iterator<Item = (&'static Feature, VkFeature)> {
 pub(crate) fn creation_extensions() -> impl Iterator<Item = &'static CStr> {
     (DEVICE_EXTENSIONS.iter())
         .chain(PROMOTED)
+        .chain(&PROMOTED_DYNAMIC_STATES[1..])
         .chain(LINE_EXTENSIONS)
         .chain(OPTIONAL_EXTENSIONS)
         .chain(ATTACHMENT_READ_EXTENSIONS)
@@ -1554,6 +1572,17 @@ pub const PROMOTED: &[&CStr] = &[
     ash::ext::pipeline_creation_cache_control::NAME,
 ];
 
+/// No Metal counterpart: the extensions of the dynamic states Vulkan 1.3 made core, which every
+/// render pipeline of the runtime takes (`render.rs`'s dynamic states) and a Vulkan 1.2 device
+/// offers only through them: the floor asks a Vulkan 1.2 device for each, listed and reporting
+/// its feature ([`EXTENDED_DYNAMIC_STATE`], [`EXTENDED_DYNAMIC_STATE2`]), and device creation
+/// enables them, so the states' commands load by the extensions' names (`crate::vk12`). A Vulkan
+/// 1.3 device has them in its core, with no feature.
+pub const PROMOTED_DYNAMIC_STATES: &[&CStr] = &[
+    ash::ext::extended_dynamic_state::NAME,
+    ash::ext::extended_dynamic_state2::NAME,
+];
+
 /// The feature structures of [`PROMOTED`], in its order, read from a Vulkan 1.2 device.
 #[derive(Default)]
 pub(crate) struct Promoted {
@@ -1728,6 +1757,7 @@ unsafe fn query(
         let maintenance8_listed = listed(MAINTENANCE8);
         let pipeline_robustness_listed = listed(ash::ext::pipeline_robustness::NAME);
         let extended_dynamic_state_listed = listed(ash::ext::extended_dynamic_state::NAME);
+        let extended_dynamic_state2_listed = listed(ash::ext::extended_dynamic_state2::NAME);
         let mesh_listed = listed(ash::ext::mesh_shader::NAME);
         let local_read_listed = listed(ash::khr::dynamic_rendering_local_read::NAME);
 
@@ -1754,6 +1784,7 @@ unsafe fn query(
             maintenance8,
             pipeline_robustness,
             extended_dynamic_state,
+            extended_dynamic_state2,
             mesh,
             tile_image,
             local_read,
@@ -1859,6 +1890,9 @@ unsafe fn query(
         if extended_dynamic_state_listed {
             features = features.push_next(&mut *extended_dynamic_state);
         }
+        if extended_dynamic_state2_listed {
+            features = features.push_next(&mut *extended_dynamic_state2);
+        }
         if mesh_listed {
             features = features.push_next(&mut *mesh);
         }
@@ -1894,6 +1928,7 @@ unsafe fn query(
         maintenance8.p_next = std::ptr::null_mut();
         pipeline_robustness.p_next = std::ptr::null_mut();
         extended_dynamic_state.p_next = std::ptr::null_mut();
+        extended_dynamic_state2.p_next = std::ptr::null_mut();
         mesh.p_next = std::ptr::null_mut();
         tile_image.p_next = std::ptr::null_mut();
         local_read.p_next = std::ptr::null_mut();
@@ -1931,12 +1966,13 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
     // through the extensions Vulkan 1.3 promoted (`PROMOTED`): each one it lacks is named below,
     // and device creation enables the promoted extensions it lists.
     let below = device.version < VERSION;
-    for &extension in DEVICE_EXTENSIONS {
-        if !device
-            .extensions
-            .iter()
-            .any(|name| name.as_c_str() == extension)
-        {
+    let device_lists =
+        |extension: &CStr| (device.extensions.iter()).any(|name| name.as_c_str() == extension);
+    for &extension in DEVICE_EXTENSIONS
+        .iter()
+        .chain(PROMOTED_DYNAMIC_STATES.iter().filter(|_| below))
+    {
+        if !device_lists(extension) {
             missing.push(Missing::Extension(extension));
         }
     }
@@ -1947,7 +1983,14 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
         .iter()
         .any(|name| name.as_c_str() == ash::khr::portability_subset::NAME);
     let portability: &[Feature] = if portability { PORTABILITY } else { &[] };
-    for feature in REQUIRED.iter().chain(portability) {
+    // A Vulkan 1.2 device's dynamic states, through their extensions' features where it lists
+    // them (a missing extension is named above).
+    let dynamic_states = [&EXTENDED_DYNAMIC_STATE[0], &EXTENDED_DYNAMIC_STATE2[0]];
+    let listed_dynamic_states = (PROMOTED_DYNAMIC_STATES.iter())
+        .zip(dynamic_states)
+        .filter(|(&extension, _)| below && device_lists(extension))
+        .map(|(_, feature)| feature);
+    for feature in REQUIRED.iter().chain(portability).chain(listed_dynamic_states) {
         if *(feature.field)(&mut reported) == vk::TRUE {
             *(feature.field)(&mut features) = vk::TRUE;
         } else {
@@ -2111,6 +2154,7 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
         extensions: DEVICE_EXTENSIONS
             .iter()
             .chain(PROMOTED.iter().filter(|&&name| below && listed(name)))
+            .chain(PROMOTED_DYNAMIC_STATES[1..].iter().filter(|_| below))
             .chain(LINE_EXTENSIONS.iter().filter(|_| bresenham))
             .chain(
                 OPTIONAL_EXTENSIONS
