@@ -1091,6 +1091,10 @@ pub struct RenderCommandEncoder {
     /// draw since: the next such draw orders its reads after it by the in-pass barrier, as each
     /// of its own pieces does, and needs no restart ([`Self::order_fetch_split`]).
     fetch_split_tail: bool,
+    /// The last draw recorded in the current rendering instance fetched in place, whole or a
+    /// piece of a split draw: a framebuffer-fetch draw recorded whole orders its reads after it
+    /// by the in-pass barrier. After any other draw it restarts ([`Self::order_fetch_split`]).
+    fetch_tail: bool,
     /// A draw was recorded in the current rendering instance: since the pass began, or since the
     /// last interrupt began it again.
     drew_here: bool,
@@ -1217,6 +1221,7 @@ impl CommandBuffer {
                     in_place_first_pending: true,
                     in_place_unflagged: false,
                     fetch_split_tail: false,
+                    fetch_tail: false,
                     drew_here: false,
                     inputs: None,
                     inputs_bound: false,
@@ -3318,6 +3323,11 @@ impl RenderCommandEncoder {
     /// costliest step, and Core Animation's material and blur layers draw one such draw after
     /// another (`Metrics::fetch_restarts_skipped` counts the restarts so left out). The first
     /// split of a rendering instance still orders the load.
+    ///
+    /// A framebuffer-fetch draw with nothing to split restarts too where an ordinary draw came
+    /// before it in this rendering instance: on Adreno 750 the in-pass barrier alone does not
+    /// always show its reads what that draw wrote. Core Animation blits a path's coverage in as
+    /// many instances as its clip leaves, and where that is one the path went missing.
     fn order_fetch_split(&mut self, tail: bool) -> Result<(), Error> {
         // The first split must order the load even before the first draw has begun rendering.
         self.rendering()?;
@@ -4509,6 +4519,27 @@ impl RenderCommandEncoder {
             self.fetch_split_tail = true;
             return Ok(());
         }
+        let count = match call {
+            Call::Direct { vertex_count, .. } => Some(vertex_count),
+            Call::Indexed { index_count, .. } => Some(index_count),
+            Call::Patches { patch_count, .. } => Some(patch_count),
+            Call::Indirect { .. } => None,
+            Call::Commands { sequences, .. } => Some(sequences),
+            Call::Mesh(call, _) => Some(u32::from(!call.empty)),
+        };
+        let [instance_count, base_instance] = instances.unwrap_or([1, 0]);
+        // A draw of nothing records nothing once it is checked, so it restarts nothing either.
+        let empty = count == Some(0) || instance_count == 0;
+        // A fetching draw recorded whole reads what an ordinary draw before it wrote only after a
+        // restart, as a split one does.
+        if separate_fetches && !empty && self.drew_here && !self.fetch_tail {
+            self.order_fetch_split(false)?;
+        }
+        let Some(state) = &self.pipeline else {
+            return Err(Error::Refused(Refusal::NoPipeline));
+        };
+        let compiled = &state.inner.compiled;
+        let draws = &compiled.draws;
         let index_buffer = index.map(|(buffer, ..)| buffer);
         // A function of the draw's that uses a texture slot holding a texture of `Memoryless`
         // storage: plain Metal fails the command buffer, and the draw records nothing.
@@ -4672,16 +4703,7 @@ impl RenderCommandEncoder {
             self.facts.nil = (nil, zero, whole);
             self.facts.held = !executes;
         }
-        let count = match call {
-            Call::Direct { vertex_count, .. } => Some(vertex_count),
-            Call::Indexed { index_count, .. } => Some(index_count),
-            Call::Patches { patch_count, .. } => Some(patch_count),
-            Call::Indirect { .. } => None,
-            Call::Commands { sequences, .. } => Some(sequences),
-            Call::Mesh(call, _) => Some(u32::from(!call.empty)),
-        };
-        let [instance_count, base_instance] = instances.unwrap_or([1, 0]);
-        if count == Some(0) || instance_count == 0 {
+        if empty {
             return Ok(());
         }
         // An indirect draw's base instance is the GPU's to read.
@@ -4911,6 +4933,7 @@ impl RenderCommandEncoder {
         // A pipeline that reads no input attachment takes no rasterization-order flag
         // (`crate::render`); a later read of what it wrote pays the in-pass barrier.
         self.in_place_unflagged |= own_inputs && !inputs;
+        self.fetch_tail = separate_fetches;
         let (bind, first) =
             building.bind_graphics(&self.core, pipeline, (strides, self.core.feedback_loop));
         // Set 2 before the first draw of the command buffer whose pipeline reads it.
@@ -6401,6 +6424,7 @@ impl RenderCommandEncoder {
         self.wrote = false;
         self.in_place_first_pending = true;
         self.in_place_unflagged = false;
+        (self.drew_here, self.fetch_split_tail, self.fetch_tail) = (false, false, false);
         self.inputs_bound = false;
         self.dirty = ALL;
         self.topology = None;
@@ -6483,7 +6507,7 @@ impl RenderCommandEncoder {
         self.wrote = false;
         self.in_place_first_pending = true;
         self.in_place_unflagged = false;
-        (self.drew_here, self.fetch_split_tail) = (false, false);
+        (self.drew_here, self.fetch_split_tail, self.fetch_tail) = (false, false, false);
         recorded
     }
 

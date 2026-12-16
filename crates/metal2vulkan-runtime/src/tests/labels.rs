@@ -497,6 +497,7 @@ labels! {
     FetchOverlapping = "overlapping_fetch",
     FetchOverlappingInstances = "overlapping_instances_fetch",
     FetchInstancedStrip = "instanced_strip_fetch",
+    FetchWholeStrip = "whole_strip_fetch",
     FetchMixed = "mixed_fetch",
     FetchOver = "fetch_over",
     FetchRenderTarget = "fetch_render_target",

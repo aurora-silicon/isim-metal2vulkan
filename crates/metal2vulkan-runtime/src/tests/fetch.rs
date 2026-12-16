@@ -484,13 +484,10 @@ pub(crate) mod on_device {
         });
     }
 
-    /// A four-vertex strip over the whole target, `instances` of it from a base instance other
-    /// than 0, as Core Animation draws a path's coverage, whose fragments write
-    /// `count * 3 + [[instance_id]]`: every texel holds that of each instance in Metal's order
-    /// only where each was drawn whole, under its own `[[instance_id]]` and after the one before
-    /// it. The second draw, indexed, needs no restart after the first.
-    #[test]
-    fn instances_of_a_fetching_strip_draw_in_order_under_their_own_ids() {
+    /// A four-vertex strip over the whole target, `strip_vertex`, whose fragments write its
+    /// `[[instance_id]]`: `strip_fragment` adds it to three times the attachment it fetches,
+    /// `strip_plain` writes it alone. `None` where nothing here assembles it.
+    fn strips() -> Option<Library> {
         let bitcode = match llvm_assemble_text(
             r#"target datalayout = "e-p:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-v128:128:128"
 target triple = "air64_v28-apple-macosx26.0.0"
@@ -516,8 +513,14 @@ define <4 x i32> @strip_fragment(<4 x i32> %count, i32 %instance) memory(none) {
   ret <4 x i32> %sum
 }
 
+define <4 x i32> @strip_plain(i32 %instance) memory(none) {
+  %one = insertelement <4 x i32> poison, i32 %instance, i64 0
+  %all = shufflevector <4 x i32> %one, <4 x i32> poison, <4 x i32> zeroinitializer
+  ret <4 x i32> %all
+}
+
 !air.vertex = !{!0}
-!air.fragment = !{!7}
+!air.fragment = !{!7, !16}
 !air.version = !{!12}
 !air.language_version = !{!13}
 !air.compile_options = !{!14}
@@ -536,16 +539,29 @@ define <4 x i32> @strip_fragment(<4 x i32> %count, i32 %instance) memory(none) {
 !12 = !{i32 2, i32 8, i32 0}
 !13 = !{!"Metal", i32 4, i32 0, i32 0}
 !14 = !{!"air.compile.framebuffer_fetch_enable"}
-!15 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"uint4"}"#,
+!15 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"uint4"}
+!16 = !{ptr @strip_plain, !8, !17}
+!17 = !{!18}
+!18 = !{i32 0, !"air.fragment_input", !"generated(8instancej)", !"air.flat", !"air.arg_type_name", !"uint", !"air.arg_name", !"instance"}"#,
         ) {
             Ok(bitcode) => bitcode,
             Err(AssembleError::Missing(why)) => {
                 eprintln!("SKIPPED: {why}");
-                return;
+                return None;
             }
             Err(error) => panic!("the strip's functions: {error:?}"),
         };
-        let library = Library::from_air(&bitcode).expect("the strip's library");
+        Some(Library::from_air(&bitcode).expect("the strip's library"))
+    }
+
+    /// A four-vertex strip over the whole target, `instances` of it from a base instance other
+    /// than 0, as Core Animation draws a path's coverage, whose fragments write
+    /// `count * 3 + [[instance_id]]`: every texel holds that of each instance in Metal's order
+    /// only where each was drawn whole, under its own `[[instance_id]]` and after the one before
+    /// it. The second draw, indexed, needs no restart after the first.
+    #[test]
+    fn instances_of_a_fetching_strip_draw_in_order_under_their_own_ids() {
+        let Some(library) = strips() else { return };
         let function = |name| {
             StageSource::Function(FunctionDescriptor::new(
                 library.function(name).expect("the function"),
@@ -622,6 +638,132 @@ define <4 x i32> @strip_fragment(<4 x i32> %count, i32 %instance) memory(none) {
                 texel.repeat((SIDE * SIDE) as usize),
                 "{name}"
             );
+        });
+    }
+
+    /// Fetching strips of one instance, which are recorded whole, as Core Animation blits a path's
+    /// coverage where its clip leaves one: after an ordinary draw over the same pixels one
+    /// restarts the rendering, as a split draw does, and reads what that draw wrote. One after
+    /// another fetching draw, or first in its pass, restarts nothing, and a draw of no vertices or
+    /// no instances neither restarts nor comes between two that fetch.
+    #[test]
+    fn a_fetch_draw_recorded_whole_restarts_after_an_ordinary_draw_alone() {
+        let Some(library) = strips() else { return };
+        let function = |name| {
+            StageSource::Function(FunctionDescriptor::new(
+                library.function(name).expect("the function"),
+            ))
+        };
+        let format = PixelFormat::RGBA32Uint;
+        let [plain, fetch] = ["strip_plain", "strip_fragment"].map(|fragment| {
+            let mut desc = RenderPipelineDescriptor::new(function("strip_vertex"));
+            desc.fragment = Some(function(fragment));
+            desc.color_attachments[0] = Some(ColorAttachmentDescriptor::new(format));
+            desc
+        });
+        each_device(Label::FetchWholeStrip, |name, _, device| {
+            if device.core().feedback_loop || device.core().raster_order {
+                return;
+            }
+            device
+                .grant_indices(IndexClass::Texture, 4096, 1)
+                .expect("a texture index");
+            let color = readable(&device, format, 1, 4096);
+            if !color.takes_input() {
+                return;
+            }
+            let [plain, fetch] = [&plain, &fetch].map(|desc| state(name, &device, desc));
+            let queue = device.new_command_queue(4).expect("a queue");
+            // Each pass's draws, whether each fetches, its vertices and instances and its base
+            // instance, and the pass's restarts.
+            let (one, no_vertices, no_instances) = ([4, 1], [0, 1], [4, 0]);
+            for (draws, restarts) in [
+                (&[(true, one, 5), (true, one, 6)][..], 0),
+                (&[(false, one, 3), (true, one, 5), (true, one, 6)], 1),
+                (
+                    &[
+                        (true, one, 4),
+                        (false, one, 3),
+                        (true, one, 5),
+                        (true, one, 6),
+                    ],
+                    1,
+                ),
+                (
+                    &[
+                        (true, one, 4),
+                        (false, one, 3),
+                        (true, no_vertices, 5),
+                        (true, no_instances, 6),
+                    ],
+                    0,
+                ),
+                (
+                    &[
+                        (true, one, 4),
+                        (false, no_vertices, 3),
+                        (false, no_instances, 3),
+                        (true, one, 5),
+                    ],
+                    0,
+                ),
+            ] {
+                let what = format!("{name}: {draws:?}");
+                let command = queue.command_buffer().expect("a command buffer");
+                let mut pass = RenderPassDescriptor::default();
+                let target = &mut pass.color_attachments[0];
+                target.texture = Some(color.clone());
+                target.load_action = LoadAction::Clear;
+                target.clear_color = ClearColor {
+                    red: 0.0,
+                    green: 0.0,
+                    blue: 0.0,
+                    alpha: 1.0,
+                };
+                let before = device.counters().metrics();
+                let mut encoder = command
+                    .render_command_encoder(&pass)
+                    .expect("a render encoder");
+                for &(fetches, [vertices, instances], base) in draws {
+                    encoder
+                        .set_render_pipeline_state(if fetches { &fetch } else { &plain })
+                        .expect("the pipeline state");
+                    encoder
+                        .draw_primitives(PrimitiveType::TriangleStrip, 0, vertices, instances, base)
+                        .unwrap_or_else(|error| panic!("{what}: instance {base}: {error}"));
+                }
+                encoder.end_encoding();
+                run(name, &command);
+                let after = device.counters().metrics();
+                let drawn = || draws.iter().filter(|(_, counts, _)| !counts.contains(&0));
+                assert_eq!(
+                    after.attachment_in_place_reads - before.attachment_in_place_reads,
+                    drawn().filter(|(fetches, ..)| *fetches).count() as u64,
+                    "{what}: one input read per fetching draw"
+                );
+                assert_eq!(
+                    after.rendering_interrupts - before.rendering_interrupts,
+                    restarts,
+                    "{what}: restarts"
+                );
+                let texel: Vec<u8> = [0u32, 0, 0, 1]
+                    .into_iter()
+                    .map(|clear| {
+                        drawn().fold(
+                            clear,
+                            |count, &(fetches, _, base)| {
+                                if fetches { count * 3 + base } else { base }
+                            },
+                        )
+                    })
+                    .flat_map(u32::to_le_bytes)
+                    .collect();
+                assert_eq!(
+                    read(&color, 16),
+                    texel.repeat((SIDE * SIDE) as usize),
+                    "{what}"
+                );
+            }
         });
     }
 
