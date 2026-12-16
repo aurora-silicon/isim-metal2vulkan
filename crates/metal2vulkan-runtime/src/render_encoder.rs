@@ -3192,41 +3192,20 @@ impl RenderCommandEncoder {
             // Binding `c` the view of colour `c` (including second planes below `IN_PLACE_COLORS`)
             // where the pass renders it as its own input, in the general layout it renders it in;
             // the others stay unwritten, as no read takes them (a partially bound binding).
-            let mut infos: Vec<(u32, [vk::DescriptorImageInfo; 1])> = (self.pass.colors.iter())
+            let views = (self.pass.colors.iter())
+                .map(Option::as_ref)
+                .chain(self.pass.planes.iter().map(Some))
                 .take(IN_PLACE_COLORS as usize)
                 .enumerate()
                 .filter_map(|(color, t)| {
-                    let t = t.as_ref().filter(|t| crate::render_pass::own_input(t))?;
-                    let info = vk::DescriptorImageInfo::default()
-                        .image_view(t.attachment.view)
-                        .image_layout(vk::ImageLayout::GENERAL);
-                    Some((color as u32, [info]))
-                })
-                .collect();
-            let metal = self.pass.colors.len();
-            for (j, t) in self.pass.planes.iter().enumerate() {
-                if metal + j >= IN_PLACE_COLORS as usize {
-                    break;
-                }
-                if crate::render_pass::own_input(t) {
-                    let info = vk::DescriptorImageInfo::default()
-                        .image_view(t.attachment.view)
-                        .image_layout(vk::ImageLayout::GENERAL);
-                    infos.push(((metal + j) as u32, [info]));
-                }
-            }
-            let writes: Vec<vk::WriteDescriptorSet> = (infos.iter())
-                .map(|(color, info)| {
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(set)
-                        .dst_binding(*color)
-                        .descriptor_type(vk::DescriptorType::INPUT_ATTACHMENT)
-                        .image_info(info)
-                })
-                .collect();
-            // SAFETY: the set is the command buffer's, which no pending work names; each view is
-            // a colour attachment's of the pass, which the command buffer keeps until it retires.
-            unsafe { core.device.update_descriptor_sets(&writes, &[]) };
+                    let t = t.filter(|t| crate::render_pass::own_input(t))?;
+                    Some((color as u32, t.attachment.view))
+                });
+            with_input_writes(set, views, |writes| {
+                // SAFETY: the set is the command buffer's, which no pending work names; each view
+                // is a colour attachment's, kept by the command buffer until it retires.
+                unsafe { core.device.update_descriptor_sets(writes, &[]) };
+            });
             self.inputs = Some(set);
             self.inputs_bound = false;
         }
@@ -7015,6 +6994,43 @@ fn store_converted(
 #[cfg(test)]
 #[path = "tests/render_offsets.rs"]
 mod offset_tests;
+
+#[cfg(test)]
+#[path = "tests/input_writes.rs"]
+mod input_write_tests;
+
+/// The single set-3 update of a pass: at most the ABI's input colour slots, with holes left
+/// unwritten. Both descriptor arrays live through `write`, without temporary heap storage.
+fn with_input_writes(
+    set: vk::DescriptorSet,
+    mut views: impl Iterator<Item = (u32, vk::ImageView)>,
+    write: impl FnOnce(&[vk::WriteDescriptorSet<'_>]),
+) {
+    let Some(first) = views.next() else {
+        write(&[]);
+        return;
+    };
+    let mut infos = [(0, [vk::DescriptorImageInfo::default()]); IN_PLACE_COLORS as usize];
+    let mut count = 0;
+    for (at, (color, view)) in std::iter::once(first).chain(views).enumerate() {
+        infos[at] = (
+            color,
+            [vk::DescriptorImageInfo::default()
+                .image_view(view)
+                .image_layout(vk::ImageLayout::GENERAL)],
+        );
+        count = at + 1;
+    }
+    let mut writes = [vk::WriteDescriptorSet::default(); IN_PLACE_COLORS as usize];
+    for (at, (color, info)) in writes.iter_mut().zip(&infos[..count]) {
+        *at = vk::WriteDescriptorSet::default()
+            .dst_set(set)
+            .dst_binding(*color)
+            .descriptor_type(vk::DescriptorType::INPUT_ATTACHMENT)
+            .image_info(info);
+    }
+    write(&writes[..count]);
+}
 
 impl Drop for RenderCommandEncoder {
     fn drop(&mut self) {
