@@ -128,7 +128,7 @@ mod on_device {
             pass.color_attachments[0].texture = Some(output.clone());
             pass.color_attachments[1].texture = Some(scratch);
             pass.color_attachments[1].store_action = StoreAction::DontCare;
-            if !device.core().render_pass_inputs {
+            {
                 let mut clipped = pass.clone();
                 clipped.render_area_hint = Some([1, 2, 3, 4]);
                 clipped.color_attachments[0].load_action = LoadAction::Load;
@@ -136,7 +136,7 @@ mod on_device {
                     crate::pass::Pass::check(device.core(), desc).unwrap()
                 };
                 let p = check(&clipped);
-                let area = p.dynamic_area(p.discard);
+                let area = p.area_for_stores(p.discard);
                 assert_eq!(
                     (
                         area.offset.x,
@@ -146,15 +146,15 @@ mod on_device {
                     ),
                     (1, 2, 3, 4)
                 );
-                let full = p.dynamic_area(crate::pass::DiscardMask::EMPTY);
+                let full = p.area_for_stores(crate::pass::DiscardMask::EMPTY);
                 assert_eq!((full.extent.width, full.extent.height), (SIDE, SIDE));
                 clipped.color_attachments[0].load_action = LoadAction::Clear;
                 let clear = check(&clipped);
-                assert!(clear.dynamic_area(clear.discard) == full);
+                assert!(clear.area_for_stores(clear.discard) == full);
                 clipped.color_attachments[0].load_action = LoadAction::Load;
                 clipped.color_attachments[1].store_action = StoreAction::Store;
                 let store = check(&clipped);
-                assert!(store.dynamic_area(store.discard) == full);
+                assert!(store.area_for_stores(store.discard) == full);
             }
             let mut buffers = Buffers::new(&device);
             let positions = buffers.of(&device, &floats(&[-1.0, -1.0, 3.0, -1.0, -1.0, 3.0]));

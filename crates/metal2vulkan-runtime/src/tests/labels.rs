@@ -663,6 +663,7 @@ labels! {
     LaterCellsLines = "later_cells_lines",
     LaterCellsPoints = "later_cells_points",
     Layered = "layered",
+    RenderAreaScratch = "render_area_scratch",
     RenderAreaHintDepthStencil = "render_area_hint_depth_stencil",
     RenderAreaHintAndClearUndefined = "render_area_hint_and_clear_undefined",
     Layouts = "layouts",

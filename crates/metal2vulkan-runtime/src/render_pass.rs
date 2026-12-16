@@ -861,7 +861,16 @@ impl Begun {
             false => &held.begin,
         };
         // SAFETY: the caller records inline commands in this rendering.
-        unsafe { self.begin_with(device, command, pass, object, vk::SubpassContents::INLINE) }
+        unsafe {
+            self.begin_with(
+                device,
+                command,
+                pass,
+                object,
+                DiscardMask::EMPTY,
+                vk::SubpassContents::INLINE,
+            )
+        }
     }
 
     /// Record only the drawing subpass. Its pipeline and framebuffer are compatible with
@@ -892,7 +901,7 @@ impl Begun {
             None => (&self.held.begin, DiscardMask::EMPTY),
         };
         // SAFETY: the caller records inline commands in this final rendering.
-        unsafe { self.begin_with(device, command, pass, object, vk::SubpassContents::INLINE) };
+        unsafe { self.begin_with(device, command, pass, object, mask, vk::SubpassContents::INLINE) };
         mask
     }
 
@@ -918,6 +927,7 @@ impl Begun {
                 command,
                 pass,
                 object,
+                mask,
                 vk::SubpassContents::SECONDARY_COMMAND_BUFFERS,
             )
         };
@@ -930,10 +940,15 @@ impl Begun {
         command: vk::CommandBuffer,
         pass: &Pass,
         object: &Object,
+        discard: DiscardMask,
         contents: vk::SubpassContents,
     ) {
         let held = &self.held;
-        let area = crate::pass::align_render_area(pass.render_area, object.granularity, pass.reach);
+        let area = crate::pass::align_render_area(
+            pass.area_for_stores(discard),
+            object.granularity,
+            pass.reach,
+        );
         let info = vk::RenderPassBeginInfo::default()
             .render_pass(object.pass)
             .framebuffer(held.framebuffer.framebuffer)

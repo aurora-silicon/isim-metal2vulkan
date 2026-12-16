@@ -265,6 +265,8 @@ struct Record {
     /// Every colour attachment of a rendering recorded whose view and image were made while
     /// recording, in the order recorded.
     rendered: Vec<Rendered>,
+    /// Each render pass begin and its actual render area, in recording order.
+    areas: HashMap<vk::Device, Vec<(vk::RenderPass, vk::Rect2D)>>,
     /// Each render pass object made while recording: each attachment's layout as a pass begins
     /// it, where its begin names it, and whether its subpass renders it as a colour attachment.
     render_passes: HashMap<(vk::Device, vk::RenderPass), Begins>,
@@ -1588,6 +1590,11 @@ unsafe extern "system" fn cmd_begin_render_pass2(
     let (device, driver) = driver_of(command_buffer);
     // SAFETY: the caller's begin info.
     let info = unsafe { &*begin };
+    record()
+        .areas
+        .entry(device)
+        .or_default()
+        .push((info.render_pass, info.render_area));
     let (laid, views) = {
         let record = record();
         (
@@ -2579,6 +2586,123 @@ mod on_device {
                 [0, 0, W as i32, H as i32],
                 "{name}: Clear+Store color must keep full reach"
             );
+        });
+    }
+
+    /// The discard variant can skip scratch outside the scissor. A visible clear, a
+    /// late store decision or an interruption must leave the original area in place.
+    #[test]
+    fn render_area_hint_tracks_the_final_memoryless_discard() {
+        use crate::tests::draw::on_device::{descriptor, examples, floats, run, state, Buffers};
+        use crate::{ColorAttachmentDescriptor, PrimitiveType, ScissorRect};
+        let Some(library) = examples() else {
+            return;
+        };
+        let format = PixelFormat::RGBA8Unorm;
+        let mut pipeline = descriptor(&library, "colored_fragment", format);
+        pipeline.color_attachments[1] = Some(ColorAttachmentDescriptor::new(format));
+        let _recording = Recording::start();
+        each_device(Label::RenderAreaScratch, |name, _, device| {
+            if !device.core().render_pass_inputs {
+                return;
+            }
+            let handle = device.core().device.handle();
+            let queue = device.new_command_queue(4).unwrap();
+            let draw = state(name, &device, &pipeline);
+            let mut buffers = Buffers::new(&device);
+            let positions = buffers.of(&device, &floats(&[-1.0, -1.0, 3.0, -1.0, -1.0, 3.0]));
+            let colors = buffers.of(&device, &floats(&[1.0, 0.0, 0.0, 1.0].repeat(3)));
+            let mut td = TextureDescriptor::new(TextureType::Type2D, format, 256, 128);
+            td.usage = TextureUsage::RENDER_TARGET;
+            td.storage_mode = StorageMode::Shared;
+            let output = device.new_texture_for_views(&td).unwrap();
+            td.storage_mode = StorageMode::Memoryless;
+            let scratch = device.new_texture_for_views(&td).unwrap();
+            let mut desc = RenderPassDescriptor::default();
+            desc.color_attachments[0].texture = Some(output.clone());
+            desc.color_attachments[0].clear_color = ClearColor::new(0.0, 1.0, 0.0, 1.0);
+            desc.color_attachments[1].texture = Some(scratch);
+            desc.color_attachments[1].store_action = StoreAction::DontCare;
+            desc.render_area_hint = Some([77, 43, 19, 12]);
+            let whole = Region {
+                origin: [0; 3],
+                size: [256, 128, 1],
+            };
+            let blue = [0, 0, 255, 255].repeat(256 * 128);
+            let mut texels = vec![0; blue.len()];
+            for (load, late, interrupt) in [
+                (LoadAction::Load, false, false),
+                (LoadAction::Clear, false, false),
+                (LoadAction::Load, true, false),
+                (LoadAction::Load, false, true),
+            ] {
+                output
+                    .replace_region(whole, 0, 0, HostBytes::from(&blue[..]), 1024, 0)
+                    .unwrap();
+                desc.color_attachments[0].load_action = load;
+                super::record().areas.entry(handle).or_default().clear();
+                let cb = queue.command_buffer().unwrap();
+                let mut enc = cb.render_command_encoder(&desc).unwrap();
+                enc.set_vertex_buffer(Some(&positions), 0, 0).unwrap();
+                enc.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
+                enc.set_render_pipeline_state(&draw).unwrap();
+                enc.set_scissor_rect(ScissorRect {
+                    x: 77,
+                    y: 43,
+                    width: 19,
+                    height: 12,
+                });
+                enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
+                    .unwrap();
+                assert!(enc.stores_deferred(), "{name}: expected a deferred draw");
+                if late {
+                    enc.set_color_store_action(StoreAction::DontCare, 1)
+                        .unwrap();
+                }
+                if interrupt {
+                    enc.interrupt_for_test().unwrap();
+                }
+                enc.end_encoding();
+                let areas = super::record().areas[&handle].clone();
+                assert!(!areas.is_empty(), "{name}");
+                for (object, area) in areas {
+                    let mut expected = vk::Rect2D::default().extent(vk::Extent2D {
+                        width: 256,
+                        height: 128,
+                    });
+                    if !late && !interrupt && load == LoadAction::Load {
+                        // SAFETY: the unsubmitted command buffer keeps the pass alive.
+                        let grain =
+                            unsafe { device.core().device.get_render_area_granularity(object) };
+                        let rect = vk::Rect2D::default()
+                            .offset(vk::Offset2D { x: 77, y: 43 })
+                            .extent(vk::Extent2D {
+                                width: 19,
+                                height: 12,
+                            });
+                        expected = crate::pass::align_render_area(rect, grain, [256, 128]);
+                    }
+                    assert!(
+                        area == expected,
+                        "{name}: {load:?}, late={late}, interrupt={interrupt}"
+                    );
+                }
+                run(name, &cb);
+                output.get_bytes(&mut texels, 1024, 0, whole, 0, 0).unwrap();
+                for (at, px) in texels.as_chunks::<4>().0.iter().enumerate() {
+                    let want = if (77..96).contains(&(at % 256)) && (43..55).contains(&(at / 256)) {
+                        [255, 0, 0, 255]
+                    } else if load == LoadAction::Clear {
+                        [0, 255, 0, 255]
+                    } else {
+                        [0, 0, 255, 255]
+                    };
+                    assert_eq!(
+                        *px, want,
+                        "{name}: pixel {at}, {load:?}, late={late}, interrupt={interrupt}"
+                    );
+                }
+            }
         });
     }
 

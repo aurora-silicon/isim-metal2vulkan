@@ -488,7 +488,7 @@ pub struct RenderPassDescriptor {
     /// No Metal counterpart: optional Vulkan `renderArea` hint (`[x, y, width, height]`) when the
     /// caller knows every draw in the pass is clipped within this rectangle. Applied only when
     /// load/store semantics preserve pixels outside the rectangle (every color loads or is
-    /// memoryless scratch discarded at the end of single-sample dynamic rendering,
+    /// memoryless scratch discarded at the end of a single-sample colour-only pass,
     /// any depth/stencil attachment loads or has `StoreAction::DontCare`, no resolves, no YCbCr or
     /// stand-in copies). `None` renders the full pass reach.
     pub render_area_hint: Option<[u32; 4]>,
@@ -1399,7 +1399,7 @@ impl Pass {
     // A scratch clear may be clipped only if it will actually be discarded.
     // On an interruption, late store or inline fallback, the clear must cover
     // the full attachment so that resumed draws can read it anywhere.
-    pub(crate) fn dynamic_area(&self, discard: DiscardMask) -> vk::Rect2D {
+    pub(crate) fn area_for_stores(&self, discard: DiscardMask) -> vk::Rect2D {
         if self.discard.colors & !discard.colors != 0 {
             vk::Rect2D {
                 offset: vk::Offset2D::default(),
@@ -1451,7 +1451,7 @@ impl Pass {
             }
         });
         let area = align_render_area(
-            self.dynamic_area(discard),
+            self.area_for_stores(discard),
             vk::Extent2D {
                 width: REACH,
                 height: REACH,
@@ -1987,11 +1987,9 @@ impl Pass {
             let mut has_target = false;
             let mut safe = !pass.resolving;
             if safe {
-                // Only dynamic rendering can recheck the selected store ops
-                // below. A nonempty discard mask already excludes extra planes,
-                // layered targets, copies and visibility queries.
-                let scratch = !core.render_pass_inputs
-                    && pass.samples == vk::SampleCountFlags::TYPE_1
+                // Both paths check the actual store mask at begin time. A nonempty
+                // discard mask excludes extra planes, layers, copies and visibility queries.
+                let scratch = pass.samples == vk::SampleCountFlags::TYPE_1
                     && pass.depth.is_none()
                     && pass.stencil.is_none();
                 for (i, t) in pass
