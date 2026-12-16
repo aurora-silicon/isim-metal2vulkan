@@ -74,6 +74,7 @@ mod tests;
 mod texture;
 mod times;
 mod visibility;
+mod vk12;
 
 pub use arrays::{IndexClass, IndexGrant, ResourceId};
 pub use blit::{BlitCommandEncoder, BlitOption, BufferLayout, TexturePlace};

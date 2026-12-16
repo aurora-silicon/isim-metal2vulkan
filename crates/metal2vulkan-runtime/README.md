@@ -7690,14 +7690,20 @@ two of them flushes it: a draw took about 490 ns more on a Radeon RX 7900 XTX wi
 ## Floor
 
 The runtime requires Vulkan 1.3 and every extension, feature, limit, queue family and memory type
-below, of the instance and of every device. `PhysicalDevice::check` decides for one physical
+below, of the instance and of every device, where a Vulkan 1.2 device counts as Vulkan 1.3 by its
+promoted extensions (below). `PhysicalDevice::check` decides for one physical
 device, with no unsafe call: it returns what the device offers above the floor
 (`floor::Capabilities`), or `floor::BelowFloor`, a typed refusal that names every item the device
 lacks (`floor::Missing`: the version, an extension, a feature, a limit, the queue family, a
-memory type or a set layout). A Vulkan 1.2 device is read on past its version: its Vulkan 1.3
-features through the extensions Vulkan 1.3 promoted (`floor::PROMOTED`), which it reports where it
-lists them, so its refusal names the version and every other item it lacks, the list a driver
-below 1.3 (such as Mesa's Dozen) needs to know how far it is from the floor. A device below 1.2 is
+memory type or a set layout). A Vulkan 1.2 device is no further below the floor than what it
+lacks: its Vulkan 1.3 features are read through the extensions Vulkan 1.3 promoted
+(`floor::PROMOTED`), which it reports where it lists them, each one it lacks is named on its own,
+and a device that reports every one is above the floor. Device creation then enables the promoted
+extensions it lists and chains their feature structures instead of
+`VkPhysicalDeviceVulkan13Features`, its Vulkan 1.3 commands load by those extensions' names, the
+two device-level memory requirement queries it may not answer are answered from a buffer or image
+made for the question (`crate::vk12`), and a buffer's bound is its `maxMemoryAllocationSize`.
+Mesa's Dozen, Vulkan on Direct3D 12 and WSL 2's driver, is such a device. A device below 1.2 is
 named by its version alone. `Device::new` makes the last choice, of memory
 types, on the created device, and asks the last item there: that the device supports both of the
 runtime's descriptor set layouts, the empty set 0 and set 1 of the arrays
@@ -7714,16 +7720,26 @@ of descriptors alone, refuses set 1 (`Missing::SetLayout`; MoltenVK 1.4.2).
 
 ### Extensions
 
-Presenting runs on the runtime's own device; nothing is exported or imported.
+Presenting runs on the runtime's own device, where it lists `VK_KHR_swapchain`; nothing is
+exported or imported.
 
 | Extension | Where | Used for |
 |---|---|---|
 | `VK_KHR_surface` | instance | presenting |
-| `VK_KHR_swapchain` | device | presenting |
 | `VK_EXT_robustness2` | device | null descriptors, and image reads out of range answered by the device |
+| `VK_EXT_subgroup_size_control` | device of Vulkan 1.2, where listed | on a Vulkan 1.2 device, the Vulkan 1.3 feature it was promoted to: `subgroupSizeControl` and `computeFullSubgroups` (Floor, above) |
+| `VK_EXT_image_robustness` | device of Vulkan 1.2, where listed | on a Vulkan 1.2 device, the Vulkan 1.3 feature it was promoted to: `robustImageAccess` (Floor, above) |
+| `VK_EXT_shader_demote_to_helper_invocation` | device of Vulkan 1.2, where listed | on a Vulkan 1.2 device, the Vulkan 1.3 feature it was promoted to: `shaderDemoteToHelperInvocation` (Floor, above) |
+| `VK_KHR_shader_terminate_invocation` | device of Vulkan 1.2, where listed | on a Vulkan 1.2 device, the Vulkan 1.3 feature it was promoted to: `shaderTerminateInvocation` (Floor, above) |
+| `VK_KHR_zero_initialize_workgroup_memory` | device of Vulkan 1.2, where listed | on a Vulkan 1.2 device, the Vulkan 1.3 feature it was promoted to: `shaderZeroInitializeWorkgroupMemory` (Floor, above) |
+| `VK_KHR_synchronization2` | device of Vulkan 1.2, where listed | on a Vulkan 1.2 device, the Vulkan 1.3 feature it was promoted to: `synchronization2`, and its commands by their KHR names (Floor, above) |
+| `VK_KHR_maintenance4` | device of Vulkan 1.2, where listed | on a Vulkan 1.2 device, the Vulkan 1.3 feature it was promoted to: `maintenance4`, and the device-level memory requirement queries (Floor, above) |
+| `VK_KHR_dynamic_rendering` | device of Vulkan 1.2, where listed | on a Vulkan 1.2 device, the Vulkan 1.3 feature it was promoted to: `dynamicRendering`, and its commands by their KHR names (Floor, above) |
+| `VK_EXT_pipeline_creation_cache_control` | device of Vulkan 1.2, where listed | on a Vulkan 1.2 device, the Vulkan 1.3 feature it was promoted to: `pipelineCreationCacheControl` (Floor, above) |
 | `VK_KHR_calibrated_timestamps` | device, the first listed whose query holds both time domains | GPU times on the host clock: the device reads its own clock (`VK_TIME_DOMAIN_DEVICE_KHR`) and the host's (`floor::TIME_DOMAINS`) together; a device whose query qualifies neither extension places them by its completions (Chosen by a query) |
 | `VK_EXT_calibrated_timestamps` | device, the first listed whose query holds both time domains | the same, where the KHR, which was promoted from it with the same commands and structures, does not qualify |
 | `VK_EXT_line_rasterization` | device, where listed with its feature | lines drawn by Bresenham's rule, through the Bresenham-line feature below; every venue's driver lists this name (RADV, ANV, lavapipe, NVIDIA's, KosmicKrisp, and the UHD 630's Windows driver, a Vulkan 1.3 device); Mesa's Dozen (WSL 2) does not, and draws lines by its default rule (Bresenham lines, below) |
+| `VK_KHR_swapchain` | device, where listed | presenting, for a consumer that presents on the runtime's device; Mesa's Dozen built without a window system (WSL 2) lists none |
 | `VK_KHR_shader_maximal_reconvergence` | device, where listed | SIMD groups that reconverge as Metal's do |
 | `VK_KHR_shader_subgroup_uniform_control_flow` | device, where listed | SIMD groups' reconvergence where maximal reconvergence is not offered |
 | `VK_KHR_shader_quad_control` | device, where listed | a fragment function's group operations over other lanes, through the quad-control feature below |
@@ -7815,9 +7831,7 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
 | `timelineSemaphore` | `VkPhysicalDeviceVulkan12Features` | submission and completion |
 | `hostQueryReset` | `VkPhysicalDeviceVulkan12Features` | a command buffer's timestamp and occlusion queries reset on the host as it retires |
 | `synchronization2` | `VkPhysicalDeviceVulkan13Features` | barriers, layout changes and submission |
-| `maintenance4` | `VkPhysicalDeviceVulkan13Features` | nothing of the runtime's own; Vulkan 1.3 requires it, and the translator's description states it enabled, so its modules are valid under it (`spirv-val --allow-localsizeid`) |
 | `dynamicRendering` | `VkPhysicalDeviceVulkan13Features` | render passes |
-| `pipelineCreationCacheControl` | `VkPhysicalDeviceVulkan13Features` | a kernel past the stage bound created from its helper's cache data alone, never compiled in the process (Kernels past the stage bound); Vulkan 1.3 requires it |
 
 ### Portability features
 
@@ -7942,6 +7956,34 @@ rasterization extension.
 | Bresenham-line feature | Structure | Used for |
 |---|---|---|
 | `bresenhamLines` | `VkPhysicalDeviceLineRasterizationFeaturesEXT` | a line drawn by Metal's rule, the pixels whose diamond it exits |
+
+### Maintenance4
+
+Where the device reports the feature below, device creation enables it, and the translator's
+description states it enabled: its modules declare a kernel's size by `LocalSizeId` (`spirv-val
+--allow-localsizeid`), and by `LocalSize` on a device without it. Vulkan 1.3 requires it; a
+Vulkan 1.2 device offers it through `VK_KHR_maintenance4`. Where the device answers no
+`vkGetDeviceBufferMemoryRequirements` or `vkGetDeviceImageMemoryRequirements` (a Vulkan 1.2 device
+without that extension, such as Mesa's Dozen on WSL 2), the runtime answers them from a buffer or
+image made for the question, asked and destroyed (`crate::vk12`).
+
+| Maintenance4 feature | Structure | Used for |
+|---|---|---|
+| `maintenance4` | `VkPhysicalDeviceVulkan13Features` | the translator's `LocalSizeId` |
+
+### Cache control
+
+Where the device reports the feature below, device creation enables it, and a kernel past the
+stage bound is created from its helper's cache data alone, with
+`VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT`, never compiled in this process
+(Kernels past the stage bound). On a device without it the kernel is created from the same data
+with no flag: the driver takes the data where it can, and compiles the kernel in this process
+where it cannot. Vulkan 1.3 requires it; a Vulkan 1.2 device offers it through
+`VK_EXT_pipeline_creation_cache_control`, and Mesa's Dozen (WSL 2) does not.
+
+| Cache-control feature | Structure | Used for |
+|---|---|---|
+| `pipelineCreationCacheControl` | `VkPhysicalDeviceVulkan13Features` | a kernel past the stage bound created from its helper's cache data alone |
 
 ### Quad control
 

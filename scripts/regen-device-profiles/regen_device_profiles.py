@@ -102,7 +102,6 @@ RUNTIME_FLOOR_BLOCK = "m2v_runtime_floor"
 REQUIRED_FEATURES_BLOCK = "m2v_required_features"
 RUNTIME_FLOOR = {
     "extensions": {
-        "VK_KHR_swapchain": 1,
         "VK_EXT_robustness2": 1,
     },
     "features": {
@@ -135,8 +134,7 @@ RUNTIME_FLOOR = {
         "VkPhysicalDeviceVulkan13Features": {member: True for member in (
             "subgroupSizeControl", "computeFullSubgroups", "robustImageAccess",
             "shaderDemoteToHelperInvocation", "shaderTerminateInvocation",
-            "shaderZeroInitializeWorkgroupMemory", "synchronization2", "dynamicRendering",
-            "pipelineCreationCacheControl", "maintenance4")},
+            "shaderZeroInitializeWorkgroupMemory", "synchronization2", "dynamicRendering")},
         "VkPhysicalDeviceRobustness2FeaturesEXT": {"nullDescriptor": True,
                                                    "robustImageAccess2": True},
     },
@@ -164,14 +162,16 @@ RUNTIME_FLOOR = {
 }
 
 # The block `runtime-typical` adds beside the floor's: what metal2vulkan-runtime enables where a
-# device reports it and every venue's Vulkan 1.3 driver reports (`floor.rs`: `LINE_EXTENSIONS`,
-# `ONE_FORM`, `LARGE_POINTS` and `BRESENHAM_LINES`), so the translator's and validation's tests of
-# those forms run on the floor's device with them. Mesa's Dozen (WSL 2) reports none of them; the
+# device reports or lists it and every venue's Vulkan 1.3 driver does (`floor.rs`:
+# `LINE_EXTENSIONS`, `VK_KHR_swapchain` of `OPTIONAL_EXTENSIONS`, `ONE_FORM`, `LARGE_POINTS`,
+# `BRESENHAM_LINES`, `MAINTENANCE4` and `CACHE_CONTROL`), so the translator's and validation's tests
+# of those forms run on the floor's device with them. Mesa's Dozen (WSL 2) reports none of them; the
 # floor alone (`runtime-floor`) is that device. A runtime test
 # (`the_typical_profile_states_the_floor_and_its_one_form_features`) holds it equal to floor.rs.
 RUNTIME_TYPICAL_BLOCK = "m2v_runtime_typical"
 RUNTIME_TYPICAL = {
     "extensions": {
+        "VK_KHR_swapchain": 1,
         "VK_EXT_line_rasterization": 1,
     },
     "features": {
@@ -180,6 +180,8 @@ RUNTIME_TYPICAL = {
             "multiViewport", "dualSrcBlend", "largePoints")},
         "VkPhysicalDeviceVulkan12Features": {member: True for member in (
             "shaderOutputLayer", "shaderOutputViewportIndex")},
+        "VkPhysicalDeviceVulkan13Features": {member: True for member in (
+            "maintenance4", "pipelineCreationCacheControl")},
         "VkPhysicalDeviceLineRasterizationFeaturesEXT": {"bresenhamLines": True},
     },
 }
@@ -1498,8 +1500,9 @@ def derive(registry, data, source, formats):
         required.append(RUNTIME_TYPICAL_BLOCK)
         provenance["rule"] += (f"; plus the {RUNTIME_TYPICAL_BLOCK} block: the extension and "
                                "features metal2vulkan-runtime enables where reported that every "
-                               "Vulkan 1.3 venue reports (floor.rs's LINE_EXTENSIONS, ONE_FORM, "
-                               "LARGE_POINTS and BRESENHAM_LINES)")
+                               "Vulkan 1.3 venue reports (floor.rs's LINE_EXTENSIONS, "
+                               "VK_KHR_swapchain, ONE_FORM, LARGE_POINTS, BRESENHAM_LINES, "
+                               "MAINTENANCE4 and CACHE_CONTROL)")
     # A feature a block requires that fixes a property (FEATURE_EXACT_PROPERTIES) or conditions a
     # limit (FEATURE_LIMITS) states its value where a block states the value without the feature.
     required_true = {member for block in capabilities.values()

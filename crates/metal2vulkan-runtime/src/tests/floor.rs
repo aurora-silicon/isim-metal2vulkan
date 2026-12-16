@@ -8,13 +8,13 @@ use crate::floor::{
     choose, decide, flag_names, limits, vulkan_name, BelowFloor, Features, IndirectCommandLimits,
     MemoryTypes, Missing, Promoted, Queried, ALPHA_TO_ONE, ATTACHMENT_READS,
     ATTACHMENT_READ_EXTENSIONS, BARYCENTRICS, BARYCENTRIC_EXTENSIONS, BORDER_SWIZZLE,
-    BORDER_SWIZZLE_EXTENSIONS, BRESENHAM_LINES, CALIBRATED_TIMESTAMP_EXTENSIONS, DEVICE_EXTENSIONS,
-    EXTENDED_DYNAMIC_STATE, FAULT_REPORTS, FILL_MODES, INDIRECT_COMMANDS, INSTANCE_EXTENSIONS,
-    LARGE_POINTS, LINEAR_ATTACHMENTS, LINE_EXTENSIONS, LOCAL_READ_EXTENSIONS, MEMORY_FLAG_NAMES,
-    MIN_LOD_CLAMPS, ONE_FORM, OPTIONAL, OPTIONAL_EXTENSIONS, OPTIONAL_INSTANCE_EXTENSIONS,
-    PIPELINE_ROBUSTNESS, PIXEL_INTERLOCK, PORTABILITY, PORTABILITY_STATED, PRIVATE_MEMORY,
-    PROMOTED, QUAD_CONTROL, REQUIRED, RING_MEMORY, SHARED_MEMORY, STEP_RATES,
-    TILE_IMAGE_EXTENSIONS, TIMESTAMP_BITS, TIME_DOMAINS, VERSION,
+    BORDER_SWIZZLE_EXTENSIONS, BRESENHAM_LINES, CACHE_CONTROL, CALIBRATED_TIMESTAMP_EXTENSIONS,
+    DEVICE_EXTENSIONS, EXTENDED_DYNAMIC_STATE, FAULT_REPORTS, FILL_MODES, INDIRECT_COMMANDS,
+    INSTANCE_EXTENSIONS, LARGE_POINTS, LINEAR_ATTACHMENTS, LINE_EXTENSIONS, LOCAL_READ_EXTENSIONS,
+    MAINTENANCE4, MEMORY_FLAG_NAMES, MIN_LOD_CLAMPS, ONE_FORM, OPTIONAL, OPTIONAL_EXTENSIONS,
+    OPTIONAL_INSTANCE_EXTENSIONS, PIPELINE_ROBUSTNESS, PIXEL_INTERLOCK, PORTABILITY,
+    PORTABILITY_STATED, PRIVATE_MEMORY, PROMOTED, QUAD_CONTROL, REQUIRED, RING_MEMORY,
+    SHARED_MEMORY, STEP_RATES, TILE_IMAGE_EXTENSIONS, TIMESTAMP_BITS, TIME_DOMAINS, VERSION,
 };
 use ash::vk;
 use std::collections::BTreeSet;
@@ -543,7 +543,7 @@ fn each_missing_feature_is_named() {
     const CORE: &str = "VkPhysicalDeviceFeatures";
     const ROBUSTNESS2: &str = "VkPhysicalDeviceRobustness2FeaturesEXT";
     type Clear = fn(&mut Features);
-    let cases: [(Clear, Missing); 58] = [
+    let cases: [(Clear, Missing); 56] = [
         (
             |f| f.vulkan12.buffer_device_address = vk::FALSE,
             feature(V12, "bufferDeviceAddress"),
@@ -743,14 +743,6 @@ fn each_missing_feature_is_named() {
         (
             |f| f.vulkan13.dynamic_rendering = vk::FALSE,
             feature(V13, "dynamicRendering"),
-        ),
-        (
-            |f| f.vulkan13.pipeline_creation_cache_control = vk::FALSE,
-            feature(V13, "pipelineCreationCacheControl"),
-        ),
-        (
-            |f| f.vulkan13.maintenance4 = vk::FALSE,
-            feature(V13, "maintenance4"),
         ),
         (
             |f| f.robustness2.null_descriptor = vk::FALSE,
@@ -1314,20 +1306,36 @@ fn a_device_below_vulkan_1_2_is_named_by_its_version() {
         missing,
         Missing::Version(vk::make_api_version(0, 1, 1, 130))
     );
-    assert_eq!(missing.to_string(), "Vulkan 1.1.130, below 1.3");
+    assert_eq!(missing.to_string(), "Vulkan 1.1.130, below 1.2");
 }
 
+/// A Vulkan 1.2 device whose promoted extensions report every Vulkan 1.3 feature the floor
+/// requires is above the floor, as Mesa's Dozen (WSL 2) is meant to be: device creation enables the
+/// promoted extensions it lists. One that lacks some is named by each item it lacks, never by its
+/// version.
 #[test]
-fn a_vulkan_1_2_device_is_named_by_its_version_and_everything_else_it_lacks() {
+fn a_vulkan_1_2_device_is_named_by_everything_it_lacks_never_by_its_version() {
     let mut device = at_the_floor();
     device.version = vk::make_api_version(0, 1, 2, 198);
-    let missing = only_missing(&device);
-    assert_eq!(
-        missing,
-        Missing::Version(vk::make_api_version(0, 1, 2, 198))
-    );
-    assert_eq!(missing.to_string(), "Vulkan 1.2.198, below 1.3");
+    device
+        .extensions
+        .extend(PROMOTED.iter().map(|&name| name.to_owned()));
+    let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+    for &name in PROMOTED {
+        assert!(
+            capabilities.extensions.contains(&name),
+            "{} is not enabled",
+            name.to_string_lossy()
+        );
+    }
+    // A Vulkan 1.3 device enables none of them: their features are its own.
+    device.version = vk::make_api_version(0, 1, 3, 0);
+    let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+    for &name in PROMOTED {
+        assert!(!capabilities.extensions.contains(&name));
+    }
 
+    device.version = vk::make_api_version(0, 1, 2, 198);
     device.features.vulkan13.dynamic_rendering = vk::FALSE;
     device.features.core.independent_blend = vk::FALSE;
     device
@@ -1339,7 +1347,6 @@ fn a_vulkan_1_2_device_is_named_by_its_version_and_everything_else_it_lacks() {
     assert_eq!(
         below.missing,
         [
-            Missing::Version(vk::make_api_version(0, 1, 2, 198)),
             Missing::Extension(ash::ext::robustness2::NAME),
             feature("VkPhysicalDeviceFeatures", "independentBlend"),
             feature("VkPhysicalDeviceVulkan13Features", "dynamicRendering"),
@@ -1392,7 +1399,6 @@ fn every_missing_item_is_named_at_once() {
     assert_eq!(
         below.missing,
         [
-            Missing::Extension(ash::khr::swapchain::NAME),
             Missing::Extension(ash::ext::robustness2::NAME),
             feature("VkPhysicalDeviceFeatures", "shaderInt64"),
             feature("VkPhysicalDeviceVulkan13Features", "dynamicRendering"),
@@ -1414,7 +1420,7 @@ fn every_missing_item_is_named_at_once() {
     );
     assert_eq!(
         below.to_string(),
-        "the device is below the runtime's floor: it lacks VK_KHR_swapchain; \
+        "the device is below the runtime's floor: it lacks \
          VK_EXT_robustness2; VkPhysicalDeviceFeatures.shaderInt64; VkPhysicalDeviceVulkan13Features.dynamicRendering; \
          maxColorAttachments 4, below 8; a queue family with graphics and compute; a memory \
          type with VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | \
@@ -2236,6 +2242,11 @@ fn the_readme_states_the_floor() {
         )
         .chain(DEVICE_EXTENSIONS.iter().map(|name| (name, "device")))
         .chain(
+            PROMOTED
+                .iter()
+                .map(|name| (name, "device of Vulkan 1.2, where listed")),
+        )
+        .chain(
             LINE_EXTENSIONS
                 .iter()
                 .map(|name| (name, "device, where listed with its feature")),
@@ -2336,6 +2347,14 @@ fn the_readme_states_the_floor() {
         (
             ["Bresenham-line feature", "Structure", "Used for"],
             BRESENHAM_LINES,
+        ),
+        (
+            ["Maintenance4 feature", "Structure", "Used for"],
+            MAINTENANCE4,
+        ),
+        (
+            ["Cache-control feature", "Structure", "Used for"],
+            CACHE_CONTROL,
         ),
         (
             ["Quad-control feature", "Structure", "Used for"],
@@ -2531,8 +2550,8 @@ fn the_typical_profile_states_the_floor_and_its_one_form_features() {
         .keys()
         .cloned()
         .collect();
-    let code: BTreeSet<String> = LINE_EXTENSIONS
-        .iter()
+    let code: BTreeSet<String> = (LINE_EXTENSIONS.iter())
+        .chain([&ash::khr::swapchain::NAME])
         .map(|name| name.to_string_lossy().into_owned())
         .collect();
     assert_eq!(stated, code, "the typical profile's extensions");
@@ -2550,6 +2569,8 @@ fn the_typical_profile_states_the_floor_and_its_one_form_features() {
     let code: BTreeSet<(String, String)> = (ONE_FORM.iter())
         .chain(LARGE_POINTS)
         .chain(BRESENHAM_LINES)
+        .chain(MAINTENANCE4)
+        .chain(CACHE_CONTROL)
         .map(|feature| (feature.structure.to_string(), vulkan_name(feature.member)))
         .collect();
     assert_eq!(stated, code, "the typical profile's features");

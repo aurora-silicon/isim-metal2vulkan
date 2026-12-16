@@ -302,6 +302,11 @@ pub(crate) struct Core {
     pub(crate) local_read: bool,
     /// `floor::Capabilities::local_read_multisampled`: local reads in a multisampled pass too.
     pub(crate) local_read_multisampled: bool,
+    /// Device creation enabled `pipelineCreationCacheControl` (`floor::CACHE_CONTROL`): a kernel
+    /// past the stage bound is created from its helper's cache data with
+    /// `VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT` (`crate::stage`); without it,
+    /// from the same data with no flag.
+    pub(crate) cache_control: bool,
     /// Without the loop, every pass renders through a render pass object (`crate::render_pass`):
     /// the render pass objects the device keeps.
     pub(crate) render_passes: crate::render_pass::RenderPasses,
@@ -840,14 +845,63 @@ impl Device {
             sparse_binding: core.sparse_binding | vk::Bool32::from(sparse),
             ..core
         };
+        // A Vulkan 1.2 device takes no `VkPhysicalDeviceVulkan13Features`: its Vulkan 1.3
+        // features go in through the structures of the promoted extensions device creation
+        // enables (`floor::PROMOTED`), and its Vulkan 1.3 commands load by those extensions' names
+        // (`crate::vk12`).
+        // SAFETY: as for the floor check.
+        let api_version = unsafe { vk_instance.get_physical_device_properties(raw) }.api_version;
+        let below = api_version < floor::VERSION;
+        let mut promoted = floor::Promoted::of(&vulkan13);
         let mut features = vk::PhysicalDeviceFeatures2::default()
             .features(core)
             .push_next(&mut vulkan11)
             .push_next(&mut vulkan12)
-            .push_next(&mut vulkan13)
             .push_next(&mut robustness2);
         // An optional extension's structure goes in only where the extension is enabled.
         let enabled = |name: &std::ffi::CStr| capabilities.extensions.contains(&name);
+        if !below {
+            features = features.push_next(&mut vulkan13);
+        } else {
+            let floor::Promoted {
+                subgroup_size_control,
+                image_robustness,
+                demote,
+                terminate,
+                zero_initialize,
+                synchronization2,
+                maintenance4,
+                dynamic_rendering,
+                cache_control,
+            } = &mut promoted;
+            if enabled(ash::ext::subgroup_size_control::NAME) {
+                features = features.push_next(subgroup_size_control);
+            }
+            if enabled(ash::ext::image_robustness::NAME) {
+                features = features.push_next(image_robustness);
+            }
+            if enabled(ash::ext::shader_demote_to_helper_invocation::NAME) {
+                features = features.push_next(demote);
+            }
+            if enabled(ash::khr::shader_terminate_invocation::NAME) {
+                features = features.push_next(terminate);
+            }
+            if enabled(ash::khr::zero_initialize_workgroup_memory::NAME) {
+                features = features.push_next(zero_initialize);
+            }
+            if enabled(ash::khr::synchronization2::NAME) {
+                features = features.push_next(synchronization2);
+            }
+            if enabled(ash::khr::maintenance4::NAME) {
+                features = features.push_next(maintenance4);
+            }
+            if enabled(ash::khr::dynamic_rendering::NAME) {
+                features = features.push_next(dynamic_rendering);
+            }
+            if enabled(ash::ext::pipeline_creation_cache_control::NAME) {
+                features = features.push_next(cache_control);
+            }
+        }
         if enabled(ash::ext::line_rasterization::NAME) {
             features = features.push_next(&mut line_rasterization);
         }
@@ -934,6 +988,13 @@ impl Device {
         // `extension::choose` that it offers each of the consumer's and its features.
         let device = unsafe { vk_instance.create_device(raw, &info, None) }
             .map_err(Error::vulkan("vkCreateDevice"))?;
+        // A Vulkan 1.2 device's Vulkan 1.3 commands, by their promoted extensions' names, and the
+        // runtime's own answers where it has none (`crate::vk12`).
+        let device = match below {
+            // SAFETY: the device was made from `vk_instance` just now, of Vulkan 1.2.
+            true => unsafe { crate::vk12::reload(vk_instance, &device) },
+            false => device,
+        };
         // The layouts its commands name, and the queues it was made with, gets and submits on,
         // where a test records them (`tests::layouts`).
         // SAFETY: the device was made from `vk_instance` with `info` just now, and nothing has
@@ -946,10 +1007,12 @@ impl Device {
         let mut vulkan13 = vk::PhysicalDeviceVulkan13Properties::default();
         let mut properties = vk::PhysicalDeviceProperties2::default()
             .push_next(&mut vulkan11)
-            .push_next(&mut vulkan12)
-            .push_next(&mut vulkan13);
-        // SAFETY: as for the floor check; the device is Vulkan 1.3, which defines the three
-        // structures.
+            .push_next(&mut vulkan12);
+        if !below {
+            properties = properties.push_next(&mut vulkan13);
+        }
+        // SAFETY: as for the floor check; `VkPhysicalDeviceVulkan13Properties` is chained only on
+        // a device of Vulkan 1.3, which defines it, the other two on every device the floor takes.
         unsafe { vk_instance.get_physical_device_properties2(raw, &mut properties) };
         answer(&mut properties.properties.limits);
         let max_allocations = properties.properties.limits.max_memory_allocation_count;
@@ -1074,6 +1137,16 @@ impl Device {
         let limits = &properties.properties.limits;
         // The sampler arrays' two defaults count against the device's samplers too.
         let sampler_cap = limits.max_sampler_allocation_count.saturating_sub(2);
+        if below {
+            // A Vulkan 1.2 device: a buffer is bound by its allocation size alone (no
+            // `maxBufferSize` without `maintenance4`'s properties), and a texel buffer's offset by
+            // Vulkan 1.0's alignment, never a single texel's.
+            vulkan13.max_buffer_size = vulkan11.max_memory_allocation_size;
+            vulkan13.uniform_texel_buffer_offset_alignment_bytes =
+                limits.min_texel_buffer_offset_alignment;
+            vulkan13.storage_texel_buffer_offset_alignment_bytes =
+                limits.min_texel_buffer_offset_alignment;
+        }
         let max_block_len = vulkan11
             .max_memory_allocation_size
             .min(vulkan13.max_buffer_size);
@@ -1144,6 +1217,11 @@ impl Device {
             tile_image_color_read: capabilities.tile_image_color_read,
             local_read: capabilities.local_read,
             local_read_multisampled: capabilities.local_read_multisampled,
+            cache_control: capabilities
+                .features
+                .vulkan13
+                .pipeline_creation_cache_control
+                == vk::TRUE,
             render_passes,
             fault,
             mesh,
@@ -1966,11 +2044,18 @@ unsafe fn consumer_features(
     let mut vulkan11 = vk::PhysicalDeviceVulkan11Features::<'static>::default();
     let mut vulkan12 = vk::PhysicalDeviceVulkan12Features::<'static>::default();
     let mut vulkan13 = vk::PhysicalDeviceVulkan13Features::<'static>::default();
+    // SAFETY: the caller's contract.
+    let api_version = unsafe { instance.get_physical_device_properties(raw) }.api_version;
     let mut features = vk::PhysicalDeviceFeatures2::default()
         .push_next(&mut vulkan11)
-        .push_next(&mut vulkan12)
-        .push_next(&mut vulkan13);
-    // SAFETY: the caller's contract; the structures are Vulkan 1.3's and live through the call.
+        .push_next(&mut vulkan12);
+    // A Vulkan 1.2 device takes no `VkPhysicalDeviceVulkan13Features`; no consumer feature is one
+    // of its members.
+    if api_version >= floor::VERSION {
+        features = features.push_next(&mut vulkan13);
+    }
+    // SAFETY: the caller's contract; each structure is one the device's version defines, and
+    // lives through the call.
     unsafe { instance.get_physical_device_features2(raw, &mut features) };
     let core = features.features;
     vulkan11.p_next = std::ptr::null_mut();

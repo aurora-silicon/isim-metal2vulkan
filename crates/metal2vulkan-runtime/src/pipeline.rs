@@ -3309,7 +3309,12 @@ impl Kernel {
                 // The cache is made of the pipeline's entry alone, and the module of the
                 // kernel's words for this create alone.
                 crate::stage::made(core, heavy, &stage, words, |cache, module| {
-                    let flags = vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED;
+                    // Without cache control (`Core::cache_control`), the same data with no
+                    // flag: the driver takes it where it can, and compiles here where not.
+                    let flags = match core.cache_control {
+                        true => vk::PipelineCreateFlags::FAIL_ON_PIPELINE_COMPILE_REQUIRED,
+                        false => vk::PipelineCreateFlags::empty(),
+                    };
                     create(module, cache, flags)
                 })
             }
