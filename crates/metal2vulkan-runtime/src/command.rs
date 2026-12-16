@@ -208,8 +208,10 @@ pub(crate) struct CbInner {
     /// The pipeline states its encoders set, for the fault report (`crate::fault::Recent`).
     binds: Binds,
     state: Mutex<CbState>,
-    /// Signalled at each status change and once the handlers have run.
-    changed: Condvar,
+    /// A scheduled wait can also end at retirement if scheduling was skipped.
+    scheduled: Condvar,
+    /// Completion waits include handlers and recycling.
+    finished: Condvar,
 }
 
 pub(crate) struct CbState {
@@ -235,9 +237,9 @@ pub(crate) struct CbState {
     sealed: bool,
     /// From its commit until it retires: its pair of timestamp queries, where it took one.
     stamps: Option<Pair>,
-    /// The threads waiting on `changed` ([`CommandBuffer::wait`]): its enqueue and commit wake
-    /// them only where one waits, each wake a system call whether or not one does.
-    waiters: usize,
+    /// Protected by the same lock as the two predicates, so an empty queue needs no wake syscall.
+    schedule_waiters: usize,
+    completion_waiters: usize,
     /// Its mark in its queue's record for the fault report (`crate::fault::Recent`), from its
     /// commit; 0 for one not written there.
     recent: u64,
@@ -717,12 +719,14 @@ impl CommandBuffer {
                     encoding: false,
                     sealed: false,
                     stamps: None,
-                    waiters: 0,
+                    schedule_waiters: 0,
+                    completion_waiters: 0,
                     recent: 0,
                     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
                     queries_reset: None,
                 }),
-                changed: Condvar::new(),
+                scheduled: Condvar::new(),
+                finished: Condvar::new(),
             }),
         }
     }
@@ -918,9 +922,6 @@ impl CommandBuffer {
         if state.status == CommandBufferStatus::NotEnqueued {
             work.enqueue(&self.inner);
             state.status = CommandBufferStatus::Enqueued;
-            if state.waiters > 0 {
-                self.inner.changed.notify_all();
-            }
         }
         Ok(())
     }
@@ -1092,9 +1093,6 @@ impl CommandBuffer {
             committed: state.times.kernel_start,
         };
         state.status = CommandBufferStatus::Committed;
-        if state.waiters > 0 {
-            self.inner.changed.notify_all();
-        }
         let ended = state.ended;
         // One that runs: written into its queue's record for the fault report, under the work
         // lock the report reads under.
@@ -1160,7 +1158,13 @@ impl CommandBuffer {
             if own && state.status != CommandBufferStatus::Scheduled {
                 return Err(Error::Refused(Refusal::WaitOnOwnThread));
             }
-            state = self.wait(state);
+            state.schedule_waiters += 1;
+            state = self
+                .inner
+                .scheduled
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+            state.schedule_waiters -= 1;
         }
         Ok(())
     }
@@ -1192,7 +1196,13 @@ impl CommandBuffer {
         self.send();
         let mut state = self.state();
         while !state.finished {
-            state = self.wait(state);
+            state.completion_waiters += 1;
+            state = self
+                .inner
+                .finished
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+            state.completion_waiters -= 1;
         }
         Ok(())
     }
@@ -1248,18 +1258,11 @@ impl CommandBuffer {
         self.inner.queue.is(queue)
     }
 
-    /// Waits for a change of `state`, counted among its waiters while it waits.
-    fn wait<'a>(&self, mut state: MutexGuard<'a, CbState>) -> MutexGuard<'a, CbState> {
-        state.waiters += 1;
-        let mut state = (self.inner.changed.wait(state)).unwrap_or_else(PoisonError::into_inner);
-        state.waiters -= 1;
-        state
-    }
-
     /// For the device tests: the threads waiting on its status.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) fn waiters(&self) -> usize {
-        self.state().waiters
+        let state = self.state();
+        state.schedule_waiters + state.completion_waiters
     }
 
     /// `status`.
@@ -2840,7 +2843,9 @@ impl CbInner {
         let before = self.queue.last_scheduled.fetch_max(now, Relaxed);
         state.times.kernel_start = state.times.kernel_start.max(before);
         state.times.kernel_end = now;
-        self.changed.notify_all();
+        if state.scheduled_ran && state.schedule_waiters > 0 {
+            self.scheduled.notify_all();
+        }
     }
 
     /// Ended while enqueued and not committed: the commit ends it with `error`.
@@ -2882,8 +2887,11 @@ pub(crate) fn run_scheduled(inner: Arc<CbInner>, handlers: Vec<Handler>) {
     impl Drop for Running {
         fn drop(&mut self) {
             IN_SCHEDULED_HANDLER.set(false);
-            lock(&self.0.state).scheduled_ran = true;
-            self.0.changed.notify_all();
+            let mut state = lock(&self.0.state);
+            state.scheduled_ran = true;
+            if state.schedule_waiters > 0 {
+                self.0.scheduled.notify_all();
+            }
         }
     }
     let running = Running(Arc::clone(&inner));
@@ -2982,7 +2990,9 @@ pub(crate) fn retire(
         };
         state.error = error;
         inner.queue.recent.retired(state.recent, error);
-        inner.changed.notify_all();
+        if !state.scheduled_ran && state.schedule_waiters > 0 {
+            inner.scheduled.notify_all();
+        }
         (state.stamps.take(), stages, trace_scheduled)
     };
     let Gpu {
@@ -3075,7 +3085,9 @@ pub(crate) fn retire(
 fn finish(inner: &CbInner) {
     let mut state = lock(&inner.state);
     state.finished = true;
-    inner.changed.notify_all();
+    if state.completion_waiters > 0 {
+        inner.finished.notify_all();
+    }
 }
 
 /// The writes `segments` recorded of textures over a Managed buffer's device copy in an image of

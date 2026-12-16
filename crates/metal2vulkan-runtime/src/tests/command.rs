@@ -3836,8 +3836,22 @@ pub(crate) mod on_device {
                     "{name}"
                 );
             }
-            enqueued.commit().expect("a commit");
-            finished(name, &enqueued);
+            // An abandoned buffer retires without being scheduled. Both waits must still end.
+            thread::scope(|scope| {
+                let scheduled = scope.spawn(|| enqueued.wait_until_scheduled());
+                let completed = scope.spawn(|| enqueued.wait_until_completed());
+                within(name, || enqueued.waiters() == 2);
+                enqueued.commit().expect("a commit");
+                within(name, || scheduled.is_finished() && completed.is_finished());
+                scheduled
+                    .join()
+                    .expect("scheduled waiter")
+                    .expect("scheduled");
+                completed
+                    .join()
+                    .expect("completion waiter")
+                    .expect("completed");
+            });
             assert_eq!(enqueued.error(), Some(CommandBufferError::NotRun), "{name}");
             let mut lines = log.lines();
             lines.sort();
@@ -5881,9 +5895,8 @@ pub(crate) mod on_device {
         });
     }
 
-    /// A thread that waits for a command buffer not yet enqueued or committed wakes as its status
-    /// changes: its enqueue and commit find the waiter and wake it, and the wait returns once the
-    /// command buffer completed, its write done.
+    /// Both kinds of wait can begin before enqueue and commit. Each returns once its own
+    /// condition holds, and the write is visible after completion.
     #[test]
     fn every_device_wakes_a_wait_begun_before_the_commit() {
         each_device(Label::CommandWaitBeforeCommit, |name, _, device| {
@@ -5892,10 +5905,33 @@ pub(crate) mod on_device {
             let queue = queue(&device);
             let command_buffer = queue.command_buffer().expect("a command buffer");
             fill(&command_buffer, &written, 7);
+            let park = Arc::new(std::sync::Barrier::new(2));
+            let parked = Arc::clone(&park);
+            command_buffer
+                .add_completed_handler(move |_| {
+                    parked.wait();
+                    parked.wait();
+                })
+                .expect("a handler");
             thread::scope(|scope| {
                 let waiter = scope.spawn(|| command_buffer.wait_until_completed());
-                within(name, || command_buffer.waiters() == 1);
+                let scheduled = scope.spawn(|| command_buffer.wait_until_scheduled());
+                within(name, || command_buffer.waiters() == 2);
+                command_buffer.enqueue().expect("enqueue");
                 command_buffer.commit().expect("a commit");
+                park.wait();
+                let mut release = Release::of(&park);
+                within(name, || scheduled.is_finished());
+                assert_eq!(
+                    command_buffer.waiters(),
+                    1,
+                    "{name}: completion still waits"
+                );
+                release.now();
+                scheduled
+                    .join()
+                    .expect("scheduled waiter")
+                    .expect("scheduled");
                 (waiter.join().expect("the waiter")).expect("the wait");
             });
             assert_eq!(
