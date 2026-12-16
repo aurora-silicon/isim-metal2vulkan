@@ -8,11 +8,12 @@ use crate::floor::{
     choose, decide, flag_names, limits, vulkan_name, BelowFloor, Features, IndirectCommandLimits,
     MemoryTypes, Missing, Promoted, Queried, ALPHA_TO_ONE, ATTACHMENT_READS,
     ATTACHMENT_READ_EXTENSIONS, BARYCENTRICS, BARYCENTRIC_EXTENSIONS, BORDER_SWIZZLE,
-    BORDER_SWIZZLE_EXTENSIONS, CALIBRATED_TIMESTAMP_EXTENSIONS, DEVICE_EXTENSIONS,
-    EXTENDED_DYNAMIC_STATE, FAULT_REPORTS, FILL_MODES, INDIRECT_COMMANDS, INSTANCE_EXTENSIONS,
-    LINEAR_ATTACHMENTS, LOCAL_READ_EXTENSIONS, MEMORY_FLAG_NAMES, MIN_LOD_CLAMPS, OPTIONAL,
-    OPTIONAL_EXTENSIONS, OPTIONAL_INSTANCE_EXTENSIONS, PIPELINE_ROBUSTNESS, PIXEL_INTERLOCK,
-    PORTABILITY, PORTABILITY_STATED, PRIVATE_MEMORY, PROMOTED, QUAD_CONTROL, REQUIRED, RING_MEMORY,
+    BORDER_SWIZZLE_EXTENSIONS, BRESENHAM_LINES, CACHE_CONTROL, CALIBRATED_TIMESTAMP_EXTENSIONS,
+    DEVICE_EXTENSIONS, EXTENDED_DYNAMIC_STATE, FAULT_REPORTS, FILL_MODES, INDIRECT_COMMANDS,
+    INSTANCE_EXTENSIONS, LARGE_POINTS, LINEAR_ATTACHMENTS, LINE_EXTENSIONS, LOCAL_READ_EXTENSIONS,
+    MAINTENANCE4, MEMORY_FLAG_NAMES, MIN_LOD_CLAMPS, ONE_FORM, OPTIONAL, OPTIONAL_EXTENSIONS,
+    OPTIONAL_INSTANCE_EXTENSIONS, PIPELINE_ROBUSTNESS, PIXEL_INTERLOCK, PORTABILITY,
+    PORTABILITY_STATED, PRIVATE_MEMORY, PROMOTED, QUAD_CONTROL, REQUIRED, RING_MEMORY,
     SHARED_MEMORY, STEP_RATES, TILE_IMAGE_EXTENSIONS, TIMESTAMP_BITS, TIME_DOMAINS, VERSION,
 };
 use ash::vk;
@@ -150,8 +151,7 @@ pub(super) fn at_the_floor() -> Queried {
             .max_per_stage_update_after_bind_resources(6 * 65_536 + 8)
             .max_update_after_bind_descriptors_in_all_pools(6 * 65_536 + 3 * 8000),
         features,
-        extensions: DEVICE_EXTENSIONS
-            .iter()
+        extensions: (DEVICE_EXTENSIONS.iter().chain(LINE_EXTENSIONS))
             .map(|&name| name.to_owned())
             .collect(),
         families: vec![vk::QueueFamilyProperties {
@@ -426,7 +426,12 @@ fn a_device_at_the_floor_is_above_it() {
     assert!(!capabilities.maximal_reconvergence);
     assert!(!capabilities.subgroup_uniform_control_flow);
     assert!(!capabilities.texel_offset_operand);
-    assert_eq!(capabilities.extensions, DEVICE_EXTENSIONS);
+    let extensions: Vec<_> = DEVICE_EXTENSIONS
+        .iter()
+        .chain(LINE_EXTENSIONS)
+        .copied()
+        .collect();
+    assert_eq!(capabilities.extensions, extensions);
     assert_eq!(capabilities.queue_family, 0);
     assert_eq!(
         choose(&capabilities.memory, u32::MAX),
@@ -479,6 +484,57 @@ fn a_device_at_the_floor_is_above_it() {
     );
 }
 
+/// A device that reports none of the one-form features, no large points and no Bresenham lines,
+/// and lists no line rasterization extension, as Mesa's Dozen (WSL 2) does, is above the floor:
+/// device creation enables none of them and not the extension, so the translator refuses what
+/// needs a one-form feature and lines are drawn by the device's default rule.
+#[test]
+fn a_device_without_the_one_form_features_large_points_or_bresenham_lines_is_above_the_floor() {
+    let mut device = at_the_floor();
+    for feature in ONE_FORM.iter().chain(LARGE_POINTS).chain(BRESENHAM_LINES) {
+        *(feature.field)(&mut device.features) = vk::FALSE;
+    }
+    device
+        .extensions
+        .retain(|name| !LINE_EXTENSIONS.contains(&name.as_c_str()));
+    let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+    assert_eq!(capabilities.extensions, DEVICE_EXTENSIONS);
+    for feature in ONE_FORM.iter().chain(LARGE_POINTS).chain(BRESENHAM_LINES) {
+        assert!(
+            !holds(&capabilities.features, feature),
+            "{} is enabled",
+            feature.member
+        );
+    }
+
+    // Listed without its feature, the extension is not enabled either.
+    device
+        .extensions
+        .extend(LINE_EXTENSIONS.iter().map(|&name| name.to_owned()));
+    let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+    assert_eq!(capabilities.extensions, DEVICE_EXTENSIONS);
+    assert_eq!(
+        capabilities.features.line_rasterization.bresenham_lines,
+        vk::FALSE
+    );
+
+    // Each one-form feature the device reports is enabled on its own.
+    for feature in ONE_FORM.iter().chain(LARGE_POINTS) {
+        let mut one = device.features;
+        *(feature.field)(&mut one) = vk::TRUE;
+        let capabilities = decide(&Queried {
+            features: one,
+            ..at_the_floor()
+        })
+        .unwrap_or_else(|below| panic!("{below}"));
+        assert!(
+            holds(&capabilities.features, feature),
+            "{} is not enabled",
+            feature.member
+        );
+    }
+}
+
 #[test]
 fn each_missing_feature_is_named() {
     const V11: &str = "VkPhysicalDeviceVulkan11Features";
@@ -487,7 +543,7 @@ fn each_missing_feature_is_named() {
     const CORE: &str = "VkPhysicalDeviceFeatures";
     const ROBUSTNESS2: &str = "VkPhysicalDeviceRobustness2FeaturesEXT";
     type Clear = fn(&mut Features);
-    let cases: [(Clear, Missing); 67] = [
+    let cases: [(Clear, Missing); 56] = [
         (
             |f| f.vulkan12.buffer_device_address = vk::FALSE,
             feature(V12, "bufferDeviceAddress"),
@@ -645,14 +701,6 @@ fn each_missing_feature_is_named() {
             feature(CORE, "fragmentStoresAndAtomics"),
         ),
         (
-            |f| f.core.tessellation_shader = vk::FALSE,
-            feature(CORE, "tessellationShader"),
-        ),
-        (
-            |f| f.core.dual_src_blend = vk::FALSE,
-            feature(CORE, "dualSrcBlend"),
-        ),
-        (
             |f| f.core.sample_rate_shading = vk::FALSE,
             feature(CORE, "sampleRateShading"),
         ),
@@ -697,14 +745,6 @@ fn each_missing_feature_is_named() {
             feature(V13, "dynamicRendering"),
         ),
         (
-            |f| f.vulkan13.pipeline_creation_cache_control = vk::FALSE,
-            feature(V13, "pipelineCreationCacheControl"),
-        ),
-        (
-            |f| f.vulkan13.maintenance4 = vk::FALSE,
-            feature(V13, "maintenance4"),
-        ),
-        (
             |f| f.robustness2.null_descriptor = vk::FALSE,
             feature(ROBUSTNESS2, "nullDescriptor"),
         ),
@@ -728,7 +768,6 @@ fn each_missing_feature_is_named() {
             |f| f.core.shader_image_gather_extended = vk::FALSE,
             feature(CORE, "shaderImageGatherExtended"),
         ),
-        (|f| f.core.logic_op = vk::FALSE, feature(CORE, "logicOp")),
         (
             |f| f.core.full_draw_index_uint32 = vk::FALSE,
             feature(CORE, "fullDrawIndexUint32"),
@@ -752,33 +791,6 @@ fn each_missing_feature_is_named() {
         (
             |f| f.core.shader_clip_distance = vk::FALSE,
             feature(CORE, "shaderClipDistance"),
-        ),
-        (
-            |f| f.core.shader_tessellation_and_geometry_point_size = vk::FALSE,
-            feature(CORE, "shaderTessellationAndGeometryPointSize"),
-        ),
-        (
-            |f| f.vulkan12.shader_output_layer = vk::FALSE,
-            feature(V12, "shaderOutputLayer"),
-        ),
-        (
-            |f| f.core.multi_viewport = vk::FALSE,
-            feature(CORE, "multiViewport"),
-        ),
-        (
-            |f| f.vulkan12.shader_output_viewport_index = vk::FALSE,
-            feature(V12, "shaderOutputViewportIndex"),
-        ),
-        (
-            |f| f.core.large_points = vk::FALSE,
-            feature(CORE, "largePoints"),
-        ),
-        (
-            |f| f.line_rasterization.bresenham_lines = vk::FALSE,
-            feature(
-                "VkPhysicalDeviceLineRasterizationFeaturesEXT",
-                "bresenhamLines",
-            ),
         ),
     ];
     assert_eq!(
@@ -1294,22 +1306,38 @@ fn a_device_below_vulkan_1_2_is_named_by_its_version() {
         missing,
         Missing::Version(vk::make_api_version(0, 1, 1, 130))
     );
-    assert_eq!(missing.to_string(), "Vulkan 1.1.130, below 1.3");
+    assert_eq!(missing.to_string(), "Vulkan 1.1.130, below 1.2");
 }
 
+/// A Vulkan 1.2 device whose promoted extensions report every Vulkan 1.3 feature the floor
+/// requires is above the floor, as Mesa's Dozen (WSL 2) is meant to be: device creation enables the
+/// promoted extensions it lists. One that lacks some is named by each item it lacks, never by its
+/// version.
 #[test]
-fn a_vulkan_1_2_device_is_named_by_its_version_and_everything_else_it_lacks() {
+fn a_vulkan_1_2_device_is_named_by_everything_it_lacks_never_by_its_version() {
     let mut device = at_the_floor();
     device.version = vk::make_api_version(0, 1, 2, 198);
-    let missing = only_missing(&device);
-    assert_eq!(
-        missing,
-        Missing::Version(vk::make_api_version(0, 1, 2, 198))
-    );
-    assert_eq!(missing.to_string(), "Vulkan 1.2.198, below 1.3");
+    device
+        .extensions
+        .extend(PROMOTED.iter().map(|&name| name.to_owned()));
+    let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+    for &name in PROMOTED {
+        assert!(
+            capabilities.extensions.contains(&name),
+            "{} is not enabled",
+            name.to_string_lossy()
+        );
+    }
+    // A Vulkan 1.3 device enables none of them: their features are its own.
+    device.version = vk::make_api_version(0, 1, 3, 0);
+    let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+    for &name in PROMOTED {
+        assert!(!capabilities.extensions.contains(&name));
+    }
 
+    device.version = vk::make_api_version(0, 1, 2, 198);
     device.features.vulkan13.dynamic_rendering = vk::FALSE;
-    device.features.core.logic_op = vk::FALSE;
+    device.features.core.independent_blend = vk::FALSE;
     device
         .extensions
         .retain(|name| name.as_c_str() != ash::ext::robustness2::NAME);
@@ -1319,9 +1347,8 @@ fn a_vulkan_1_2_device_is_named_by_its_version_and_everything_else_it_lacks() {
     assert_eq!(
         below.missing,
         [
-            Missing::Version(vk::make_api_version(0, 1, 2, 198)),
             Missing::Extension(ash::ext::robustness2::NAME),
-            feature("VkPhysicalDeviceFeatures", "logicOp"),
+            feature("VkPhysicalDeviceFeatures", "independentBlend"),
             feature("VkPhysicalDeviceVulkan13Features", "dynamicRendering"),
         ]
     );
@@ -1372,9 +1399,7 @@ fn every_missing_item_is_named_at_once() {
     assert_eq!(
         below.missing,
         [
-            Missing::Extension(ash::khr::swapchain::NAME),
             Missing::Extension(ash::ext::robustness2::NAME),
-            Missing::Extension(ash::ext::line_rasterization::NAME),
             feature("VkPhysicalDeviceFeatures", "shaderInt64"),
             feature("VkPhysicalDeviceVulkan13Features", "dynamicRendering"),
             Missing::Limit {
@@ -1395,8 +1420,8 @@ fn every_missing_item_is_named_at_once() {
     );
     assert_eq!(
         below.to_string(),
-        "the device is below the runtime's floor: it lacks VK_KHR_swapchain; \
-         VK_EXT_robustness2; VK_EXT_line_rasterization; VkPhysicalDeviceFeatures.shaderInt64; VkPhysicalDeviceVulkan13Features.dynamicRendering; \
+        "the device is below the runtime's floor: it lacks \
+         VK_EXT_robustness2; VkPhysicalDeviceFeatures.shaderInt64; VkPhysicalDeviceVulkan13Features.dynamicRendering; \
          maxColorAttachments 4, below 8; a queue family with graphics and compute; a memory \
          type with VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | \
          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT for buffers (the device offers buffers: type 0 \
@@ -1419,6 +1444,7 @@ fn an_optional_extension_is_enabled_where_listed() {
         }
         let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
         let mut expected = DEVICE_EXTENSIONS.to_vec();
+        expected.extend(LINE_EXTENSIONS);
         expected.push(extension);
         assert_eq!(capabilities.extensions, expected);
     }
@@ -2215,6 +2241,16 @@ fn the_readme_states_the_floor() {
                 .map(|name| (name, "instance, where offered")),
         )
         .chain(DEVICE_EXTENSIONS.iter().map(|name| (name, "device")))
+        .chain(
+            PROMOTED
+                .iter()
+                .map(|name| (name, "device of Vulkan 1.2, where listed")),
+        )
+        .chain(
+            LINE_EXTENSIONS
+                .iter()
+                .map(|name| (name, "device, where listed with its feature")),
+        )
         .chain(CALIBRATED_TIMESTAMP_EXTENSIONS.iter().map(|name| {
             (
                 name,
@@ -2302,6 +2338,23 @@ fn the_readme_states_the_floor() {
         (
             ["Alpha-to-one feature", "Structure", "Used for"],
             ALPHA_TO_ONE,
+        ),
+        (["One-form feature", "Structure", "Used for"], ONE_FORM),
+        (
+            ["Large-point feature", "Structure", "Used for"],
+            LARGE_POINTS,
+        ),
+        (
+            ["Bresenham-line feature", "Structure", "Used for"],
+            BRESENHAM_LINES,
+        ),
+        (
+            ["Maintenance4 feature", "Structure", "Used for"],
+            MAINTENANCE4,
+        ),
+        (
+            ["Cache-control feature", "Structure", "Used for"],
+            CACHE_CONTROL,
         ),
         (
             ["Quad-control feature", "Structure", "Used for"],
@@ -2468,6 +2521,59 @@ fn the_floor_profile_states_exactly_the_floor() {
         .map(|(name, _, needed)| (name.to_string(), needed))
         .collect();
     assert_eq!(stated, code, "the profile's limits");
+}
+
+/// The committed `runtime-typical` profile (`metal2vulkan-validation/profiles/runtime-typical.json`,
+/// the floor's device with the features every Vulkan 1.3 venue reports, which the translator's and
+/// validation's tests of those forms load) states `runtime-floor`'s floor block unchanged, and in its
+/// `m2v_runtime_typical` block exactly [`LINE_EXTENSIONS`] and the features of [`ONE_FORM`],
+/// [`LARGE_POINTS`] and [`BRESENHAM_LINES`]. `scripts/regen-device-profiles` writes both.
+#[test]
+fn the_typical_profile_states_the_floor_and_its_one_form_features() {
+    let read = |stem: &str| -> serde_json::Value {
+        let path = metal2vulkan_devtools::validation_dir().join(format!("profiles/{stem}.json"));
+        let text = fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("reading {}: {error}", path.display()));
+        serde_json::from_str(&text)
+            .unwrap_or_else(|error| panic!("parsing {}: {error}", path.display()))
+    };
+    let typical = read("runtime-typical");
+    assert_eq!(
+        typical["capabilities"]["m2v_runtime_floor"],
+        read("runtime-floor")["capabilities"]["m2v_runtime_floor"],
+        "the typical profile's floor block"
+    );
+    let block = &typical["capabilities"]["m2v_runtime_typical"];
+    let stated: BTreeSet<String> = block["extensions"]
+        .as_object()
+        .expect("the block's extensions")
+        .keys()
+        .cloned()
+        .collect();
+    let code: BTreeSet<String> = (LINE_EXTENSIONS.iter())
+        .chain([&ash::khr::swapchain::NAME])
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(stated, code, "the typical profile's extensions");
+    let mut stated = BTreeSet::new();
+    for (structure, members) in block["features"].as_object().expect("the block's features") {
+        for (member, value) in members.as_object().expect("a structure's members") {
+            assert_eq!(
+                value,
+                &serde_json::Value::Bool(true),
+                "{structure}.{member}"
+            );
+            stated.insert((structure.clone(), member.clone()));
+        }
+    }
+    let code: BTreeSet<(String, String)> = (ONE_FORM.iter())
+        .chain(LARGE_POINTS)
+        .chain(BRESENHAM_LINES)
+        .chain(MAINTENANCE4)
+        .chain(CACHE_CONTROL)
+        .map(|feature| (feature.structure.to_string(), vulkan_name(feature.member)))
+        .collect();
+    assert_eq!(stated, code, "the typical profile's features");
 }
 
 #[test]

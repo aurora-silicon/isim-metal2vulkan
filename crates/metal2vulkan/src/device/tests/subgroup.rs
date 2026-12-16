@@ -69,6 +69,7 @@ nvidia-pascal-linux: -,D,D,D,D,D,D | -,D,D,D,D,D,D | -,L,D,D,D,D,D | -,L,xO,xO,x
 nvidia-rtx50-linux: -,D,D,D,D,D,D | -,D,D,D,D,D,D | -,L,D,D,D,D,D | -,L,D,D,D,D,D | -,L,D,D,D,D,D
 nvidia-rtx5080-laptop: -,D,D,D,D,D,D | -,D,D,D,D,D,D | -,L,D,D,D,D,D | -,L,D,D,D,D,D | -,L,D,D,D,D,D
 runtime-floor: -,xO,xO,xO,xO,xO,xM | -,xO,xQ,xO,xO,xO,xM | -,L,E,E,E,E,E | -,L,xO,xO,xO,xO,xM | -,L,xO,xO,xO,xO,xM
+runtime-typical: -,xO,xO,xO,xO,xO,xM | -,xO,xQ,xO,xO,xO,xM | -,L,E,E,E,E,E | -,L,xO,xO,xO,xO,xM | -,L,xO,xO,xO,xO,xM
 ";
 
 fn table() -> String {

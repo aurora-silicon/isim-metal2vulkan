@@ -110,7 +110,7 @@ fn bool_varyings_are_flat_uints_converted_at_both_ends() {
     // (numeric, components, AIR bits) of a `bool` varying of `n` lanes.
     let bool_ty = |n: u8| (IoNumeric::Uint, n, 1u8);
     let parts = |t: &IoType| (t.numeric, t.components, t.source_bits);
-    for stem in ["moltenvk-m3", "lavapipe", "runtime-floor"] {
+    for stem in ["moltenvk-m3", "lavapipe", "runtime-typical"] {
         let p = prof(stem);
         let v = compile(&bc, "tail_vertex_bool", &p).unwrap_or_else(|e| panic!("{stem}: {e}"));
         let mut r = RenderLinkInputs::new();
@@ -190,17 +190,17 @@ fn a_fragment_primitive_id_takes_the_enabled_alternative() {
         assert!(a.interface.io.builtins.contains(&StageBuiltin::PrimitiveId));
         validate(&a, &p);
     }
-    // `runtime-floor` without `tessellationShader` (below the runtime's floor) has neither: the ID
+    // `runtime-typical` without `tessellationShader` (the runtime's floor, as Mesa's Dozen on WSL 2) has neither: the ID
     // is the flat varying the pipeline's vertex function writes (`engine_primitive_ids`).
     let floor = profile_without(
-        "runtime-floor",
+        "runtime-typical",
         &[
             F::TessellationShader,
             F::ShaderTessellationAndGeometryPointSize,
             F::MultiviewTessellationShader,
         ],
     )
-    .expect("below the runtime's floor");
+    .expect("the runtime's floor");
     let a = compile(&bc, "tail_fragment_primitive", &floor).expect("floor");
     assert!(a
         .interface
@@ -223,7 +223,7 @@ fn fragment_layer_and_viewport_inputs_take_the_enabled_alternatives() {
     for (stem, caps) in [
         ("moltenvk-m3", [Cap::ShaderLayer, Cap::MultiViewport]),
         ("lavapipe", [Cap::Geometry, Cap::MultiViewport]),
-        ("runtime-floor", [Cap::ShaderLayer, Cap::MultiViewport]),
+        ("runtime-typical", [Cap::ShaderLayer, Cap::MultiViewport]),
     ] {
         let p = prof(stem);
         let a = compile(&bc, "tail_fragment_layer", &p).unwrap_or_else(|e| panic!("{stem}: {e}"));
@@ -237,7 +237,7 @@ fn fragment_layer_and_viewport_inputs_take_the_enabled_alternatives() {
         validate(&a, &p);
     }
     let viewport = [F::ShaderOutputViewportIndex, F::MultiViewport];
-    let floor = profile_without("runtime-floor", &viewport).expect("below the runtime's floor");
+    let floor = profile_without("runtime-typical", &viewport).expect("the runtime's floor");
     let a = compile(&bc, "tail_fragment_layer", &floor).expect("floor");
     let io = &a.interface.io;
     assert_eq!(io.zero_indices, [StageBuiltin::ViewportIndex]);
@@ -253,11 +253,11 @@ fn fragment_layer_and_viewport_inputs_take_the_enabled_alternatives() {
         .contains(&spirv_cap(Cap::MultiViewport)));
     validate(&a, &floor);
     let below = profile_without(
-        "runtime-floor",
+        "runtime-typical",
         &[viewport.as_slice(), &[F::ShaderOutputLayer]].concat(),
     )
-    .expect("below the runtime's floor");
-    let a = compile(&bc, "tail_fragment_layer", &below).expect("below the floor");
+    .expect("the runtime's floor");
+    let a = compile(&bc, "tail_fragment_layer", &below).expect("at the floor");
     let io = &a.interface.io;
     assert_eq!(
         io.zero_indices,
@@ -310,7 +310,7 @@ fn barycentric_coordinates_read_the_khr_builtins() {
 
 /// Without `fragmentShaderBarycentric`, `[[barycentric_coord]]` is refused needing the feature,
 /// with `geometryShader` (`lavapipe`, `intel-irisxe-rplp-anv`, `nvidia-pascal-linux`) or without
-/// it (`runtime-floor`).
+/// it (`runtime-typical`).
 #[test]
 fn without_the_feature_the_weights_are_refused() {
     let Some(bc) = fixture() else { return };
@@ -318,7 +318,7 @@ fn without_the_feature_the_weights_are_refused() {
         "lavapipe",
         "intel-irisxe-rplp-anv",
         "nvidia-pascal-linux",
-        "runtime-floor",
+        "runtime-typical",
     ] {
         let p = prof(stem);
         assert!(!p.fields().fragment.barycentric, "{stem}");

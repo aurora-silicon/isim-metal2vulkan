@@ -199,7 +199,12 @@ fn the_push_window_is_the_device_s_limit_up_to_256_bytes() {
             .unwrap_or_else(|e| panic!("{stem} is committed but refused: {e}"));
         let window = device.profile().push_window();
         assert_eq!(window, limit.min(256), "{stem}");
-        let expected = if stem == "runtime-floor" { 128 } else { 256 };
+        // The typical profile is the floor with the one-form features: the same least push window.
+        let expected = if stem == "runtime-floor" || stem == "runtime-typical" {
+            128
+        } else {
+            256
+        };
         assert_eq!(window, expected, "{stem}: limit {limit}");
         println!("{stem}: maxPushConstantsSize {limit}, push window {window}");
     }

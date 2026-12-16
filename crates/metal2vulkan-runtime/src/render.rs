@@ -110,7 +110,7 @@ use crate::sampler::constexpr_notes;
 use crate::times::host_time;
 use ash::vk;
 use metal2vulkan::cache::{Hash256, VariantKey};
-use metal2vulkan::device::EnabledCaps;
+use metal2vulkan::device::{EnabledCaps, VkFeature};
 use metal2vulkan::metal::{
     BindingAccess, PrimitiveTopologyClass, TessellationControlPointIndexType, TextureUsage,
 };
@@ -2920,16 +2920,19 @@ impl RenderCompiled {
             .rasterizer_discard_enable(fixed.discard)
             .line_width(1.0);
         // Lines, of the line class or a triangle's edges under `Lines`, draw by Bresenham's rule,
-        // Metal's (`bresenhamLines`, Floor), except under alpha to coverage or alpha to one, which
-        // Vulkan's Bresenham mode does not take
+        // Metal's (`bresenhamLines`, Floor's Bresenham lines), except under alpha to coverage or
+        // alpha to one, which Vulkan's Bresenham mode does not take
         // (`VUID-VkGraphicsPipelineCreateInfo-lineRasterizationMode-02766`; the runtime enables no
         // sample shading, the third it names): such a state draws its lines by the device's
-        // default rule (`lines_by_device_rule`). Either way a draw of lines records
+        // default rule (`lines_by_device_rule`), as every state does on a device without
+        // `bresenhamLines` (`floor::LINE_EXTENSIONS`). Either way a draw of lines records
         // `RenderCommandEncoder::LINE_NOTE`.
         let mut line = vk::PipelineRasterizationLineStateCreateInfoEXT::default()
             .line_rasterization_mode(vk::LineRasterizationModeEXT::BRESENHAM);
         let draws_lines = topology == vk::PrimitiveTopology::LINE_LIST || raster.lines;
-        if draws_lines && !lines_by_device_rule(fixed) {
+        let bresenham =
+            (core.translator.profile().enabled().features).contains(&VkFeature::BresenhamLines);
+        if draws_lines && bresenham && !lines_by_device_rule(fixed) {
             rasterization = rasterization.push_next(&mut line);
         }
         // The private sample mask, which the translator states (`GraphicsState::sample_mask`)

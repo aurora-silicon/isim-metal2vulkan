@@ -585,7 +585,9 @@ fn storage_without_format_follows_each_format() {
 
 /// The profile holds the upper bound of the device's `pointSizeRange` in whole pixels, rounded
 /// down, so a description's two-decimal JSON (2047.94, 8191.88) and the device's own `f32`
-/// (2047.9375, 8191.875) hold the same; 0 for a range that is not above zero.
+/// (2047.9375, 8191.875) hold the same; 0 for a range that is not above zero. The runtime's floor
+/// asks no `largePoints` (Mesa's Dozen on WSL 2 reports none), so its range is Vulkan's `[1, 1]`;
+/// with the feature (`runtime-typical`) it is Vulkan's least, 64 - 1 ULP rounded down.
 #[test]
 fn the_profile_holds_the_largest_whole_point_size() {
     for (stem, max) in [
@@ -595,7 +597,8 @@ fn the_profile_holds_the_largest_whole_point_size() {
         ("intel-irisxe-rplp-anv", 255),
         ("lavapipe", 256),
         ("moltenvk-m3", 511),
-        ("runtime-floor", 63),
+        ("runtime-floor", 1),
+        ("runtime-typical", 63),
     ] {
         assert_eq!(
             device(stem).profile().fields().limits.max_point_size,

@@ -96,16 +96,21 @@ fn a_control_point_index_type_reaches_the_control_stage_and_its_state() {
     }
 }
 
-/// On each committed profile the control-point indices' address takes the control stage's push
+/// On each committed profile that tessellates (`tessellationShader`; `runtime-floor`, Mesa's Dozen
+/// on WSL 2, does not) the control-point indices' address takes the control stage's push
 /// words that hold the factors' instance stride and scale:
 /// a control-point index type beside a per-instance factor step or a factor scale is refused by
 /// that structure (`IndexedPatchFactors`), and each of those without the index type is planned.
 #[test]
 fn indexed_patches_with_instanced_or_scaled_factors_name_their_cause_on_the_address_form() {
+    use crate::device::VkFeature;
     use crate::error::TessellationCause;
     use crate::metal::{TessellationControlPointIndexType, TessellationFactorStepFunction as Step};
     let mut tried = 0;
     for (stem, p) in crate::spirv::testing::committed_profiles().expect("committed profiles") {
+        if !(p.fields().enabled.features).contains(&VkFeature::TessellationShader) {
+            continue;
+        }
         let p = &p;
         for (step, scale) in [
             (Step::PerInstance, false),

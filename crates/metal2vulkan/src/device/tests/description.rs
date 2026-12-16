@@ -18,6 +18,7 @@ const COMMITTED: &[&str] = &[
     "nvidia-rtx50-linux",
     "nvidia-rtx5080-laptop",
     "runtime-floor",
+    "runtime-typical",
 ];
 
 #[test]

@@ -233,7 +233,7 @@ fn wide_gamut_client_pipelines_blend_the_codes_or_are_refused() {
         Some(PixelFormat::Depth32FloatStencil8),
     ];
     let (mut made_count, mut refused_count, mut floor_count) = (0, 0, 0);
-    for stem in VENUES.into_iter().chain(["runtime-floor"]) {
+    for stem in VENUES.into_iter().chain(["runtime-typical"]) {
         let dev = device(stem);
         for pf in FORMATS {
             for (name, factors, codes) in blends {
@@ -260,7 +260,7 @@ fn wide_gamut_client_pipelines_blend_the_codes_or_are_refused() {
                                     refused_count += 1;
                                     continue;
                                 };
-                                if stem == "runtime-floor" {
+                                if stem == "runtime-typical" {
                                     match dev.compile_render_pipeline(&d, &Budget::standard()) {
                                         Err(Error::Unsupported(u)) => {
                                             floor_lacks_the_image(&u, &what)
@@ -435,7 +435,7 @@ fn the_floor_blends_bgra10_xr_codes_and_refuses_its_twin() {
         F::OneMinusSourceAlpha,
     ];
     let plus = [F::One; 4];
-    let stem = "runtime-floor";
+    let stem = "runtime-typical";
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../metal2vulkan-validation/profiles")
         .join(format!("{stem}.json"));
@@ -533,7 +533,7 @@ fn a_mask_of_some_codes_of_a_word_is_refused_on_every_device() {
         "moltenvk-m3",
         "intel-uhd770-rpls-anv",
         "lavapipe",
-        "runtime-floor",
+        "runtime-typical",
     ];
     let mut refused = 0;
     for stem in stems {
