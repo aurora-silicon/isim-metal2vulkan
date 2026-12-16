@@ -335,6 +335,9 @@ pub(crate) struct Core {
     /// `DriverBug::OptimalColorAfbc` applies to this device's driver: 2D single-sample colour
     /// `OPTIMAL` images probe `EXTENDED_USAGE | MUTABLE_FORMAT | STORAGE` to keep them off AFBC.
     pub(crate) avoid_optimal_color_afbc: bool,
+    /// `DriverBug::DeclaredSharedHeapCoherence` applies to this device's driver: keep full cache
+    /// maintenance for runtime-allocated Shared heaps declared via `use_heap`.
+    pub(crate) keep_declared_shared_heap_coherence: bool,
     /// `VK_EXT_device_fault`'s command, where device creation enabled it (where the device lists
     /// it): a lost device's fault report, read once, at its first loss (`crate::fault`).
     pub(crate) fault: Option<ash::ext::device_fault::Device>,
@@ -1276,6 +1279,9 @@ impl Device {
             avoid_optimal_color_afbc: capabilities
                 .driver_bugs
                 .contains(&floor::DriverBug::OptimalColorAfbc),
+            keep_declared_shared_heap_coherence: capabilities
+                .driver_bugs
+                .contains(&floor::DriverBug::DeclaredSharedHeapCoherence),
             fault,
             mesh,
             indirect,

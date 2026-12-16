@@ -2016,8 +2016,17 @@ impl Building {
     /// through addresses alone (`crate::coherence`).
     pub(crate) fn declare_heap(&mut self, heap: &Arc<Block>) {
         self.keep_block(heap);
-        if let Some(held) = self.coherence() {
-            held.heap(heap.memory.id);
+        let is_import = matches!(
+            heap.memory.own,
+            Some(crate::memory::Own::Import {
+                vk_mapped: true,
+                ..
+            })
+        );
+        if !self.device.core().keep_declared_shared_heap_coherence || is_import {
+            if let Some(held) = self.coherence() {
+                held.heap(heap.memory.id);
+            }
         }
     }
 

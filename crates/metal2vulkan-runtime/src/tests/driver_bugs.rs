@@ -64,6 +64,20 @@ fn mali_optimal_color_afbc_bug_range() {
     );
 }
 
+/// The ARM Mali declared-shared-heap row applies only to ARM's proprietary driver at `0x0c40_1000`
+/// and dies at `0x0c40_1001`, leaving Mali-G52/G715 and all other drivers untouched.
+#[test]
+fn mali_declared_shared_heap_coherence_bug_range() {
+    let mali = vk::DriverId::ARM_PROPRIETARY;
+    assert_eq!(applying_to(mali, 0x0c40_0fff), Vec::<DriverBug>::new());
+    assert!(applying_to(mali, 0x0c40_1000).contains(&DriverBug::DeclaredSharedHeapCoherence));
+    assert_eq!(applying_to(mali, 0x0c40_1001), Vec::<DriverBug>::new());
+    assert_eq!(
+        applying_to(vk::DriverId::MESA_PANVK, 0x0c40_1000),
+        Vec::<DriverBug>::new()
+    );
+}
+
 /// Every device of the cfg's kind holds the rows of its driver: the pipeline-library row and no
 /// graphics pipeline libraries where Vulkan names AMD's open-source driver, and no row elsewhere.
 /// Its capabilities line is printed, for the leg's log.

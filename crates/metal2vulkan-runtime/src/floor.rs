@@ -1335,6 +1335,10 @@ pub enum DriverBug {
     /// EXTENDED_USAGE | STORAGE` via `ImageQuery` for formats that natively support
     /// `STORAGE_IMAGE` to keep those images uncompressed without violating view usage rules.
     OptimalColorAfbc,
+    /// Runtime-allocated non-coherent Shared heaps declared via `use_heap` require full cache
+    /// maintenance during rapid compositing/scrolling; direct host-pointer imports keep
+    /// declaration tracking unchanged.
+    DeclaredSharedHeapCoherence,
 }
 
 /// No Metal counterpart: one item of the floor that a device lacks.

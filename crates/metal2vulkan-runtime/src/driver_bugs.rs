@@ -81,6 +81,18 @@ const ROWS: &[Row] = rows! {
         repro: "https://github.com/tiann/iDroid/pull/2258",
         dies: "mali_optimal_color_afbc_bug_range",
     },
+    // ARM Mali proprietary driver (tested on Immortalis-G925 / XRing O1, driverVersion
+    // 0x0c401000, Android 17): skipping cache maintenance on runtime-allocated Shared MTLHeaps
+    // declared via use_heap produces flashing black tiles during rapid System Settings scrolling.
+    // Keep full cache maintenance for non-import Shared heaps on this driver version alone while
+    // leaving direct host imports and all other non-coherent devices unchanged.
+    DriverBug {
+        bug: DriverBug::DeclaredSharedHeapCoherence,
+        driver: vk::DriverId::ARM_PROPRIETARY,
+        versions: 0x0c40_1000..0x0c40_1001,
+        repro: "https://github.com/tiann/iDroid/pull/2258",
+        dies: "mali_declared_shared_heap_coherence_bug_range",
+    },
 };
 
 /// The bugs of the rows that apply to a driver of ID `driver` at version `version`, in the table's
