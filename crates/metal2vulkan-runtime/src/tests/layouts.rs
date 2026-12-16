@@ -2462,7 +2462,7 @@ mod on_device {
                 r.extent.height as i32,
             ]
         };
-        // Driver reporting 1x1 falls back to 32x32 alignment.
+        // A narrowed area has at least 64x32 alignment, even when the driver reports 1x1.
         assert_eq!(
             flat(crate::pass::align_render_area(
                 rect(36, 40, 20, 24),
@@ -2472,9 +2472,9 @@ mod on_device {
                 },
                 [128, 128],
             )),
-            [32, 32, 32, 32],
+            [0, 32, 64, 32],
         );
-        // Driver granularity 64x16 expands outward and clamps to non-multiple reach.
+        // The 64x32 minimum composes with the reported granularity and clamps at the image edge.
         assert_eq!(
             flat(crate::pass::align_render_area(
                 rect(1155, 1050, 94, 25),
@@ -2484,7 +2484,19 @@ mod on_device {
                 },
                 [2340, 1080],
             )),
-            [1152, 1040, 128, 40],
+            [1152, 1024, 128, 56],
+        );
+        // FD710's reported GMEM granularity (16x4) still uses the 64x32 tile minimum.
+        assert_eq!(
+            flat(crate::pass::align_render_area(
+                rect(1155, 1050, 94, 25),
+                vk::Extent2D {
+                    width: 16,
+                    height: 4,
+                },
+                [2340, 1080],
+            )),
+            [1152, 1024, 128, 56],
         );
     }
 

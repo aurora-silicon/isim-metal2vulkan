@@ -2049,23 +2049,22 @@ pub(crate) fn rendered_in(home: vk::ImageLayout) -> vk::ImageLayout {
     }
 }
 
-/// Expands `rect` outward to multiples of `granularity` (at least [`REACH`] where the driver
-/// reports 1), clamped to `reach`.
+/// Expands `rect` outward to multiples of `granularity`, at least 64x32 for a narrowed area and
+/// [`REACH`] where the driver reports 1, clamped to `reach`.
 pub(crate) fn align_render_area(
     rect: vk::Rect2D,
     granularity: vk::Extent2D,
     reach: [u32; 2],
 ) -> vk::Rect2D {
-    let gx = if granularity.width > 1 {
-        granularity.width
-    } else {
-        REACH
-    };
-    let gy = if granularity.height > 1 {
-        granularity.height
-    } else {
-        REACH
-    };
+    let narrowed = rect.offset.x != 0
+        || rect.offset.y != 0
+        || rect.extent.width != reach[0]
+        || rect.extent.height != reach[1];
+    let minimum = if narrowed { (64, 32) } else { (1, 1) };
+    let gx = granularity.width.max(minimum.0);
+    let gx = if gx > 1 { gx } else { REACH };
+    let gy = granularity.height.max(minimum.1);
+    let gy = if gy > 1 { gy } else { REACH };
     let x0 = (rect.offset.x.max(0) as u32).min(reach[0]);
     let y0 = (rect.offset.y.max(0) as u32).min(reach[1]);
     let x1 = x0.saturating_add(rect.extent.width).min(reach[0]);
@@ -2223,5 +2222,56 @@ pub(crate) fn clear_color(
             })
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod render_area_tests {
+    use super::*;
+
+    fn rect(x: i32, y: i32, width: u32, height: u32) -> vk::Rect2D {
+        vk::Rect2D {
+            offset: vk::Offset2D { x, y },
+            extent: vk::Extent2D { width, height },
+        }
+    }
+
+    fn flat(rect: vk::Rect2D) -> [i32; 4] {
+        [
+            rect.offset.x,
+            rect.offset.y,
+            rect.extent.width as i32,
+            rect.extent.height as i32,
+        ]
+    }
+
+    #[test]
+    fn narrowed_render_area_uses_64x32_minimum() {
+        assert_eq!(
+            flat(align_render_area(
+                rect(36, 40, 20, 24),
+                vk::Extent2D {
+                    width: 16,
+                    height: 4,
+                },
+                [128, 128],
+            )),
+            [0, 32, 64, 32],
+        );
+    }
+
+    #[test]
+    fn full_render_area_is_not_expanded_to_the_narrowed_area_minimum() {
+        assert_eq!(
+            flat(align_render_area(
+                rect(0, 0, 128, 128),
+                vk::Extent2D {
+                    width: 16,
+                    height: 4,
+                },
+                [128, 128],
+            )),
+            [0, 0, 128, 128],
+        );
     }
 }
