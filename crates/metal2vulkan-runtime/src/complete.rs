@@ -941,7 +941,7 @@ impl Retiree {
 
     /// A completed command buffer's two timestamps, where it recorded both: the read does not
     /// wait (`readback::timestamps`), so a pair a cancelled submission never wrote reads as none.
-    fn stamps(&self, core: &Core) -> Option<(u64, u64)> {
+    fn stamps(&self, core: &Core) -> Option<((u64, u64), u64)> {
         match &self.item {
             Item::Command {
                 cb,
@@ -1057,6 +1057,7 @@ pub(crate) fn run(core: Arc<Core>) {
     // passed since the last; on one without, taken at its first completion and again at a
     // completion once the period has passed.
     let mut calibration = Calibration::read(&core);
+    let mut check_reading = calibration.is_some();
     // The latest end timestamp of a command buffer retired, and the value of the last held
     // group's submission whose gap was counted (`Metrics::held_start_gap_nanos`).
     let mut last_end: Option<u64> = None;
@@ -1229,11 +1230,20 @@ pub(crate) fn run(core: Arc<Core>) {
             let read = times::host_time();
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             done.enter(format!("reading {} retirees' timestamps", retire.len()));
-            let stamps: Vec<Option<(u64, u64)>> =
-                retire.iter().map(|retiree| retiree.stamps(&core)).collect();
+            // Take a lower bound with the queries under the same state lock. No extra
+            // timestamp read, lock or per-command allocation on the completion path.
+            let mut sample = None;
+            let stamps: Vec<_> = retire
+                .iter()
+                .map(|retiree| {
+                    let (pair, earliest) = retiree.stamps(&core)?;
+                    sample = Some((pair.1, earliest));
+                    Some(pair)
+                })
+                .collect();
             let stamped = times::host_time();
             let mut calibrated = stamped;
-            if stamps.iter().any(Option::is_some)
+            if sample.is_some()
                 && calibration.is_none_or(|last| {
                     stamped.saturating_sub(last.host()) >= times::CALIBRATION_PERIOD
                 })
@@ -1243,12 +1253,25 @@ pub(crate) fn run(core: Arc<Core>) {
                         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
                         done.enter("reading the GPU clock's calibration".to_owned());
                         let read = Calibration::read(&core);
+                        check_reading |= read.is_some();
                         calibrated = times::host_time();
                         read
                     }
                     None => Calibration::seen(&core, stamps.iter().flatten().map(|s| s.1), seen),
                 };
                 calibration = taken.or(calibration);
+            }
+            if check_reading {
+                if let (Some(pair), Some((end, earliest))) = (&mut calibration, sample) {
+                    pair.check_end(
+                        &core.ticks,
+                        end,
+                        earliest,
+                        seen,
+                        stamps.iter().flatten().map(|s| s.1),
+                    );
+                    check_reading = false;
+                }
             }
             let round = Round::at(seen, read, stamped, calibrated);
             let mut recycles = Vec::with_capacity(retire.len());

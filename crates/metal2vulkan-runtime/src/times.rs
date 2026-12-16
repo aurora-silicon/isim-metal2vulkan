@@ -15,7 +15,8 @@
 //! clock calibration (`VK_KHR_calibrated_timestamps`, else `VK_EXT_calibrated_timestamps`, whose
 //! time domains hold both of [`TIME_DOMAINS`](crate::floor::TIME_DOMAINS)) pairs by reading both
 //! clocks together: as the device starts, then at a completion once [`CALIBRATION_PERIOD`] has
-//! passed since the last. A device without it pairs by the completion itself: the latest end
+//! passed since the last. A device without it, or a reading that puts a GPU end a whole
+//! period before kernel start, pairs by the completion itself: the latest end
 //! timestamp of the completion thread's round with the host time the thread saw the round
 //! complete, taken at its first completion, then at a completion once [`CALIBRATION_PERIOD`] has
 //! passed since the last. The kernel times are the host time at commit and when the submit call
@@ -285,14 +286,39 @@ impl Calibration {
         ends: impl IntoIterator<Item = u64>,
         seen: u64,
     ) -> Option<Calibration> {
-        let tick =
-            ends.into_iter()
-                .reduce(|latest, end| match core.ticks.nanos(latest, end) > 0.0 {
-                    true => end,
-                    false => latest,
-                })?;
+        let tick = Self::latest(&core.ticks, ends)?;
         core.counters.count(Metric::CompletionPairings);
         Some(Calibration { tick, host: seen })
+    }
+
+    fn latest(ticks: &Ticks, ends: impl IntoIterator<Item = u64>) -> Option<u64> {
+        ends.into_iter().reduce(|latest, end| {
+            if ticks.nanos(latest, end) > 0.0 {
+                end
+            } else {
+                latest
+            }
+        })
+    }
+
+    /// Check a fresh driver reading before placing any command buffer of the round.
+    /// The calibrated device clock and written queries can have different origins.
+    /// Test the end, not the start: an earlier segment may already have run. Allow a
+    /// whole calibration period of slack for sampling skew. As with a late reading,
+    /// correct the pairing, never the query interval, and retry at the normal cadence.
+    pub(crate) fn check_end(
+        &mut self,
+        ticks: &Ticks,
+        end: u64,
+        earliest: u64,
+        seen: u64,
+        ends: impl IntoIterator<Item = u64>,
+    ) {
+        if earliest <= seen && earliest.saturating_sub(self.at(ticks, end)) > CALIBRATION_PERIOD {
+            if let Some(tick) = Self::latest(ticks, ends) {
+                *self = Calibration { tick, host: seen };
+            }
+        }
     }
 
     /// The host time it holds.

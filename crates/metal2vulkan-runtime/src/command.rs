@@ -1304,7 +1304,8 @@ impl CommandBuffer {
     /// the device's last pairing of its clock with the host's, and never later than the
     /// completion the runtime observed. A device with clock calibration pairs by reading both
     /// clocks together (`vkGetCalibratedTimestampsKHR`, or the EXT's, as the device starts and
-    /// again at a completion once 100 ms have passed since the last). A device without it pairs
+    /// again at a completion once 100 ms have passed since the last). A device without it, or
+    /// a reading that places a GPU end a whole period before kernel start, pairs
     /// by the completion: the latest end timestamp of the command buffers the runtime saw complete
     /// together, at the host time it saw them, taken at the first completion and again at a
     /// completion once 100 ms have passed. Where Metal reports the moment the GPU began, such a
@@ -3027,11 +3028,14 @@ impl CbInner {
 
     /// Its start and end timestamps, once its submission signalled having recorded both: none
     /// where it took no pair, or where its pair reads as not available ([`Pair::times`]).
-    pub(crate) fn stamps(&self, core: &Core) -> Option<(u64, u64)> {
-        let pair = lock(&self.state).stamps?;
+    pub(crate) fn stamps(&self, core: &Core) -> Option<((u64, u64), u64)> {
+        let (pair, earliest) = {
+            let state = lock(&self.state);
+            (state.stamps?, state.times.kernel_start)
+        };
         // SAFETY: the pair's pool is the device's, and only this command buffer's retirement
         // resets its two queries, after this read.
-        unsafe { pair.times(&core.device, &core.counters) }
+        unsafe { pair.times(&core.device, &core.counters) }.map(|times| (times, earliest))
     }
 }
 
