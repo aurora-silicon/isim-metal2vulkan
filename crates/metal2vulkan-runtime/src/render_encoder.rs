@@ -1082,6 +1082,10 @@ pub struct RenderCommandEncoder {
     /// every begin or `interrupt()` restart) so the load-to-first-read barrier is never skipped
     /// after an ordinary draw or mid-pass restart.
     in_place_first_pending: bool,
+    /// Draws since the pass's last in-pass barrier whose pipeline reads no input attachment, so
+    /// that it has no rasterization-order flag (`crate::render`): with the feature, it is their
+    /// writes alone that a later draw's read in place needs the barrier for.
+    in_place_unflagged: bool,
     /// The last draw recorded in the current rendering instance was a triangle of a
     /// framebuffer-fetch draw split one triangle at a time (`separate_fetch_triangles`), with no
     /// other draw since: the next such draw orders its reads after it by the in-pass barrier, as
@@ -1211,6 +1215,7 @@ impl CommandBuffer {
                     in_place: InPlace::default(),
                     pixel_owed: false,
                     in_place_first_pending: true,
+                    in_place_unflagged: false,
                     fetch_split_tail: false,
                     drew_here: false,
                     inputs: None,
@@ -3214,11 +3219,15 @@ impl RenderCommandEncoder {
     /// Err: as [`pixel_ordered`](Self::pixel_ordered).
     fn in_place_ordered(&mut self) -> Result<(), Error> {
         // Even after an ordinary draw or a restart make the load visible to the first
-        // input read. Rasterization order covers the later input reads in this subpass.
-        self.pixel_owed =
-            self.in_place_first_pending || (self.pixel_owed && !self.core.raster_order);
+        // input read. Rasterization order covers the later input reads in this subpass, except
+        // after draws whose pipeline carries no rasterization-order flag (a fragment function
+        // that reads no input attachment): their writes need a by-region barrier first.
+        self.pixel_owed = self.in_place_first_pending
+            || (self.pixel_owed && !self.core.raster_order)
+            || (self.in_place_unflagged && self.core.raster_order);
         self.pixel_ordered(vk::AccessFlags2::INPUT_ATTACHMENT_READ)?;
         self.in_place_first_pending = false;
+        self.in_place_unflagged = false;
         self.building().count(Metric::AttachmentInPlaceReads);
         Ok(())
     }
@@ -3381,7 +3390,12 @@ impl RenderCommandEncoder {
     /// Ends the rendering, records one global memory barrier and begins the rendering again: the
     /// encoder's draws so far are ordered before its later ones.
     fn ordered(&mut self) -> Result<(), Error> {
-        (self.drew, self.owed, self.pixel_owed) = (false, false, false);
+        (
+            self.drew,
+            self.owed,
+            self.pixel_owed,
+            self.in_place_unflagged,
+        ) = (false, false, false, false);
         self.interrupt(false, |building, _| {
             let command = building.ordered_command()?;
             building.barrier(command, Reach::Commands, Metric::OtherBarriers);
@@ -3420,7 +3434,12 @@ impl RenderCommandEncoder {
         self.declared.held |= held;
         self.moved.extend(moves.into_iter().map(|m| m.moved));
         self.push_filled = false;
-        (self.drew, self.owed, self.pixel_owed) = (false, false, false);
+        (
+            self.drew,
+            self.owed,
+            self.pixel_owed,
+            self.in_place_unflagged,
+        ) = (false, false, false, false);
         self.interrupt(false, |building, core| {
             let command = building.ordered_command()?;
             let memory = [memory_barrier(Reach::Commands)];
@@ -4868,6 +4887,9 @@ impl RenderCommandEncoder {
         }
         self.wrote |= writes_memory;
         (self.drew, self.pass_drew, self.drew_here) = (true, true, true);
+        // A pipeline that reads no input attachment takes no rasterization-order flag
+        // (`crate::render`); a later read of what it wrote pays the in-pass barrier.
+        self.in_place_unflagged |= own_inputs && !inputs;
         let (bind, first) =
             building.bind_graphics(&self.core, pipeline, (strides, self.core.feedback_loop));
         // Set 2 before the first draw of the command buffer whose pipeline reads it.
@@ -6357,6 +6379,7 @@ impl RenderCommandEncoder {
         self.pixel_owed = false;
         self.wrote = false;
         self.in_place_first_pending = true;
+        self.in_place_unflagged = false;
         self.inputs_bound = false;
         self.dirty = ALL;
         self.topology = None;
@@ -6438,6 +6461,7 @@ impl RenderCommandEncoder {
         unsafe { self.pass.begin(&core.device, self.command, true) };
         self.wrote = false;
         self.in_place_first_pending = true;
+        self.in_place_unflagged = false;
         (self.drew_here, self.fetch_split_tail) = (false, false);
         recorded
     }

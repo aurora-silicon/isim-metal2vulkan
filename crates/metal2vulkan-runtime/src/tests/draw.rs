@@ -4208,7 +4208,8 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
     /// shadow goes before the rendering begins (`Metrics::rendering_interrupts`). In
     /// place, on a device without the loop whose target takes the input usage, the read at the
     /// fragment's own pixel goes through the pass's input attachment: nothing ends the rendering
-    /// or is copied, and the memory barrier's one barrier is inside the subpass. The copies,
+    /// or is copied, and the barriers, the first read's and the memory barrier's, are inside the
+    /// subpass. The copies,
     /// their bytes and the live shadows are printed. Under unified image layouts
     /// (`floor::Capabilities::unified_layouts`) the target is at home in the general layout, which
     /// the pass renders it in, so the pass, which opens its command buffer, records no start
@@ -4284,14 +4285,14 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
                 // around the copy, the segment's end, and the upload's two, which the submission
                 // records ahead of the pass: the one that moves the new shadow home, from
                 // undefined to shader-read-only, where the copies' barriers take it from, and the
-                // upload's end. In place: the pass's two, the memory barrier's inside the subpass,
-                // the segment's end. Under unified image layouts the pass's start records nothing,
+                // upload's end. In place: the pass's two, the first read's and the memory
+                // barrier's inside the subpass, the segment's end. Under unified image layouts the pass's start records nothing,
                 // and its end only the feedback layout's move home.
                 let barriers = match (looped, in_place, unified) {
                     (true, _, false) => 5,
                     (true, _, true) => 4,
-                    (false, true, false) => 4,
-                    (false, true, true) => 2,
+                    (false, true, false) => 5,
+                    (false, true, true) => 3,
                     (false, false, false) => 9,
                     (false, false, true) => 7,
                 };
@@ -4326,7 +4327,7 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
                 };
                 let expected = match (looped, in_place) {
                     (true, _) => [start, home, 0, 0, 1, 0, 2],
-                    (false, true) => [start, home, 0, 0, 1, 0, 1],
+                    (false, true) => [start, home, 0, 0, 1, 0, 2],
                     (false, false) => [start, home, 0, 0, 1, 2, 4],
                 };
                 assert_eq!(grown, expected, "{name} {case}: barriers by cause");
@@ -4361,7 +4362,11 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
                 let own_pixel = case == "own pixel";
                 assert_eq!(
                     after.in_pass_barriers - before.in_pass_barriers,
-                    u64::from(in_place || (looped && own_pixel)),
+                    if in_place {
+                        2
+                    } else {
+                        u64::from(looped && own_pixel)
+                    },
                     "{name} {case}: barriers inside the rendering"
                 );
                 // The rendering ended and began again inside the one pass: through the loop, around
