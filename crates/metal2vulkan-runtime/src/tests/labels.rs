@@ -504,6 +504,7 @@ labels! {
     FetchMixed = "mixed_fetch",
     FetchOver = "fetch_over",
     FetchRenderTarget = "fetch_render_target",
+    FetchSavedColor = "fetch_saved_color",
     FetchStorage = "fetch_storage",
     FetchSurface = "fetch_surface",
     FilterNest = "filter_nest",

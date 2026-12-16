@@ -1060,28 +1060,71 @@ fn zeroed_output(
             limits.max_fragment_output_attachments,
         ));
     }
+    let Some(class) = crate::metal::format::sampled_type(format) else {
+        return Err(refuse(StageIoCause::ZeroedColorFormat));
+    };
+    let link = whole_color(cx, color, class)?;
+    cx.families.stage_io.zeroed.push(link);
+    Ok(())
+}
+
+/// Plan the texel a fragment function compiled under `LoweringInputs::kept_colors` stores to each
+/// color it reads in place (`FragmentPlan::in_place_colors`) and returns nothing for, at every
+/// return (`StageIoPlan::kept`): the read's own, so that of the attachment's copy where a draw's
+/// words name one. Its interface lists the output and the color (`StageIo::kept_colors`), so link
+/// gives the attachment a write of every channel. None for a function with a second output, beside
+/// which Vulkan takes one color attachment alone, and one whose stencil output is drawn by bits,
+/// which writes no color.
+fn kept_outputs(cx: &mut SelectCx<'_>) -> Result<(), Error> {
+    let sp = &cx.families.stage_io;
+    let color = |o: &IoVariable| match o.role {
+        IoRole::Color { attachment, index } => Some((attachment, index)),
+        _ => None,
+    };
+    let returned: Vec<(u32, u32)> = sp.interface.outputs.iter().filter_map(color).collect();
+    if sp.stencil_bits.is_some() || returned.iter().any(|&(_, index)| index != 0) {
+        return Ok(());
+    }
+    let limit = cx.profile.fields().limits.max_fragment_output_attachments;
+    let kept: Vec<u32> = (cx.families.fragment.in_place_colors.keys().copied())
+        .filter(|color| cx.inputs.kept_colors.contains(color) && *color < limit)
+        .filter(|color| !returned.iter().any(|(written, _)| written == color))
+        .filter(|color| !cx.inputs.dropped_colors.contains(color))
+        .collect();
+    for color in kept {
+        let Some(&class) = cx.families.fragment.inputs.get(&color) else {
+            return Err(cx.invariant("a color read in place without its input attachment"));
+        };
+        let link = whole_color(cx, color, class)?;
+        let sp = &mut cx.families.stage_io;
+        sp.interface.kept_colors.insert(color);
+        sp.kept.push((color, link));
+    }
+    Ok(())
+}
+
+/// Declare the fragment function's output variable at color attachment `color`, of numeric class
+/// `class` and four lanes, which no output of its own names: its interface lists it as the color's
+/// output, and the map of the attachment's color writes as a written attachment's.
+fn whole_color(
+    cx: &mut SelectCx<'_>,
+    color: u32,
+    class: crate::pipeline::sym::SampledType,
+) -> Result<Link, Error> {
     use crate::pipeline::sym::SampledType;
-    let (numeric, held) = match crate::metal::format::sampled_type(format) {
-        Some(SampledType::Float) => (
+    let word = Held::Int {
+        bits: 32,
+        container: 32,
+    };
+    let (numeric, held) = match class {
+        SampledType::Float => (
             IoNumeric::Float,
             Held::Float(crate::lower::arith::FloatFmt::F32),
         ),
-        Some(SampledType::Uint) => (
-            IoNumeric::Uint,
-            Held::Int {
-                bits: 32,
-                container: 32,
-            },
-        ),
-        Some(SampledType::Sint) => (
-            IoNumeric::Sint,
-            Held::Int {
-                bits: 32,
-                container: 32,
-            },
-        ),
+        SampledType::Uint => (IoNumeric::Uint, word),
+        SampledType::Sint => (IoNumeric::Sint, word),
         // A 64-bit color format (`RG32Uint` read as one `ulong`) is no attachment's.
-        Some(SampledType::Uint64) | None => return Err(refuse(StageIoCause::ZeroedColorFormat)),
+        SampledType::Uint64 => return Err(refuse(StageIoCause::ZeroedColorFormat)),
     };
     let form = Form { held, lanes: 4 };
     let io = IoType {
@@ -1090,11 +1133,8 @@ fn zeroed_output(
         source_bits: 32,
     };
     if let Some(rules) = cx.inputs.color_writes.get(&color).copied() {
-        cx.families
-            .stage_io
-            .interface
-            .color_writes
-            .insert(color, rules);
+        let io = &mut cx.families.stage_io.interface;
+        io.color_writes.insert(color, rules);
     }
     let key = VaryingKey::color(color, 0);
     let sp = &mut cx.families.stage_io;
@@ -1110,13 +1150,12 @@ fn zeroed_output(
             ty: io,
         },
     );
-    sp.zeroed.push(Link {
+    cx.descriptors.color_attachments = cx.descriptors.color_attachments.saturating_add(1);
+    Ok(Link {
         object,
         place: Place::Whole,
         form,
-    });
-    cx.descriptors.color_attachments = cx.descriptors.color_attachments.saturating_add(1);
-    Ok(())
+    })
 }
 
 /// Plan output `index` of a vertex function compiled under `LoweringInputs::amplification_draws`
@@ -2901,6 +2940,10 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
             cx.facts.insert(RuntimeFact::StageInRegion);
         }
         return Ok(());
+    }
+    // Only now is every color the function reads in place known.
+    if cx.stage == Stage::Fragment {
+        kept_outputs(cx)?;
     }
     // Buffer writes and atomics in a vertex or fragment function need the stage's store feature
     // (the requirement derivation adds it for every such store; refuse it here with its name).

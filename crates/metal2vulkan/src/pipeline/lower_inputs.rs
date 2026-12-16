@@ -810,6 +810,20 @@ pub struct LoweringInputs {
     /// `c`. Any other stage, and a colour past the bound, ignores it.
     #[cfg_attr(feature = "serde", serde(default))]
     pub input_attachments: BTreeMap<u32, SampledType>,
+    /// The colors of `input_attachments` the fragment function stores as it read them, through an
+    /// output variable of its own at every return: those it reads by a `[[color(n)]]` parameter
+    /// and returns nothing for (`StageIo::kept_colors`). The texel stored is the one there
+    /// already, so Metal's result stands; what changes is the order of the read. ARM's driver for
+    /// Mali (a Mali-G925, `r54p2`) orders an input attachment's read after the earlier writes of
+    /// the attachments its draw writes too and of no other, whatever barrier or rasterization
+    /// order the subpass states: a draw that read color 0 and wrote color 1 alone read texels from
+    /// before the draws under it, in 2x2 quads. `Device::compile_render_pipeline` lists every
+    /// color of `input_attachments` whose image is of the pixel format's own channels, in a
+    /// pipeline without alpha to coverage, alpha to one, or a logic operation
+    /// (`color_writes::kept_colors`).
+    /// Empty for any other function.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub kept_colors: BTreeSet<u32>,
     /// Whether the colours of `input_attachments` are read through their tile images
     /// (`SPV_EXT_shader_tile_image`): each a `TileImageEXT` variable at `Location(c)` that a
     /// coherent `OpColorAttachmentReadEXT` reads, where without it each is an input attachment.

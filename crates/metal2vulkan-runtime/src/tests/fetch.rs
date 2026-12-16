@@ -22,10 +22,11 @@ pub(crate) mod on_device {
         Buffer, BufferLayout, ClearColor, ColorAttachmentDescriptor, CommandQueue, Device,
         DeviceOptions, DrawKind, Error, ExportHandle, FunctionDescriptor, Gap, IndexBuffer,
         IndexClass, IndexType, Instance, Library, LoadAction, MemoryClass, PixelFormat, PlaneSpec,
-        PrimitiveType, Region, RenderPassDescriptor, RenderPipelineDescriptor, StageSource,
+        PrimitiveType, Region, RenderPassDescriptor, RenderPipelineDescriptor, StageSource, StorageMode,
         SurfaceForm, SurfaceSpec, Texture, TextureDescriptor, TexturePlace, TextureType,
         TextureUsage, VisibilityResultMode,
     };
+    use metal2vulkan::metal::{BlendFactor, ColorWriteMask};
     use metal2vulkan_devtools::{engine_dir, llvm_assemble_text, AssembleError};
 
     /// The draw counts of the passes, each over a target of its own.
@@ -875,6 +876,165 @@ define <{ <4 x i32>, <4 x i32> }> @fetch_mixed(<4 x i32> %in_place, <4 x i32> %s
                     pixel.repeat((SIDE * SIDE) as usize),
                     "{name}: color {slot}"
                 );
+            }
+        });
+    }
+
+    /// A draw that reads color 0 and returns color 1 alone, as a layer's backdrop is saved, reads
+    /// what the slow draw before it rendered at every pixel, and leaves color 0 as it is,
+    /// whatever mask and blend its pipeline states for the output it has not. On ARM's driver for
+    /// Mali an input attachment's read is ordered after the writes of the attachments its draw
+    /// writes too and of no other (`LoweringInputs::kept_colors`).
+    #[test]
+    fn a_draw_that_saves_the_color_below_it_reads_the_draws_before_it() {
+        const WIDE: u32 = 512;
+        let Some(vertex) = examples() else { return };
+        let bitcode = match llvm_assemble_text(r#"target datalayout = "e-p:64:64-i1:8:8-i8:8-i16:16-i32:32-i64:64-v128:128:128"
+target triple = "air64_v28-apple-macosx26.0.0"
+
+define <{ <4 x float> }> @save(<4 x float> %below) memory(none) {
+  %a = insertvalue <{ <4 x float> }> poison, <4 x float> %below, 0
+  ret <{ <4 x float> }> %a
+}
+
+define <4 x float> @slow(<4 x float> %at) memory(none) {
+entry:
+  %x = extractelement <4 x float> %at, i64 0
+  %y = extractelement <4 x float> %at, i64 1
+  %column = fptoui float %x to i32
+  %row = fptoui float %y to i32
+  %high = shl i32 %row, 16
+  %seed = or i32 %high, %column
+  br label %body
+
+body:
+  %i = phi i32 [ 0, %entry ], [ %next, %body ]
+  %word = phi i32 [ %seed, %entry ], [ %stepped, %body ]
+  %scaled = mul i32 %word, 1664525
+  %stepped = add i32 %scaled, 1013904223
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, 4000
+  br i1 %more, label %body, label %done
+
+done:
+  %code = lshr i32 %stepped, 24
+  %shade = uitofp i32 %code to float
+  %unit = fdiv float %shade, 2.550000e+02
+  %r = insertelement <4 x float> <float 0.0, float 0x3FD99999A0000000, float 0x3FE99999A0000000, float 0x3FC99999A0000000>, float %unit, i64 0
+  ret <4 x float> %r
+}
+
+!air.fragment = !{!0, !8}
+!air.version = !{!5}
+!air.language_version = !{!6}
+!air.compile_options = !{!7}
+!0 = !{ptr @save, !1, !3}
+!1 = !{!2}
+!2 = !{!"air.render_target", i32 1, i32 0, !"air.arg_type_name", !"float4"}
+!3 = !{!4}
+!4 = !{i32 0, !"air.render_target", i32 0, !"air.arg_type_name", !"float4", !"air.arg_name", !"below"}
+!5 = !{i32 2, i32 8, i32 0}
+!6 = !{!"Metal", i32 4, i32 0, i32 0}
+!7 = !{!"air.compile.framebuffer_fetch_enable"}
+!8 = !{ptr @slow, !9, !11}
+!9 = !{!10}
+!10 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
+!11 = !{!12}
+!12 = !{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"at"}"#) {
+            Ok(bitcode) => bitcode,
+            Err(AssembleError::Missing(why)) => {
+                eprintln!("SKIPPED: {why}");
+                return;
+            }
+            Err(error) => panic!("the saving shader: {error:?}"),
+        };
+        let saving = Library::from_air(&bitcode).expect("the saving library");
+        let format = PixelFormat::BGRA8Unorm;
+        let function = |name| {
+            StageSource::Function(FunctionDescriptor::new(
+                saving.function(name).expect("the function"),
+            ))
+        };
+        let mut unwritten = ColorAttachmentDescriptor::new(format);
+        unwritten.write_mask = ColorWriteMask::NONE;
+        let mut drawing = descriptor(&vertex, "colored_fragment", format);
+        drawing.fragment = Some(function("slow"));
+        drawing.color_attachments[1] = Some(unwritten);
+        unwritten.blending_enabled = true;
+        unwritten.destination_rgb_blend_factor = BlendFactor::One;
+        let mut save = descriptor(&vertex, "colored_fragment", format);
+        save.fragment = Some(function("save"));
+        save.color_attachments[0] = Some(unwritten);
+        save.color_attachments[1] = Some(ColorAttachmentDescriptor::new(format));
+        each_device(Label::FetchSavedColor, |name, _, device| {
+            (device.grant_indices(IndexClass::Texture, 4096, 2)).expect("attachment indices");
+            let targets = [4096, 4097].map(|index| {
+                let mut d = TextureDescriptor::new(TextureType::Type2D, format, WIDE, WIDE);
+                d.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
+                d.storage_mode = StorageMode::Shared;
+                (device.new_texture(&d, Some(index))).unwrap_or_else(|e| panic!("{name}: {e}"))
+            });
+            let (drawing, save) = (state(name, &device, &drawing), state(name, &device, &save));
+            let mut buffers = Buffers::new(&device);
+            let whole = [-1.0, -1.0, 3.0, -1.0, -1.0, 3.0];
+            let xyz = buffers.of(&device, &floats(&whole));
+            let shades = buffers.of(&device, &floats(&[0.0; 12]));
+            let queue = device.new_command_queue(4).expect("a queue");
+            // What `slow` returns at each pixel, in the format's order: its blue, green and alpha
+            // are 204, 102 and 51 of 255, its red a code of the pixel's own.
+            let (scale, step) = (0..4000).fold((1u32, 0u32), |(scale, step), _| {
+                let next = |word: u32| word.wrapping_mul(1_664_525);
+                (next(scale), next(step).wrapping_add(1_013_904_223))
+            });
+            let want: Vec<[u8; 4]> = (0..WIDE * WIDE)
+                .map(|at| {
+                    let seed = (at / WIDE) << 16 | (at % WIDE);
+                    let word = seed.wrapping_mul(scale).wrapping_add(step);
+                    [204, 102, (word >> 24) as u8, 51]
+                })
+                .collect();
+            for round in 0..8 {
+                let command = queue.command_buffer().expect("a command buffer");
+                let mut pass = RenderPassDescriptor::default();
+                for (slot, target) in targets.iter().enumerate() {
+                    let color = &mut pass.color_attachments[slot];
+                    color.texture = Some(target.clone());
+                    color.load_action = LoadAction::Clear;
+                    color.clear_color = ClearColor {
+                        red: 0.0,
+                        green: 0.0,
+                        blue: 0.0,
+                        alpha: 0.0,
+                    };
+                }
+                let mut encoder = (command.render_command_encoder(&pass)).expect("an encoder");
+                encoder.set_vertex_buffer(Some(&xyz), 0, 0).expect("positions");
+                encoder.set_vertex_buffer(Some(&shades), 0, 1).expect("colors");
+                for state in [&drawing, &save] {
+                    encoder.set_render_pipeline_state(state).expect("the pipeline state");
+                    (encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0))
+                        .unwrap_or_else(|e| panic!("{name}: {e}"));
+                }
+                encoder.end_encoding();
+                run(name, &command);
+                let texels = |texture: &Texture| {
+                    let row = WIDE as usize * 4;
+                    let mut bytes = vec![0; row * WIDE as usize];
+                    let region = Region {
+                        origin: [0; 3],
+                        size: [WIDE, WIDE, 1],
+                    };
+                    let layer = (row * WIDE as usize) as u64;
+                    (texture.get_bytes(&mut bytes, row as u64, layer, region, 0, 0))
+                        .expect("the texels");
+                    bytes
+                };
+                let [drawn, saved] = [&targets[0], &targets[1]].map(texels);
+                let other = |texels: &[u8]| {
+                    (texels.chunks(4).zip(&want)).filter(|(got, want)| got != want).count()
+                };
+                let wrong = [other(&drawn), other(&saved)];
+                assert_eq!(wrong, [0; 2], "{name}: round {round}: texels drawn, then saved, wrong");
             }
         });
     }

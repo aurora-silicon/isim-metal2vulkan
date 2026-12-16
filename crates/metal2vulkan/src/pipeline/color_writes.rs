@@ -746,6 +746,30 @@ pub(crate) fn input_attachments(
     out
 }
 
+/// The colors of `inputs` ([`input_attachments`]'s of a render pipeline whose color attachments
+/// are `colors` on `p`) a fragment function may store as it read them
+/// (`LoweringInputs::kept_colors`): those whose image holds the pixel format's own channels in
+/// their order and one plane, so the input's texel written back is the attachment's. None without
+/// `independentBlend`, where the attachment would take the blend of another.
+pub(crate) fn kept_colors(
+    inputs: &BTreeMap<u32, crate::pipeline::sym::SampledType>,
+    colors: &[Option<ColorAttachmentDescriptor>],
+    p: &DeviceProfile,
+) -> BTreeSet<u32> {
+    if !p.fields().fragment.independent_blend {
+        return BTreeSet::new();
+    }
+    let own_channels = |color: &u32| {
+        let attachment = colors.get(*color as usize).copied().flatten();
+        attachment.is_some_and(|c| {
+            !(metal::format::extended_unorm(c.pixel_format)
+                || metal::format::rotated_channels(c.pixel_format)
+                || metal::format::alpha_in_red(c.pixel_format, p))
+        })
+    };
+    inputs.keys().copied().filter(own_channels).collect()
+}
+
 /// The word attachments the fragment stage `fragment` writes through output variables of
 /// dual-source index 0 in a render pipeline whose color attachments are `colors` (covering by
 /// alpha where `alpha_to_coverage`) on `p`: [`word_colors`]'s, for those attachments.

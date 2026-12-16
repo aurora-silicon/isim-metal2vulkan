@@ -1596,6 +1596,125 @@ fn own_pixel_reads_take_their_colours_input_where_the_word_says_so() {
     }
 }
 
+/// A module of two fragment functions over colors 0 and 1 of the four-lane `scalar` type the
+/// source names `name`: `save` reads color 0 and returns it as color 1 alone, and `pass` returns
+/// it as both.
+fn saving_module(scalar: &str, name: &str) -> String {
+    let lanes = format!("<4 x {scalar}>");
+    format!(
+        r#"target datalayout = "e-p:64:64-i1:8:8-i8:8-i16:16-i32:32-i64:64-v128:128:128"
+target triple = "air64_v28-apple-macosx26.0.0"
+
+define <{{ {lanes} }}> @save({lanes} %below) memory(none) {{
+  %a = insertvalue <{{ {lanes} }}> poison, {lanes} %below, 0
+  ret <{{ {lanes} }}> %a
+}}
+
+define <{{ {lanes}, {lanes} }}> @pass({lanes} %below) memory(none) {{
+  %a = insertvalue <{{ {lanes}, {lanes} }}> poison, {lanes} %below, 0
+  %b = insertvalue <{{ {lanes}, {lanes} }}> %a, {lanes} %below, 1
+  ret <{{ {lanes}, {lanes} }}> %b
+}}
+
+!air.fragment = !{{!0, !1}}
+!air.version = !{{!7}}
+!air.language_version = !{{!8}}
+!air.compile_options = !{{!9}}
+!0 = !{{ptr @save, !2, !5}}
+!1 = !{{ptr @pass, !3, !5}}
+!2 = !{{!4}}
+!3 = !{{!10, !4}}
+!4 = !{{!"air.render_target", i32 1, i32 0, !"air.arg_type_name", !"{name}"}}
+!5 = !{{!6}}
+!6 = !{{i32 0, !"air.render_target", i32 0, !"air.arg_type_name", !"{name}", !"air.arg_name", !"below"}}
+!7 = !{{i32 2, i32 8, i32 0}}
+!8 = !{{!"Metal", i32 4, i32 0, i32 0}}
+!9 = !{{!"air.compile.framebuffer_fetch_enable"}}
+!10 = !{{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"{name}"}}"#
+    )
+}
+
+/// A color a fragment function reads in place and returns nothing for is stored as it was read
+/// (`LoweringInputs::kept_colors`), so that a driver that orders an input attachment's read after
+/// the writes of the attachments its draw writes alone orders this one: the interface names the
+/// color, and the pipeline gives its attachment every channel and no blend, under Metal's mask of
+/// none and Metal's blend too. A function that returns the color, one compiled without input
+/// attachments and an attachment held as another format's codes keep none.
+#[test]
+fn a_color_read_in_place_and_not_returned_is_stored_as_it_was_read() {
+    use crate::cache::VariantKey;
+    use crate::metal::{BlendFactor, ColorWriteMask};
+    use crate::pipeline::testing::llvm_assemble_text;
+    use crate::spirv::testing::check_words_valid;
+    use crate::vk::ColorComponentFlags;
+    let mut in_place = VariantKey::new();
+    in_place.input_attachments = true;
+    let Some(examples) = assemble(&engine_dir().join("../examples/runtime_examples.ll")) else {
+        return;
+    };
+    for (scalar, name, format, kept) in [
+        ("float", "float4", PixelFormat::BGRA8Unorm, true),
+        ("i32", "uint4", PixelFormat::RGBA32Uint, true),
+        ("i32", "int4", PixelFormat::RGBA16Sint, true),
+        ("float", "float4", PixelFormat::BGR10XR, false),
+    ] {
+        let mut to_ones = 0;
+        let module = match llvm_assemble_text(&saving_module(scalar, name)) {
+            Ok(bitcode) => bitcode,
+            Err(AssembleError::Missing(why)) => {
+                eprintln!("SKIPPED: {why}");
+                return;
+            }
+            Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}: {why}"),
+        };
+        for stem in ["lavapipe", "intel-irisxe-anv"] {
+            let device = committed_device(stem);
+            let compile = |function: &str, variant: &VariantKey, to_one: bool| {
+                let vertex = library_function(&examples, "colored_vertex");
+                let mut d = RenderPipelineDescriptor::new(StageSource::Function(vertex));
+                let fragment = library_function(&module, function);
+                d.fragment = Some(StageSource::Function(fragment));
+                let mut below = ColorAttachmentDescriptor::new(format);
+                if scalar == "float" {
+                    below.blending_enabled = true;
+                    below.source_rgb_blend_factor = BlendFactor::One;
+                    below.destination_rgb_blend_factor = BlendFactor::One;
+                }
+                below.write_mask = ColorWriteMask::NONE;
+                d.color_attachments[0] = Some(below);
+                d.color_attachments[1] = Some(ColorAttachmentDescriptor::new(format));
+                d.alpha_to_one = to_one;
+                let p = (device.compile_render_variant(&d, variant, &Budget::standard()))
+                    .unwrap_or_else(|e| panic!("{stem}: {name} {function}: {e:?}"));
+                for m in &p.stages {
+                    check_words_valid(&m.spirv, &p.requirements, device.profile())
+                        .unwrap_or_else(|e| panic!("{stem}: {name} {function}: {e}"));
+                }
+                p.graphics.color_attachments[0].expect("color 0's state")
+            };
+            let what = format!("{stem}: {name}");
+            let state = compile("save", &in_place, false);
+            let all = ColorComponentFlags::known_bits();
+            match kept {
+                true => assert_eq!((state.write_mask, state.blend), (all, None), "{what}"),
+                false => assert!(state.write_mask.is_empty(), "{what}"),
+            }
+            let plain = compile("save", &VariantKey::new(), false);
+            assert!(plain.write_mask.is_empty(), "{what}: without inputs");
+            let returned = compile("pass", &in_place, false);
+            assert!(returned.write_mask.is_empty(), "{what}: returned");
+            // Alpha to one stores 1 over the alpha of every output, the texel read among them.
+            let features = &device.profile().fields().enabled.features;
+            if features.contains(&VkFeature::AlphaToOne) {
+                let to_one = compile("save", &in_place, true);
+                assert!(to_one.write_mask.is_empty(), "{what}: alpha to one");
+                to_ones += 1;
+            }
+        }
+        assert!(to_ones > 0, "{name}: no device with alpha to one");
+    }
+}
+
 /// Lavapipe's committed profile with the attachment feedback loop and `VK_EXT_shader_tile_image`'s
 /// colour read: a device the runtime lowers its render contents for under
 /// `VariantKey::tile_image_attachments`.

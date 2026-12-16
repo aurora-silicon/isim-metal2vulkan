@@ -1494,8 +1494,10 @@ for dependency in &pipeline.dependencies {
   subpass need the consumer's barrier of that self-dependency between them, and the overlapping
   fragments of one draw are ordered only under the consumer's rasterization-order color flags on
   the subpass and the reading pipeline (`PrecisionNote::UnorderedFetchWithinDraw`, recorded either
-  way). A variant
-  without the key, and one whose fragment function reads nothing in place, has no set 3, and so
+  way). When an eligible variant reads a colour through a `[[color(n)]]` parameter and returns
+  nothing for it, it stores the colour it read (`StageIo::kept_colors`). The attachment writes every
+  channel without blending so ARM's Mali driver orders the read after earlier writes to that
+  attachment. A variant without the key, and one whose fragment function reads nothing in place, has no set 3, and so
   has a variant made under `VariantKey::tile_image_attachments`, for dynamic rendering: its
   in-place colour reads are the colours' tile images (`TileImageEXT` variables at `Location(c)`,
   which no descriptor holds), read coherently, in rasterization order, with no barrier

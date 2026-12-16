@@ -393,6 +393,10 @@ pub struct StageIoPlan {
     /// The color outputs a fragment function compiled under `LoweringInputs::zeroed_colors`
     /// stores zero to at every return, one per such color.
     pub zeroed: Vec<Link>,
+    /// The color outputs a fragment function compiled under `LoweringInputs::kept_colors` stores
+    /// the texel it reads to at every return, by color: those it reads in place and returns
+    /// nothing for.
+    pub kept: Vec<(u32, Link)>,
     /// The varying objects a vertex function compiled under `LoweringInputs::widened_varyings`
     /// declares wider than it writes them: [`store`] writes the value's lanes and 0 in every lane
     /// past them.
@@ -2028,6 +2032,12 @@ pub fn emit_return(
     for link in &zeroed {
         let zero = ops::splat(fb, link.form, 0)?;
         store(cx, fb, link, zero)?;
+    }
+    // The colors it reads in place and returns nothing for, each stored as it is.
+    let kept = cx.plan.families.stage_io.kept.clone();
+    for (color, link) in &kept {
+        let texel = crate::lower::fragment::input::kept_texel(cx, fb, *color)?;
+        store(cx, fb, link, texel)?;
     }
     if let Some(i) = point {
         let g = global(cx, i)?;

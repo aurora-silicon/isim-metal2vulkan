@@ -156,6 +156,17 @@ pub(crate) fn texel(
     fb.read(img, origin, &ops, TexelMemory::PRIVATE)
 }
 
+/// The texel of color `color`, read in place or through the element its word names, as the read of
+/// the function's own `[[color(color)]]` parameter takes it before its conversion
+/// (`StageIoPlan::kept`).
+pub(crate) fn kept_texel<'c>(
+    cx: &mut EmitCx<'c>,
+    fb: &mut FunctionBuilder<'_>,
+    color: u32,
+) -> BResult<SValue> {
+    super::color::input_texel(cx, fb, color)
+}
+
 /// A `[[color(color)]]` read's texel, in place where `word` (its pushed word) says so: color
 /// `color`'s input attachment's texel ([`texel`]), where `alpha_in_red` as Metal's `(0, 0, 0, a)`
 /// of an `A8Unorm` attachment whose image holds alpha in red, its signed texel's bits as `uint`s

@@ -167,6 +167,10 @@ pub struct FragmentPass<'a> {
     /// a render descriptor, set by the compile layer from the vertex function it compiled; past
     /// the object and mesh functions' windows for a mesh pipeline's.
     pub(crate) push_base: u32,
+    /// No state of the pipeline reads, changes or combines an output beside its attachment's own:
+    /// no alpha to coverage, no alpha to one, which would store 1 over the alpha of a colour read
+    /// and not returned, and no logic operation (`LoweringInputs::kept_colors`).
+    pub(crate) plain_outputs: bool,
 }
 
 impl<'a> From<&'a RenderPipelineDescriptor> for FragmentPass<'a> {
@@ -186,6 +190,9 @@ impl<'a> From<&'a RenderPipelineDescriptor> for FragmentPass<'a> {
                 .flatten(),
             depth_compare_clamp_mask: d.private.fragment_depth_compare_clamp_mask,
             push_base: 0,
+            plain_outputs: !d.alpha_to_coverage
+                && !d.alpha_to_one
+                && !d.private.logic_operation_enabled,
         }
     }
 }
@@ -204,6 +211,7 @@ impl<'a> From<&'a MeshPipelineDescriptor> for FragmentPass<'a> {
             alpha_test: None,
             depth_compare_clamp_mask: 0,
             push_base: crate::lower::push::MESH_END,
+            plain_outputs: !d.alpha_to_coverage && !d.alpha_to_one,
         }
     }
 }
@@ -2510,6 +2518,13 @@ pub(crate) fn fragment_inputs(
             p,
         );
         out.tile_image_attachments = v.tile_image_attachments;
+        if d.plain_outputs && !v.tile_image_attachments {
+            out.kept_colors = crate::pipeline::color_writes::kept_colors(
+                &out.input_attachments,
+                d.color_attachments,
+                p,
+            );
+        }
     }
     out.rotated_colors = crate::pipeline::color_writes::rotated_colors(d.color_attachments, p);
     out.alpha_in_red_colors =

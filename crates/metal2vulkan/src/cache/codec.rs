@@ -1134,7 +1134,7 @@ codec_struct! {
         position_depth, coverage_loop, color_writes, rounded_colors, primitive_inputs,
         early_fragment_tests, extended_range_colors, extended_unorm_colors, unattached_colors,
         sample_mask,
-        rotated_colors, rotated_factors, rotated_blends, decoded_fetches,
+        rotated_colors, rotated_factors, rotated_blends, decoded_fetches, kept_colors,
         texture_write_rounding, uniform_outputs, uniform_inputs, instanced_attributes,
         half_blend_colors, half_fast_colors, float_blend_colors, zero_indices,
         word_colors, alpha_in_red_colors, alpha_test, depth_compares,

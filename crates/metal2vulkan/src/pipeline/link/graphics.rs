@@ -372,6 +372,17 @@ pub fn graphics_state(
             None => None,
             Some(a) => {
                 let state = || -> Result<ColorAttachmentState, Error> {
+                    // A color the function reads in place and stores as it read it
+                    // (`StageIo::kept_colors`) takes the texel whole, whatever the mask and the
+                    // blend Metal was given for the output the function has not.
+                    if fs.is_some_and(|f| f.io.kept_colors.contains(&(index as u32))) {
+                        let usages = BTreeSet::from([FormatUsage::ColorAttachment]);
+                        return Ok(ColorAttachmentState {
+                            format: vk_format(a.pixel_format, &usages, p)?.format,
+                            write_mask: vk::ColorComponentFlags::known_bits(),
+                            blend: None,
+                        });
+                    }
                     // A word attachment renders through the view of its word, which the function
                     // writes whole and unblended (`color_writes::word_color`): its one component,
                     // where the function writes the attachment and the mask keeps some of the
