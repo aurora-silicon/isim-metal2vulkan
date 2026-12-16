@@ -464,16 +464,7 @@ impl Query<'_> {
     /// ([`TilingFeatures`]; the modifier's are asked for a dma-buf alone, none for an opaque
     /// handle), and in the optimal tiling.
     fn tilings(&self, format: vk::Format) -> (TilingFeatures, vk::FormatFeatureFlags2) {
-        let mut three = vk::FormatProperties3::default();
-        let mut properties = vk::FormatProperties2::default().push_next(&mut three);
-        // SAFETY: `physical` is `instance`'s, which is Vulkan 1.3.
-        unsafe {
-            (self.instance).get_physical_device_format_properties2(
-                self.physical,
-                format,
-                &mut properties,
-            )
-        };
+        let three = crate::device::format_properties3(self.instance, self.physical, format);
         let (linear, optimal) = (three.linear_tiling_features, three.optimal_tiling_features);
         if self.handle != ExportHandle::DmaBuf {
             let modifier = vk::FormatFeatureFlags2::empty();

@@ -2315,16 +2315,7 @@ impl Core {
         &self,
         format: vk::Format,
     ) -> (vk::FormatFeatureFlags2, vk::FormatFeatureFlags2) {
-        let mut three = vk::FormatProperties3::default();
-        let mut properties = vk::FormatProperties2::default().push_next(&mut three);
-        // SAFETY: the physical device is the instance's, which is Vulkan 1.3.
-        unsafe {
-            (self.instance.vk()).get_physical_device_format_properties2(
-                self.physical,
-                format,
-                &mut properties,
-            )
-        };
+        let three = format_properties3(self.instance.vk(), self.physical, format);
         let linear = three.linear_tiling_features;
         // The device tests' stand-in for a device whose linear tiling of the 32-bit integer
         // formats lacks the image atomic (`linear_atomics_dropped`).
@@ -2549,4 +2540,41 @@ impl Drop for Core {
         }
         self.counters.fall_by(Gauge::RingBlocks, ring_blocks as u64);
     }
+}
+
+/// `format`'s features on `physical` as `VkFormatProperties3` gives them. A Vulkan 1.2 device
+/// without `VK_KHR_format_feature_flags2` (Dozen, which the floor takes at 1.2) leaves that
+/// structure as it was given, zeroed, and answers in `VkFormatProperties` alone; its flags are
+/// then widened, as `VkFormatFeatureFlags2`'s low 32 bits are `VkFormatFeatureFlags`' own. Without
+/// this every format had no features there: `generate_mipmaps` refused every texture
+/// (`Gap::MipmapFilter`), which failed the command buffer, so iOS's render server lost whole
+/// frames of the app-close animation and the screen showed the swapchain's stale surfaces.
+/// A device with the structure reports in it a superset of the legacy flags, never all of
+/// them empty where the legacy ones are not, so the widening never replaces a real answer.
+pub(crate) fn format_properties3(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    format: vk::Format,
+) -> vk::FormatProperties3<'static> {
+    let mut three = vk::FormatProperties3::default();
+    let mut properties = vk::FormatProperties2::default().push_next(&mut three);
+    // SAFETY: `physical` is `instance`'s; `vkGetPhysicalDeviceFormatProperties2` is Vulkan 1.1,
+    // below the floor, and a device ignores a chained structure it does not know.
+    unsafe { instance.get_physical_device_format_properties2(physical, format, &mut properties) };
+    let legacy = properties.format_properties;
+    let widen = |f: vk::FormatFeatureFlags| vk::FormatFeatureFlags2::from_raw(u64::from(f.as_raw()));
+    let empty = three.linear_tiling_features.is_empty()
+        && three.optimal_tiling_features.is_empty()
+        && three.buffer_features.is_empty();
+    let mut out = vk::FormatProperties3::default();
+    if empty {
+        out.linear_tiling_features = widen(legacy.linear_tiling_features);
+        out.optimal_tiling_features = widen(legacy.optimal_tiling_features);
+        out.buffer_features = widen(legacy.buffer_features);
+    } else {
+        out.linear_tiling_features = three.linear_tiling_features;
+        out.optimal_tiling_features = three.optimal_tiling_features;
+        out.buffer_features = three.buffer_features;
+    }
+    out
 }
