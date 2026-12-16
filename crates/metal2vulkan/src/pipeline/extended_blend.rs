@@ -549,6 +549,19 @@ pub(crate) fn extended_blend_for(
     first_alpha: bool,
     p: &DeviceProfile,
 ) -> Result<Option<ExtendedBlend>, Error> {
+    extended_blend_with(a, first_alpha, false, p)
+}
+
+/// [`extended_blend_for`] where `allow_fixed_multiply` lets `RGB10A8_2P_XR10`'s
+/// `DestinationColor` / `Zero` / `Add` multiply use fixed-function blending even on profiles with
+/// `RasterizationOrderColorAttachmentAccess`, when the destination color cannot be read in place
+/// through an input attachment (such as color slot 4+ or a `bare` pass).
+pub(crate) fn extended_blend_with(
+    a: &ColorAttachmentDescriptor,
+    first_alpha: bool,
+    allow_fixed_multiply: bool,
+    p: &DeviceProfile,
+) -> Result<Option<ExtendedBlend>, Error> {
     use vk::BlendFactor as V;
     // Metal 4's placeholders resolve to their slot's own default first.
     let a = &a.specialized();
@@ -566,7 +579,7 @@ pub(crate) fn extended_blend_for(
         return Err(refused());
     }
     let b = ExtendedUnormBlend::of(a);
-    if fixed_plane_multiply(pf, &b, p) {
+    if fixed_plane_multiply(pf, &b, p) || (allow_fixed_multiply && plane_multiply(pf, &b)) {
         return Ok(Some(ExtendedBlend {
             state: BlendState {
                 src_color: V::SRC_ALPHA,

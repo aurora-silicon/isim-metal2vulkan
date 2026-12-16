@@ -1326,27 +1326,57 @@ fn uncovered_two_plane_and_bgr10_blends_use_in_place_input_attachments() {
         }
 
         // Without `input_attachments` (dynamic rendering / feedback-loop path, or `bare` pass),
-        // even on a profile with `AttachmentFeedbackLoopLayout` AND
-        // `RasterizationOrderColorAttachmentAccess`, the pipeline MUST stay refused.
+        // or with an arrayed fetch on color 0: two-plane multiply falls back to fixed-function
+        // blending, while every other uncovered blend MUST stay refused.
         let bare_inputs = fragment_inputs(&r, &ordered);
-        let e = compile_with(&bc, "rt6_fill_rgba16float", &ordered, &bare_inputs)
-            .expect_err("without input_attachments must refuse");
-        assert!(
-            matches!(&e, Error::Unsupported(u)
-                if u.cause == Some(Cause::Format(FormatCause::TwoPlaneBlend))),
-            "bare {name}: {e:?}"
-        );
-
-        // With arrayed fetch on color 0, input attachments cannot serve it: must stay refused.
         let mut arrayed_inputs = inputs.clone();
         arrayed_inputs.arrayed_fetches.insert(0);
-        let e = compile_with(&bc, "rt6_fill_rgba16float", &ordered, &arrayed_inputs)
-            .expect_err("arrayed fetch must refuse");
-        assert!(
-            matches!(&e, Error::Unsupported(u)
-                if u.cause == Some(Cause::Format(FormatCause::TwoPlaneBlend))),
-            "arrayed {name}: {e:?}"
-        );
+        if name == "multiply" {
+            for (kind, fb_inputs) in [("bare", &bare_inputs), ("arrayed", &arrayed_inputs)] {
+                let f = compile_with(&bc, "rt6_fill_rgba16float", &ordered, fb_inputs)
+                    .unwrap_or_else(|e| panic!("ordered {kind} multiply: {e}"));
+                assert!(f.interface.in_place_colors.is_empty(), "ordered {kind} multiply");
+                assert!(
+                    f.precision
+                        .contains(&PrecisionNote::ExtendedRangeBlendWindow),
+                    "ordered {kind} multiply"
+                );
+                let l = link(&[&v_ordered, &f], &render(&r), &ordered)
+                    .unwrap_or_else(|e| panic!("ordered {kind} multiply link: {e}"));
+                let states = &l.graphics.as_ref().unwrap().color_attachments;
+                let rgb = states[0].unwrap().blend.unwrap();
+                assert_eq!(
+                    (rgb.src_color, rgb.dst_color, rgb.color_op),
+                    (V::SRC_ALPHA, V::ONE_MINUS_SRC_COLOR, vk::BlendOp::ADD),
+                    "ordered {kind} multiply"
+                );
+                let alpha = states[3].expect("alpha plane at 3").blend.unwrap();
+                assert_eq!(
+                    (alpha.src_color, alpha.dst_color, alpha.color_op),
+                    want_plane_blend,
+                    "ordered {kind} multiply alpha"
+                );
+                let w = relocate(&f, &l.table).expect("relocate");
+                check_words_valid(&w, &f.requirements, &ordered)
+                    .unwrap_or_else(|e| panic!("ordered {kind} multiply L3: {e}"));
+            }
+        } else {
+            let e = compile_with(&bc, "rt6_fill_rgba16float", &ordered, &bare_inputs)
+                .expect_err("without input_attachments must refuse");
+            assert!(
+                matches!(&e, Error::Unsupported(u)
+                    if u.cause == Some(Cause::Format(FormatCause::TwoPlaneBlend))),
+                "bare {name}: {e:?}"
+            );
+
+            let e = compile_with(&bc, "rt6_fill_rgba16float", &ordered, &arrayed_inputs)
+                .expect_err("arrayed fetch must refuse");
+            assert!(
+                matches!(&e, Error::Unsupported(u)
+                    if u.cause == Some(Cause::Format(FormatCause::TwoPlaneBlend))),
+                "arrayed {name}: {e:?}"
+            );
+        }
     }
 
     // 2. When 4 color attachments push the alpha plane to attachment 4 (`>= IN_PLACE_COLORS`),
@@ -2390,4 +2420,119 @@ fn bgra10xr_uncovered_blends_lower_in_shader() {
         .is_none());
     let words = relocate(&f, &linked.table).expect("relocate");
     check_words_valid(&words, &f.requirements, p).expect("valid SPIR-V");
+}
+
+/// On a mixed-capability profile exposing both `AttachmentFeedbackLoopLayout` and
+/// `RasterizationOrderColorAttachmentAccess` without coherent tile images (such as Mesa Turnip),
+/// `input_attachments` only covers color slots 0..3 (`IN_PLACE_COLORS`). An `RGB10A8_2P_XR10`
+/// `DestinationColor`/`Zero`/`Add` multiply targeting color slot 4 retains its fixed-function
+/// blend in both lowering and linking rather than failing pipeline creation, while other uncovered
+/// blends at slot 4 remain refused.
+#[test]
+fn two_plane_multiply_at_color_slot_4_keeps_fixed_blend_on_mixed_profile() {
+    use crate::device::{Device, VkExtension};
+    use crate::device::requirements::VkFeature;
+    use crate::metal::{BlendFactor as F, BlendOperation as O};
+    use crate::pipeline::artifact::PrecisionNote;
+    use vk::BlendFactor as V;
+    let groups = match llvm_assemble(&engine_dir().join("color_groups.ll")) {
+        Ok(b) => b,
+        Err(AssembleError::Missing(why)) => {
+            eprintln!("SKIPPED: {why}");
+            return;
+        }
+        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected color_groups.ll: {why}"),
+    };
+    let mut desc = crate::pipeline::testing::description("lavapipe").expect("lavapipe");
+    desc.extensions
+        .insert(VkExtension::ExtAttachmentFeedbackLoopLayout);
+    desc.features.insert(VkFeature::AttachmentFeedbackLoopLayout);
+    desc.extensions
+        .insert(VkExtension::ExtRasterizationOrderAttachmentAccess);
+    desc.features
+        .insert(VkFeature::RasterizationOrderColorAttachmentAccess);
+    desc.features
+        .remove(&VkFeature::ShaderTileImageColorReadAccess);
+    let device = Device::from_queries(desc).expect("mixed device");
+    let mixed = device.profile().clone();
+
+    let mut r = RenderLinkInputs::new();
+    for slot in 0..4 {
+        r.color_attachments[slot] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
+    }
+    let mut mul = ColorAttachmentDescriptor::new(PixelFormat::RGB10A82PXR10);
+    mul.blending_enabled = true;
+    mul.source_rgb_blend_factor = F::DestinationColor;
+    mul.destination_rgb_blend_factor = F::Zero;
+    mul.rgb_blend_operation = O::Add;
+    mul.source_alpha_blend_factor = F::DestinationColor;
+    mul.destination_alpha_blend_factor = F::Zero;
+    mul.alpha_blend_operation = O::Add;
+    r.color_attachments[4] = Some(mul);
+
+    let mut inputs = fragment_inputs(&r, &mixed);
+    inputs.input_attachments =
+        crate::pipeline::color_writes::input_attachments(&r.color_attachments, false, &mixed);
+    assert!(
+        !inputs.input_attachments.contains_key(&4),
+        "slot 4 sits past IN_PLACE_COLORS: {:?}",
+        inputs.input_attachments
+    );
+
+    let v = compile(&groups, "cg_cover", &mixed).expect("vertex");
+    let f = compile_with(&groups, "cg_five", &mixed, &inputs)
+        .expect("slot-4 two-plane multiply must fall back to fixed-function blend");
+    assert!(
+        f.interface.in_place_colors.is_empty(),
+        "slot-4 fixed multiply uses no in-place color"
+    );
+    assert!(
+        f.precision
+            .contains(&PrecisionNote::ExtendedRangeBlendWindow),
+        "slot-4 fixed multiply notes ExtendedRangeBlendWindow"
+    );
+    let l = link(&[&v, &f], &render(&r), &mixed).expect("slot-4 two-plane multiply link");
+    let states = &l.graphics.as_ref().expect("graphics").color_attachments;
+    let rgb = states[4]
+        .expect("slot-4 color attachment")
+        .blend
+        .expect("slot-4 fixed multiply blend");
+    assert_eq!(
+        (rgb.src_color, rgb.dst_color, rgb.color_op),
+        (V::SRC_ALPHA, V::ONE_MINUS_SRC_COLOR, vk::BlendOp::ADD)
+    );
+    assert_eq!((rgb.src_alpha, rgb.dst_alpha), (V::ZERO, V::ZERO));
+    let alpha = states[5]
+        .expect("slot-5 alpha plane attachment")
+        .blend
+        .expect("slot-5 alpha plane blend");
+    assert_eq!(
+        (alpha.src_color, alpha.dst_color, alpha.color_op),
+        (V::DST_COLOR, V::ZERO, vk::BlendOp::ADD)
+    );
+    for s in [&*v, &*f] {
+        let w = relocate(s, &l.table).expect("relocate");
+        check_words_valid(&w, &s.requirements, &mixed).expect("slot-4 multiply L3");
+    }
+
+    // Non-multiply uncovered blend at slot 4 stays refused.
+    let mut dst_over = r.clone();
+    let c4 = dst_over.color_attachments[4].as_mut().unwrap();
+    c4.source_rgb_blend_factor = F::OneMinusDestinationAlpha;
+    c4.destination_rgb_blend_factor = F::One;
+    c4.source_alpha_blend_factor = F::OneMinusDestinationAlpha;
+    c4.destination_alpha_blend_factor = F::One;
+    let mut dst_inputs = fragment_inputs(&dst_over, &mixed);
+    dst_inputs.input_attachments = crate::pipeline::color_writes::input_attachments(
+        &dst_over.color_attachments,
+        false,
+        &mixed,
+    );
+    let e = compile_with(&groups, "cg_five", &mixed, &dst_inputs)
+        .expect_err("slot-4 destination-over must still refuse");
+    assert!(
+        matches!(&e, Error::Unsupported(u)
+            if u.cause == Some(Cause::Format(FormatCause::TwoPlaneBlend))),
+        "slot-4 destination-over: {e:?}"
+    );
 }

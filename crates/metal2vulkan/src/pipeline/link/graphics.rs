@@ -483,11 +483,18 @@ pub fn graphics_state(
                                 }
                                 true
                             });
+                        let allow_fixed_multiply = !shader_blend
+                            && fs.is_some_and(|f| {
+                                let b = crate::pipeline::lower_inputs::ExtendedUnormBlend::of(a);
+                                crate::pipeline::extended_blend::plane_multiply(a.pixel_format, &b)
+                                    && !f.in_place_colors.contains(&color)
+                            });
                         let blend = match written_here && color_writes::extended_unorm_blended(a) {
                             true if shader_blend => None,
-                            true => crate::pipeline::extended_blend::extended_blend_for(
+                            true => crate::pipeline::extended_blend::extended_blend_with(
                                 a,
                                 first_alpha,
+                                allow_fixed_multiply,
                                 p,
                             )?,
                             false => None,

@@ -104,6 +104,12 @@ pub(super) fn plan(
         let pf = e.pixel_format;
         if covered_on(pf, &b, e.first_alpha, cx.profile) {
             cx.precision.extend(notes(pf, &b));
+        } else if plane_multiply(pf, &b)
+            && !cx.inputs.multisampled
+            && !can_read_color_in_place(cx, color)
+        {
+            // A bare pass or a slot beyond the in-place inputs still has fixed-function multiply.
+            cx.precision.extend(notes(pf, &b));
         } else if shader_blend_supported(pf, &b, e.first_alpha, cx.profile) {
             match plan_shader_blend(cx, color, e, &b) {
                 Ok(()) => {}
@@ -126,6 +132,22 @@ pub(super) fn plan(
         components: 4,
         source_bits: 32,
     }))
+}
+
+fn can_read_color_in_place(cx: &SelectCx<'_>, color: u32) -> bool {
+    let tile_image = cx.inputs.tile_image_attachments;
+    if tile_image
+        && !cx
+            .profile
+            .fields()
+            .enabled
+            .features
+            .contains(&VkFeature::ShaderTileImageColorReadAccess)
+    {
+        return false;
+    }
+    !cx.inputs.arrayed_fetches.contains(&color)
+        && cx.inputs.input_attachments.get(&color) == Some(&SampledType::Float)
 }
 
 fn refused_blend(e: ExtendedUnormColor) -> Error {
