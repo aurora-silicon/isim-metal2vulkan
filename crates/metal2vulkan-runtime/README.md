@@ -797,8 +797,11 @@ at these points:
   whole Shared memory of a heap it keeps other than by declaration. Where a command may write
   outside its bound slots (`CommandBuffer::writes_unbound`), it may also write each declared
   heap and every texture it keeps over a Shared buffer in an image of its own. A texture over a
-  Shared buffer counts as the whole buffer. A texture placed in a Shared heap's block counts
-  as its image's bytes there. A texture over a Shared buffer in an image of its own goes back to
+  Shared buffer counts as its own bytes in the buffer (its bound image bytes in place, or its rows'
+  span for a copied single-plane image; the whole buffer for a texture buffer or a two-plane
+  texture whose second plane lives elsewhere in the buffer). A texture placed in a Shared
+  heap's block counts as its image's bytes there. A texture over a Shared buffer in an image of its
+  own goes back to
   its buffer by a copy that the command buffer which wrote it records, so that command buffer is
   the one that may write the buffer. A block declared with `CommandBuffer::declare_read_block` is
   not written. The flush comes first because Vulkan leaves a range undefined when the host wrote

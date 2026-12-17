@@ -9136,6 +9136,23 @@ pub(crate) trait TextureObject {
     /// what the flushes and invalidates of Shared memory name (`crate::coherence`).
     fn shared_range(&self, atom: u64) -> Option<crate::coherence::Range> {
         if let Some(named) = &self.object().named {
+            let has_second_plane = self.object().planes.is_some()
+                || self.object().two_plane
+                || self
+                    .object()
+                    .view
+                    .as_ref()
+                    .is_some_and(|view| view.parent.planes.is_some());
+            if !has_second_plane {
+                if let Body::Image(image) = &self.object().body {
+                    let len = match named.form {
+                        Form::InPlace => image.bytes,
+                        Form::Copied(_) => u64::from(self.object().descriptor.height)
+                            .saturating_mul(named.place.bytes_per_row),
+                    };
+                    return named.buffer.shared_span(named.place.offset, len, atom);
+                }
+            }
             return named.buffer.shared_range(atom);
         }
         if let Body::Image(image) = &self.object().body {

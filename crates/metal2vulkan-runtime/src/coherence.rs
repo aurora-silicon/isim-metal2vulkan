@@ -35,9 +35,11 @@
 //! block it keeps other than by a declaration; and, where a command may write through something
 //! other than its bound slots (`CommandBuffer::writes_unbound`), each heap's block it declares
 //! (`use_heap`) and each texture over a Shared buffer in an image of its own that it keeps. A
-//! texture over a Shared buffer counts as the whole buffer it lies over
-//! (`TextureObject::shared_range`), not only its own bytes in it; one placed in a heap's block,
-//! as its image's bytes there. A texture in an image of its own needs no rule of its own: the
+//! texture over a Shared buffer counts as its own bytes in the buffer
+//! (`TextureObject::shared_range`: its bound image bytes in place, or its rows' span for a copied
+//! single-plane image; the whole buffer for a texture buffer or a two-plane texture whose second
+//! plane lives elsewhere in the buffer), and one placed in a heap's block as its image's bytes
+//! there. A texture in an image of its own needs no rule of its own: the
 //! copy back that brings its image to its buffer is owed only by a command of the command
 //! buffer that wrote it, which names the texture, and is recorded in that command's segment,
 //! before the next command that reaches the buffer or at the segment's end (`crate::over`). A

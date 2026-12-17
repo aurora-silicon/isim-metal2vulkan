@@ -187,6 +187,7 @@ labels! {
     CoherencePoints = "coherence_points",
     CoherenceReadBlock = "coherence_read_block",
     CoherenceRenderOver = "coherence_render_over",
+    CoherenceTwoPlane = "coherence_two_plane",
     CoherenceUnbound = "coherence_unbound",
     CoherenceUnderTheView = "coherence_under_the_view",
     CoherenceUpload = "coherence_upload",

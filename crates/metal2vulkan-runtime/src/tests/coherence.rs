@@ -2051,4 +2051,88 @@ mod on_device {
             );
         });
     }
+
+    /// Under the view: a two-plane `RGB84202P` texture over a Shared buffer whose second (chroma)
+    /// plane sits at a separate offset past the first plane (`Buffer::new_ycbcr_texture`). When
+    /// only the second plane changes between two submissions sampling the parent texture, each
+    /// submission flushes the whole buffer (covering both planes, not only the first plane's
+    /// bytes) and the sampled colour reflects the updated chroma plane.
+    #[test]
+    fn every_device_opened_under_the_view_flushes_both_planes_of_a_two_plane_texture_over_a_shared_buffer(
+    ) {
+        use crate::tests::chroma_pairs::on_device::{
+            library as swizzled, point, run as sample_run, state,
+        };
+        use crate::SamplerDescriptor;
+        use metal2vulkan::metal::format::{YCbCrMatrix, YCbCrRange};
+        let _recording = Recording::start();
+        let Some(library) = swizzled() else {
+            return;
+        };
+        each_device_under_the_view(Label::CoherenceTwoPlane, |name, _, device, _| {
+            if !device.core().translator.profile().second_planes() {
+                println!("coherence_two_plane: {name}: no second-plane array; skipped");
+                return;
+            }
+            let atom = atom(name, &device);
+            let counters = Seen {
+                name,
+                device: &device,
+            };
+            let _textures = (device.grant_indices(IndexClass::Texture, 1, 2))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let _samplers = (device.grant_indices(IndexClass::Sampler, 1, 1))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let nearest = (device.new_sampler_state(&SamplerDescriptor::new(), 1))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let sample = state(&device, &library, "fpv_swz_sample");
+            let (width, height) = (64u32, 16u32);
+            let luma_pitch = 64u64;
+            let chroma_offset = 1024u64;
+            let chroma_pitch = 64u64;
+            let len = 2048u64;
+            let block = (device.take_block(MemoryClass::Shared, len)).expect("a Shared block");
+            let buffer = (device.new_buffer(block.id, 0, len, None)).expect("a buffer");
+            let mut d =
+                TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGB84202P, width, height);
+            d.usage = TextureUsage::SHADER_READ;
+            let planes = [(0, luma_pitch), (chroma_offset, chroma_pitch)];
+            let conversion = (YCbCrRange::Full, YCbCrMatrix::Bt601);
+            let texture = (buffer.new_ycbcr_texture(&d, Some(1), planes, conversion))
+                .unwrap_or_else(|error| panic!("{name}: two-plane texture: {error}"));
+            let expected_flush = atoms(block.offset, len, atom);
+            let sample_point = [point(0.5 / width as f32, 0.5 / height as f32)];
+
+            // Round 1: initial luma + chroma.
+            let mut host = vec![0u8; len as usize];
+            host[..1024].fill(128);
+            for pair in host[1024..1536].chunks_exact_mut(2) {
+                pair[0] = 40;
+                pair[1] = 220;
+            }
+            write(&buffer, &host);
+            let first = sample_run(name, &device, (&sample, &texture, &nearest), &sample_point)[0];
+
+            // Round 2: mutate ONLY the second (chroma) plane and re-sample.
+            for pair in host[1024..1536].chunks_exact_mut(2) {
+                pair[0] = 220;
+                pair[1] = 40;
+            }
+            write(&buffer, &host);
+            let before = counters.metrics();
+            let second = sample_run(name, &device, (&sample, &texture, &nearest), &sample_point)[0];
+            let made = calls(&before, &counters.metrics());
+            assert!(
+                made[5] >= expected_flush,
+                "{name}: two-plane submission flushed {} reach bytes, expected at least whole \
+                 buffer {expected_flush}",
+                made[5]
+            );
+            assert!(
+                (first[0] - second[0]).abs() > 0.4 && (first[2] - second[2]).abs() > 0.4,
+                "{name}: updating only the second plane changed sampled chroma: {first:?} -> \
+                 {second:?}"
+            );
+        });
+    }
 }
