@@ -605,6 +605,9 @@ pub(crate) struct Segment {
 
 pub(crate) struct Handlers {
     pub(crate) scheduled: Vec<Handler>,
+    /// [`CommandBuffer::add_submitted_handler`]'s: run once its last segment has passed
+    /// `vkQueueSubmit2`, dropped unrun where it ends before.
+    pub(crate) submitted: Vec<Handler>,
     pub(crate) completed: Vec<Handler>,
 }
 
@@ -701,6 +704,7 @@ impl CommandBuffer {
                         },
                         handlers: Handlers {
                             scheduled: Vec::new(),
+                            submitted: Vec::new(),
                             completed: Vec::new(),
                         },
                         secondary_error: None,
@@ -897,6 +901,30 @@ impl CommandBuffer {
     ) -> Result<(), Error> {
         self.building(|building| {
             building.handlers.scheduled.push(Box::new(handler));
+            Ok(())
+        })
+    }
+
+    /// No Metal counterpart: runs on the submit thread once the command buffer's last segment has
+    /// passed `vkQueueSubmit2`, so the device's `VkQueue` runs every command of it ahead of any
+    /// submitted after the handler begins, on any queue; at its scheduling for one with nothing
+    /// for the GPU. Scheduling does not tell this: a command buffer held for room on the
+    /// device's `VkQueue`, or one whose submission waits for an event, is scheduled while another
+    /// queue's command buffer committed after it may still be submitted first (the README's
+    /// "Queues, command buffers and events"). A command buffer that ends before its last segment
+    /// is submitted (a loss, a withdrawal for want of memory, an abandon) runs none, and drops
+    /// them. It runs with no lock of the runtime's held, after the command buffer's scheduled
+    /// handlers where both run at once, and the calls a scheduled handler may not make it may not
+    /// make either ([`Refusal::InScheduledHandler`]): the thread it runs on submits every queue's
+    /// work, so it must be short.
+    ///
+    /// Err: [`Refusal::Committed`].
+    pub fn add_submitted_handler(
+        &self,
+        handler: impl FnOnce(&CommandBuffer) + Send + 'static,
+    ) -> Result<(), Error> {
+        self.building(|building| {
+            building.handlers.submitted.push(Box::new(handler));
             Ok(())
         })
     }
@@ -3096,6 +3124,25 @@ pub(crate) fn run_scheduled(inner: Arc<CbInner>, handlers: Vec<Handler>) {
     let running = Running(Arc::clone(&inner));
     let handle = CommandBuffer { inner };
     IN_SCHEDULED_HANDLER.set(true);
+    for handler in handlers {
+        handler(&handle);
+    }
+    drop(running);
+}
+
+/// On the submit thread, with no lock of the runtime's held: runs the submitted handlers of a
+/// command buffer whose last segment has passed `vkQueueSubmit2`
+/// ([`CommandBuffer::add_submitted_handler`]), refusing in them what a scheduled handler refuses.
+pub(crate) fn run_submitted(inner: Arc<CbInner>, handlers: Vec<Handler>) {
+    /// As the handlers end, a panic among them too: clears the mark, as it was before.
+    struct Running(bool);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            IN_SCHEDULED_HANDLER.set(self.0);
+        }
+    }
+    let running = Running(IN_SCHEDULED_HANDLER.replace(true));
+    let handle = CommandBuffer { inner };
     for handler in handlers {
         handler(&handle);
     }

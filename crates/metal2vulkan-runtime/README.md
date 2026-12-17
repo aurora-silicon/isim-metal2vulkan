@@ -3950,6 +3950,12 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
   after its writer there is not told apart from that order (its busy command buffers ran 16.6
   falling to 10.8 ms, short of the 20 ms aimed at). The room above follows the 5300M's order, which
   these two GPUs alone were measured for: where Macs differ, the runtime takes the faster.
+  `CommandBuffer::add_submitted_handler`, with no Metal counterpart, tells the point scheduling
+  does not: its handlers run on the submit thread once the command buffer's last segment has passed
+  `vkQueueSubmit2` (at its scheduling, for one with nothing for the GPU), so every command buffer
+  submitted after that, of any queue, runs after it on the device's `VkQueue`. One that ends before
+  then runs none. A consumer that orders its own later work after a command buffer of another queue,
+  with no fence or event between them, waits for that point.
   `Scheduled` means the last segment is in a submission: passed to `vkQueueSubmit2`, or held, in a
   group or for room; a command buffer that presents a drawable is never held, and is scheduled once
   its submission has passed `vkQueueSubmit2` (see "Presenting"). One that waits for an event's value

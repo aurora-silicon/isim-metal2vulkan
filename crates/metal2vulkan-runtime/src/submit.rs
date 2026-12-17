@@ -2678,7 +2678,10 @@ impl WorkState {
                 ..
             }) = fifo.entries.pop_front()
             {
-                let scheduled = std::mem::take(&mut pending.handlers.scheduled);
+                // Nothing of it goes to the GPU, so nothing of it is left to submit: its submitted
+                // handlers run with its scheduled ones, after them.
+                let mut scheduled = std::mem::take(&mut pending.handlers.scheduled);
+                scheduled.append(&mut pending.handlers.submitted);
                 cb.scheduled(now, !scheduled.is_empty());
                 if !scheduled.is_empty() {
                     joined.push((Arc::clone(&cb), scheduled));
@@ -4157,6 +4160,12 @@ fn submit(
                     if !scheduled.is_empty() {
                         command::run_scheduled(Arc::clone(cb), scheduled);
                     }
+                }
+                // Its last segment has passed `vkQueueSubmit2`: what the queue's later
+                // submissions follow (`CommandBuffer::add_submitted_handler`).
+                if error.is_none() && !pending.handlers.submitted.is_empty() {
+                    let submitted = std::mem::take(&mut pending.handlers.submitted);
+                    command::run_submitted(Arc::clone(cb), submitted);
                 }
             }
         }

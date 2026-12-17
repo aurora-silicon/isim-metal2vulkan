@@ -204,6 +204,7 @@ labels! {
     CommandContract = "command_contract",
     CommandCrossQueueOrder = "command_cross_queue_order",
     CommandEmpty = "command_empty",
+    CommandSubmittedHandler = "command_submitted_handler",
     CommandEmptyStream = "command_empty_stream",
     CommandEndsBeforeLock = "command_ends_before_lock",
     CommandEnqueueThreads = "command_enqueue_threads",

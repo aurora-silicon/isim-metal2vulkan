@@ -2382,6 +2382,81 @@ pub(crate) mod on_device {
         });
     }
 
+    /// A command buffer its queue holds in a group behind as many busy submissions as it keeps in
+    /// flight is scheduled, and not submitted: another queue's command buffer committed after it
+    /// may still reach the device's `VkQueue` first (the README's "Queues, command buffers and
+    /// events"). Its submitted handler runs only once it is submitted, after its scheduled
+    /// handler, here as the busy work lets the group go; on an idle queue, at once, before it
+    /// completes; and for a command buffer with nothing for the GPU, at its scheduling.
+    #[test]
+    fn every_device_runs_a_submitted_handler_once_the_command_buffer_is_submitted() {
+        each_device(Label::CommandSubmittedHandler, |name, _, device| {
+            use std::sync::atomic::AtomicBool;
+            let mut arena = Arena::new(&device);
+            let written = arena.buffer();
+            let (held_queue, idle_queue) = (queue(&device), queue(&device));
+            // Notes its scheduled and its submitted handlers' runs, the order they ran in too.
+            let noted = |command_buffer: &CommandBuffer| {
+                let (scheduled, submitted) = (
+                    Arc::new(AtomicBool::new(false)),
+                    Arc::new(AtomicBool::new(false)),
+                );
+                let (s, t) = (Arc::clone(&scheduled), Arc::clone(&submitted));
+                (command_buffer.add_scheduled_handler(move |_| s.store(true, Ordering::SeqCst)))
+                    .expect("a scheduled handler");
+                let after = Arc::clone(&scheduled);
+                (command_buffer.add_submitted_handler(move |_| {
+                    t.store(after.load(Ordering::SeqCst), Ordering::SeqCst)
+                }))
+                .expect("a submitted handler");
+                (scheduled, submitted)
+            };
+            behind_busy(name, &device, &held_queue, |busy, _, _| {
+                let held = held_queue.command_buffer().expect("a command buffer");
+                fill(&held, &written, 0x5a5a_5a5a);
+                let (scheduled, submitted) = noted(&held);
+                held.commit().expect("a commit");
+                within(name, || scheduled.load(Ordering::SeqCst));
+                let work = &device.core().work;
+                assert_eq!(
+                    work.in_flight(held.queue()),
+                    (IN_FLIGHT, true),
+                    "{name}: the busy work in flight, the command buffer held in a group"
+                );
+                thread::sleep(Duration::from_millis(50));
+                assert!(
+                    !submitted.load(Ordering::SeqCst),
+                    "{name}: no submitted handler while the command buffer is held"
+                );
+                busy.open();
+                finished(name, &held);
+                assert!(
+                    submitted.load(Ordering::SeqCst),
+                    "{name}: the submitted handler ran, after the scheduled one"
+                );
+            });
+            let idle = idle_queue.command_buffer().expect("a command buffer");
+            fill(&idle, &written, 0x5a5a_5a5a);
+            let (_, idle_submitted) = noted(&idle);
+            idle.commit().expect("a commit");
+            finished(name, &idle);
+            let empty = idle_queue.command_buffer().expect("a command buffer");
+            let (_, empty_submitted) = noted(&empty);
+            empty.commit().expect("a commit");
+            finished(name, &empty);
+            assert_eq!(
+                (
+                    idle_submitted.load(Ordering::SeqCst),
+                    empty_submitted.load(Ordering::SeqCst)
+                ),
+                (true, true),
+                "{name}: the submitted handlers of one on an idle queue and of one with nothing \
+                 for the GPU, each after its scheduled handler"
+            );
+            drop((written, arena, held_queue, idle_queue, device));
+        });
+    }
+
     /// What [`wait_split`] saw: whether the copy completed within ten seconds, and the bytes of
     /// the copy and of the buffer it copied, each as runs of one value, `(value, count)`.
     type WaitSplit = (bool, Vec<(u8, usize)>, Vec<(u8, usize)>);
