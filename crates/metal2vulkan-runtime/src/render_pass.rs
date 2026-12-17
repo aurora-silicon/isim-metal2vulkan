@@ -847,6 +847,26 @@ impl Begun {
         )
     }
 
+    /// Begin the primary inline with the discarding variant when one exists, for a drawless
+    /// final rendering that owes a clear or resolve. Return the omitted store mask.
+    ///
+    /// # Safety
+    /// As for [`begin`](Self::begin).
+    pub(crate) unsafe fn begin_inline_discard(
+        &self,
+        device: &ash::Device,
+        command: vk::CommandBuffer,
+        pass: &Pass,
+    ) -> DiscardMask {
+        let (object, mask) = match &self.held.discard {
+            Some((object, mask)) => (object, *mask),
+            None => (&self.held.begin, DiscardMask::EMPTY),
+        };
+        // SAFETY: the caller records inline commands in this final rendering.
+        unsafe { self.begin_with(device, command, pass, object, vk::SubpassContents::INLINE) };
+        mask
+    }
+
     /// Begin the primary for the recorded drawing subpass. Return the omitted store mask.
     ///
     /// # Safety
@@ -971,13 +991,13 @@ fn resolved(r: &crate::pass::Resolve) -> Laid<'_> {
     }
 }
 
-/// Whether an inline pass on `adreno_two_subpasses` may defer choosing the two-subpass
-/// `own_inputs` form until a draw actually reads a colour attachment in place.
+/// Whether a pass on `adreno_two_subpasses` may defer choosing the two-subpass `own_inputs` form
+/// until a draw actually reads a colour attachment in place.
 ///
-/// Single-sample passes without resolves or memoryless discardable scratch avoid Adreno's
-/// two-subpass GMEM binning penalty whenever no draw uses framebuffer fetch or own-pixel
-/// attachment reads. Passes with a visibility result buffer keep `own_inputs` upfront so an active
-/// query never blocks an upgrade.
+/// Single-sample passes without resolves or visibility buffers (including passes with discardable
+/// memoryless attachments) avoid Adreno's two-subpass GMEM binning penalty whenever no draw uses
+/// framebuffer fetch or own-pixel attachment reads. Passes with a visibility result buffer keep
+/// `own_inputs` upfront so an active query never blocks an upgrade.
 pub(crate) fn can_defer_own_inputs(core: &Core, pass: &Pass, desc: &RenderPassDescriptor) -> bool {
     core.adreno_two_subpasses
         && !desc.prefer_own_inputs
@@ -986,7 +1006,6 @@ pub(crate) fn can_defer_own_inputs(core: &Core, pass: &Pass, desc: &RenderPassDe
         && !pass.resolving
         && pass.colors.iter().flatten().count() >= 1
         && desc.visibility_result_buffer.is_none()
-        && pass.discard.colors == 0
 }
 
 /// What a pass's begins name, on `core`'s device without the feedback loop.
@@ -997,11 +1016,16 @@ pub(crate) fn begun(core: &Arc<Core>, pass: &Pass) -> Result<Begun, Error> {
 }
 
 /// What a pass's begins name, in the explicit `inputs` form (`own_inputs` when true, `no_inputs`
-/// when false), for an inline pass without optional memoryless store discards.
+/// when false), with optional memoryless store discards when `allow_discard` is true.
 ///
 /// Err: [`Error::Vulkan`] where a render pass object or a framebuffer cannot be made.
-pub(crate) fn begun_for(core: &Arc<Core>, pass: &Pass, inputs: bool) -> Result<Begun, Error> {
-    begun_form(core, pass, false, inputs)
+pub(crate) fn begun_for(
+    core: &Arc<Core>,
+    pass: &Pass,
+    inputs: bool,
+    allow_discard: bool,
+) -> Result<Begun, Error> {
+    begun_form(core, pass, allow_discard, inputs)
 }
 
 fn begun_form(

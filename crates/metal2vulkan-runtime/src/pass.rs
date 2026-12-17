@@ -1332,6 +1332,35 @@ impl Pass {
             .rasterization_samples(self.samples)
     }
 
+    /// Begins a final drawless rendering directly on the primary, applying
+    /// `VK_ATTACHMENT_STORE_OP_DONT_CARE` to discardable attachments so no empty secondary
+    /// command buffer is allocated. Returns the omitted store mask.
+    ///
+    /// # Safety
+    ///
+    /// As [`begin`](Self::begin). The rendering must end without interruption.
+    pub(crate) unsafe fn begin_inline_discard(
+        &self,
+        device: &ash::Device,
+        command: vk::CommandBuffer,
+    ) -> DiscardMask {
+        if let Some(objects) = &self.objects {
+            // SAFETY: as the caller states.
+            return unsafe { objects.begin_inline_discard(device, command, self) };
+        }
+        // SAFETY: as the caller states.
+        unsafe {
+            self.begin_dynamic(
+                device,
+                command,
+                false,
+                vk::RenderingFlags::empty(),
+                self.discard,
+            )
+        };
+        self.discard
+    }
+
     /// Begins the pass's first rendering in `command` to execute a deferred secondary command
     /// buffer, applying `VK_ATTACHMENT_STORE_OP_DONT_CARE` to discardable attachments only when
     /// `final_store` is true. Returns the omitted store mask.

@@ -384,22 +384,13 @@ mod on_device {
             pass.stencil_attachment.load_action = LoadAction::Clear;
             pass.stencil_attachment.store_action = StoreAction::DontCare;
 
-            // The default lazy input-attachment path stays inline for a
-            // depth/stencil-only mask. Exercise its output before forcing
-            // eager pass selection for the deferred-store checks.
-            let checked = crate::pass::Pass::check(device.core(), &pass).unwrap();
-            let lazy = !device.core().feedback_loop
-                && device.core().adreno_two_subpasses
-                && crate::render_pass::own_inputs(&checked);
+            // Both lazy input-attachment deferral and eager own_inputs keep memoryless
+            // depth/stencil stores deferred until the first draw or an interruption.
             for (prefer, interrupts) in [(false, 0), (true, 0), (true, 1), (true, 2)] {
                 pass.prefer_own_inputs = prefer;
                 let command = queue.command_buffer().unwrap();
                 let mut encoder = command.render_command_encoder(&pass).unwrap();
-                assert_eq!(
-                    encoder.stores_deferred(),
-                    prefer || !lazy,
-                    "{name}: deferred at begin"
-                );
+                assert!(encoder.stores_deferred(), "{name}: deferred at begin");
                 encoder.set_cull_mode(CullMode::None);
                 encoder.set_render_pipeline_state(&drawn).unwrap();
                 encoder.set_vertex_buffer(Some(&positions), 0, 0).unwrap();

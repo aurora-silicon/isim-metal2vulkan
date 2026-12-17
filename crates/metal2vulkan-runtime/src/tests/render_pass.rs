@@ -888,6 +888,101 @@ mod on_device {
                     "{name}: static framebuffer-fetch pipeline reports uses_own_inputs()"
                 );
             }
+
+            // Case 7: a pass with discardable memoryless scratch still defers `own_inputs` on
+            // Adreno and keeps deferred stores (`stores_deferred()`) without opening an eager
+            // secondary; a mixed pass with memoryless scratch upgrades cleanly.
+            let mut scratch_td = crate::TextureDescriptor::new(
+                crate::TextureType::Type2D,
+                PixelFormat::RGBA8Unorm,
+                SIDE,
+                SIDE,
+            );
+            scratch_td.usage = TextureUsage::RENDER_TARGET;
+            scratch_td.storage_mode = crate::StorageMode::Memoryless;
+            let scratch = device
+                .new_texture_for_views(&scratch_td)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let mut plain_s = plain.clone();
+            plain_s.color_attachments[1] = Some(crate::ColorAttachmentDescriptor::new(
+                PixelFormat::RGBA8Unorm,
+            ));
+            let plain_s_state = state(name, &device, &plain_s);
+            let mut own_s = own.clone();
+            own_s.color_attachments[1] = Some(crate::ColorAttachmentDescriptor::new(
+                PixelFormat::RGBA8Unorm,
+            ));
+            let own_s_state = state(name, &device, &own_s);
+            let mut scratch_pass = pass(&color, None);
+            scratch_pass.color_attachments[1].texture = Some(scratch);
+            scratch_pass.color_attachments[1].load_action = crate::LoadAction::Clear;
+            scratch_pass.color_attachments[1].store_action = crate::StoreAction::DontCare;
+
+            let before = counters.metrics();
+            let cb = queue.command_buffer().expect("cb");
+            let mut enc = cb.render_command_encoder(&scratch_pass).expect("enc");
+            assert!(
+                enc.stores_deferred(),
+                "{name}: memoryless scratch pass defers stores before draw"
+            );
+            draw(enc.set_render_pipeline_state(&plain_s_state));
+            draw(enc.set_vertex_buffer(Some(&positions), 0, 0));
+            draw(enc.set_vertex_buffer(Some(&colors), 0, 1));
+            draw(enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+            if adreno {
+                assert!(
+                    !enc.is_own_inputs(),
+                    "{name}: memoryless scratch plain pass stays single-subpass"
+                );
+            }
+            assert!(
+                enc.stores_deferred(),
+                "{name}: memoryless scratch plain pass keeps deferred stores after draw"
+            );
+            enc.end_encoding();
+            run(name, &cb);
+            let after = counters.metrics();
+            assert_eq!(
+                after.rendering_interrupts - before.rendering_interrupts,
+                0,
+                "{name}: memoryless scratch plain pass interrupts"
+            );
+            assert_eq!(
+                read(&color, 4),
+                texels(|_, _| BLUE),
+                "{name}: memoryless scratch plain pass pixels"
+            );
+
+            let cb = queue.command_buffer().expect("cb");
+            let mut enc = cb.render_command_encoder(&scratch_pass).expect("enc");
+            draw(enc.set_vertex_buffer(Some(&positions), 0, 0));
+            draw(enc.set_vertex_buffer(Some(&colors), 0, 1));
+            draw(enc.set_render_pipeline_state(&plain_s_state));
+            draw(enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+            let was_own = enc.is_own_inputs();
+            draw(enc.memory_barrier());
+            draw(enc.set_fragment_texture(Some(&color), 0));
+            draw(enc.set_render_pipeline_state(&own_s_state));
+            draw(enc.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
+            if uses_own {
+                assert!(
+                    enc.is_own_inputs(),
+                    "{name}: memoryless scratch mixed pass uses own_inputs"
+                );
+                if !was_own {
+                    assert!(
+                        !enc.stores_deferred(),
+                        "{name}: upgraded pass drops deferred stores"
+                    );
+                }
+            }
+            enc.end_encoding();
+            run(name, &cb);
+            assert_eq!(
+                read(&color, 4),
+                texels(|_, _| [0.0, 1.0, 1.0, 1.0]),
+                "{name}: memoryless scratch mixed pass pixels (BLUE + GREEN)"
+            );
         });
     }
 }
