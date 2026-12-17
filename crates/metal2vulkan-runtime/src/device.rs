@@ -782,6 +782,8 @@ pub struct DeviceOptions {
     /// device is the same.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) queue_families: Option<fn(&mut [vk::QueueFamilyProperties])>,
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) no_fetch_elements: bool,
 }
 
 /// Takes a lock. A panic while another thread held it leaves what it guards usable (a queue, the
@@ -831,7 +833,12 @@ impl Device {
         let capabilities = physical.check().map_err(Error::BelowFloor)?;
         // The view of a device that lists none of `options.without` (`DeviceOptions::without`).
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-        let capabilities = (physical.check_without(options.without)).map_err(Error::BelowFloor)?;
+        let mut capabilities =
+            (physical.check_without(options.without)).map_err(Error::BelowFloor)?;
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        if options.no_fetch_elements {
+            capabilities.fetch_elements = 0;
+        }
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         let capabilities = match options.memory {
             Some(view) => {
@@ -1068,6 +1075,7 @@ impl Device {
             (true, true) => 2 * KERNEL_BUFFER_BINDINGS,
         };
         let planes = profile.second_planes();
+        debug_assert_eq!(planes, capabilities.second_planes);
         // A device without the attachment feedback loop reads a colour attachment at the
         // fragment's own pixel through its input attachment, set 3 (`crate::render_pass`).
         let inputs = !capabilities.feedback_loop;
@@ -2209,9 +2217,8 @@ unsafe fn objects(
         // SAFETY: the device is live, with the floor's features.
         let null_fallback = (capabilities.features.robustness2.null_descriptor != vk::TRUE)
             .then_some((&capabilities.memory, capabilities.queue_family));
-        let arrays = match unsafe {
-            Arrays::new(device, counters, (buffers, planes, inputs), null_fallback)
-        } {
+        let args = (buffers, planes, inputs, capabilities.fetch_elements);
+        let arrays = match unsafe { Arrays::new(device, counters, args, null_fallback) } {
             Ok(arrays) => arrays,
             Err(error) => {
                 // SAFETY: the completion objects are unused.

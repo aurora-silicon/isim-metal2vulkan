@@ -418,6 +418,9 @@ pub(crate) const LEVEL_ELEMENTS: u32 = 65_536;
 /// 32,768 texels a side, past any texture Metal makes (16,384, 15 levels); so 4,096 runs.
 pub(crate) const LEVEL_RUN: u32 = 16;
 
+/// Optional tail elements past `2 * TEXTURES` in set 1 for unswizzled `[[color(n)]]` fetches.
+pub(crate) const FETCH_ELEMENTS: u32 = 4096;
+
 /// The indices of each sampler array a resource ID reaches: 0, nil, and the consumer's grants, 1
 /// to 3,999. 4000 is Vulkan's minimum `maxSamplerAllocationCount`, so every device can hold a
 /// sampler at every index.
@@ -1574,6 +1577,8 @@ pub struct Capabilities {
     /// kernel the runtime lowers reads each such argument through a uniform buffer of set 0, and
     /// through its storage buffer elsewhere.
     pub constant_views: bool,
+    pub(crate) second_planes: bool,
+    pub(crate) fetch_elements: u32,
 }
 
 impl std::fmt::Debug for Capabilities {
@@ -2114,6 +2119,10 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
             *(feature.field)(&mut features) = vk::TRUE;
         }
     }
+    let colors = device.limits.max_color_attachments;
+    let second_planes = sampled_budget_fits(device, 4 * TEXTURES, colors);
+    let constant_views = kernel_buffers_fit(device, 2 * KERNEL_BUFFER_BINDINGS);
+    let fetch_elements = fetch_elements(device, &features, second_planes, constant_views);
     Ok(Capabilities {
         float16: features.vulkan12.shader_float16 == vk::TRUE,
         storage_read_without_format: features.core.shader_storage_image_read_without_format
@@ -2180,7 +2189,9 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
         queue_family,
         memory: device.memory,
         indirect_commands,
-        constant_views: kernel_buffers_fit(device, 2 * KERNEL_BUFFER_BINDINGS),
+        constant_views,
+        second_planes,
+        fetch_elements,
     })
 }
 
@@ -2344,6 +2355,25 @@ fn kernel_buffers_fit(device: &Queried, bindings: u32) -> bool {
     let storage = 2 * TEXTURES + LEVEL_ELEMENTS;
     device.vulkan12.max_per_stage_update_after_bind_resources
         >= SAMPLED_IMAGES + storage + occupancy_descriptors(device) + bindings
+}
+
+/// Whether all four update-after-bind limits fit `sampled` images plus `extra` per-stage slots.
+fn sampled_budget_fits(device: &Queried, sampled: u32, extra: u32) -> bool {
+    let arrays = sampled + 2 * TEXTURES + LEVEL_ELEMENTS + occupancy_descriptors(device);
+    let d = &device.vulkan12;
+    d.max_per_stage_descriptor_update_after_bind_sampled_images >= sampled
+        && d.max_descriptor_set_update_after_bind_sampled_images >= sampled
+        && d.max_per_stage_update_after_bind_resources >= arrays.saturating_add(extra)
+        && d.max_update_after_bind_descriptors_in_all_pools >= arrays + SAMPLER_DESCRIPTORS
+}
+
+/// Optional [`FETCH_ELEMENTS`] tail when all four limits fit past the floor, set 2, and set 0.
+fn fetch_elements(device: &Queried, f: &Features, second_planes: bool, consts: bool) -> u32 {
+    let sampled = SAMPLED_IMAGES + u32::from(second_planes) * TEXTURES + FETCH_ELEMENTS;
+    let rob = f.pipeline_robustness.pipeline_robustness & f.robustness2.null_descriptor;
+    let bufs = u32::from(rob == vk::TRUE) * KERNEL_BUFFER_BINDINGS * (1 + u32::from(consts));
+    let extra = device.limits.max_color_attachments.max(bufs);
+    u32::from(sampled_budget_fits(device, sampled, extra)) * FETCH_ELEMENTS
 }
 
 /// Each limit the floor sets: its Vulkan name, the device's value, and the least value the runtime

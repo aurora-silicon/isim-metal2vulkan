@@ -3281,3 +3281,59 @@ fn a_mali_g715_shaped_device_is_above_the_floor() {
     );
     assert_eq!(capabilities.features.robustness2.null_descriptor, vk::TRUE);
 }
+
+#[test]
+fn fetch_elements_follows_available_descriptor_headroom() {
+    use crate::floor::{FETCH_ELEMENTS, SAMPLER_DESCRIPTORS, TEXTURES};
+    use metal2vulkan::device::KERNEL_BUFFER_BINDINGS;
+
+    let with_limits = |sampled: u32, extra: u32, occ: u32| {
+        let mut d = at_the_floor();
+        let (v, arrays) = (&mut d.vulkan12, sampled + 3 * TEXTURES + occ);
+        v.max_per_stage_descriptor_update_after_bind_sampled_images = sampled;
+        v.max_descriptor_set_update_after_bind_sampled_images = sampled;
+        v.max_per_stage_update_after_bind_resources = arrays + extra;
+        v.max_update_after_bind_descriptors_in_all_pools = arrays + SAMPLER_DESCRIPTORS;
+        d
+    };
+    let check = |d: &Queried| {
+        let c = decide(d).expect("fits floor");
+        (c.second_planes, c.fetch_elements)
+    };
+    let colors = at_the_floor().limits.max_color_attachments;
+    assert_eq!(check(&at_the_floor()), (false, 0));
+    assert_eq!(check(&with_limits(4 * TEXTURES, colors, 1)), (true, 0));
+
+    let drop_each: [fn(&mut vk::PhysicalDeviceVulkan12Properties); 4] = [
+        |v| v.max_per_stage_descriptor_update_after_bind_sampled_images -= 1,
+        |v| v.max_descriptor_set_update_after_bind_sampled_images -= 1,
+        |v| v.max_per_stage_update_after_bind_resources -= 1,
+        |v| v.max_update_after_bind_descriptors_in_all_pools -= 1,
+    ];
+    for (tp, sampled) in [(false, 3 * TEXTURES), (true, 4 * TEXTURES)] {
+        let fetched = sampled + FETCH_ELEMENTS;
+        let fit = with_limits(fetched, colors, 1);
+        assert_eq!(check(&fit), (tp, FETCH_ELEMENTS));
+        for drop_one in drop_each {
+            let mut tight = with_limits(fetched, colors, 1);
+            drop_one(&mut tight.vulkan12);
+            assert_eq!(check(&tight), (tp, 0));
+        }
+    }
+
+    let bufs = 2 * KERNEL_BUFFER_BINDINGS;
+    let mut native = with_limits(3 * TEXTURES + FETCH_ELEMENTS, bufs, 0);
+    use ash::ext::{pipeline_robustness as pr, robustness2 as r2};
+    native
+        .extensions
+        .extend([r2::NAME, pr::NAME].map(ToOwned::to_owned));
+    native.features.robustness2.null_descriptor = vk::TRUE;
+    native.features.pipeline_robustness.pipeline_robustness = vk::TRUE;
+    let check_c = |d: &Queried| {
+        let c = decide(d).expect("fits floor");
+        (c.constant_views, c.fetch_elements)
+    };
+    assert_eq!(check_c(&native), (true, FETCH_ELEMENTS));
+    native.vulkan12.max_per_stage_update_after_bind_resources -= 1;
+    assert_eq!(check_c(&native), (true, 0));
+}

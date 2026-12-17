@@ -711,8 +711,8 @@ pub enum Refusal {
         /// The sample count asked for.
         sample_count: u32,
     },
-    /// A texture with a swizzle other than each channel from itself and shader-write or
-    /// render-target usage.
+    /// A texture with a swizzle other than each channel from itself and shader-write usage (or
+    /// render-target usage on a texture buffer).
     ///
     /// Basis: metal-measured (an Apple M3 Max, macOS 27.0.1: plain Metal asserts "Texture swizzling
     /// is not compatable with MTLTextureUsageShaderWrite", where a swizzle of read usage alone is
@@ -3436,9 +3436,10 @@ impl fmt::Display for Refusal {
                 f,
                 "a sample count of {sample_count} does not suit the texture's type"
             ),
-            Refusal::TextureSwizzleWithWrites => {
-                f.write_str("a swizzled texture takes no shader-write or render-target usage")
-            }
+            Refusal::TextureSwizzleWithWrites => f.write_str(
+                "a swizzled texture takes no shader-write usage (nor a texture buffer \
+                 render-target usage)",
+            ),
             Refusal::ChromaPairs { pixel_format, rule } => write!(
                 f,
                 "a {pixel_format:?} texture breaks Metal's rule of the format: {rule:?}"

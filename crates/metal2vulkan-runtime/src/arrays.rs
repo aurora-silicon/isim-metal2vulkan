@@ -256,6 +256,8 @@ pub(crate) struct Grants {
     /// The first elements of the storage-texture array's runs of level elements no texture holds,
     /// the lowest last.
     runs: Vec<u32>,
+    /// Free fetch-tail elements past `2 * TEXTURES` for unswizzled attachment fetches.
+    pub(crate) fetches: Vec<u32>,
 }
 
 impl Grants {
@@ -272,6 +274,7 @@ impl Grants {
                 .step_by(LEVEL_RUN as usize)
                 .rev()
                 .collect(),
+            fetches: Vec::new(),
         }
     }
 
@@ -802,6 +805,8 @@ pub(crate) struct Arrays {
     occupancy: Option<Mutex<Occupancy>>,
     /// How many times an element of set 1 or set 2 was written ([`Arrays::writes`]).
     writes: AtomicU64,
+    /// Optional fetch-tail elements past [`SAMPLED_ELEMENTS`] in set 1's sampled-texture array.
+    pub(crate) fetch_elements: u32,
     pub(crate) grants: Mutex<Grants>,
     /// The sampler each sampler array's element at each index holds, plain, comparison and
     /// integer texture, as last written: a default, or a sampler the index's owner holds, so a
@@ -831,13 +836,12 @@ impl Arrays {
     pub(crate) unsafe fn new(
         device: &ash::Device,
         counters: &Counters,
-        (buffers, planes, inputs): (u32, bool, bool),
+        args: (u32, bool, bool, u32),
         null_fallback: Option<(&vk::PhysicalDeviceMemoryProperties, u32)>,
     ) -> Result<Arrays, Error> {
         let mut made = Made::default();
         // SAFETY: the caller's contract; what was made is destroyed where a later step fails.
-        let arrays =
-            unsafe { made.make(device, counters, (buffers, planes, inputs), null_fallback) };
+        let arrays = unsafe { made.make(device, counters, args, null_fallback) };
         if arrays.is_err() {
             // SAFETY: nothing else holds what was made.
             unsafe { made.destroy(device, counters) };
@@ -1521,6 +1525,37 @@ impl Arrays {
         counters.fall(Gauge::LevelElements);
     }
 
+    /// Places an unswizzled fetch view in the fetch tail (`# Safety`: `s.0` live of `dev` in `s.1`).
+    pub(crate) unsafe fn place_fetched(&self, dev: &ash::Device, s: Sampled) -> Option<u32> {
+        let mut grants = lock(&self.grants);
+        let el = grants.fetches.pop()?;
+        unsafe { self.write_fetched(dev, el, s) };
+        Some(el)
+    }
+
+    /// Frees `el` and writes it null. `# Safety`: `el` came from `place_fetched` and is idle.
+    pub(crate) unsafe fn vacate_fetched(&self, dev: &ash::Device, el: u32) {
+        let mut grants = lock(&self.grants);
+        unsafe { self.write_fetched(dev, el, NULL_SAMPLED) };
+        grants.fetches.push(el);
+    }
+
+    unsafe fn write_fetched(&self, dev: &ash::Device, el: u32, (mut v, mut l): Sampled) {
+        if v == vk::ImageView::null() {
+            (v, l) = (
+                self.null_sampled(),
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            );
+        }
+        let i = [vk::DescriptorImageInfo::default()
+            .image_view(v)
+            .image_layout(l)];
+        let ty = vk::DescriptorType::SAMPLED_IMAGE;
+        let w = write(self.set, SAMPLED_BINDING, ty, &i).dst_array_element(el);
+        unsafe { dev.update_descriptor_sets(&[w], &[]) };
+        self.wrote();
+    }
+
     /// Writes `views` at the storage-texture array's elements from `first`, in the general layout,
     /// a null descriptor where a view is null.
     ///
@@ -1672,7 +1707,7 @@ impl Made {
         &mut self,
         device: &ash::Device,
         counters: &Counters,
-        (buffers, planes, inputs): (u32, bool, bool),
+        (buffers, planes, inputs, mut fetch_elements): (u32, bool, bool, u32),
         null_fallback: Option<(&vk::PhysicalDeviceMemoryProperties, u32)>,
     ) -> Result<Arrays, Error> {
         let bindings = buffer_bindings(buffers);
@@ -1684,16 +1719,21 @@ impl Made {
             .map_err(Error::vulkan("vkCreateDescriptorSetLayout"))?;
         self.first = Some(first);
         // SAFETY: the device is live, with the update-after-bind features of each binding's type
-        // (the floor's).
+        // (the floor's). Fall back to no fetch tail if layout support refuses the extra slots.
         let occupancy = null_fallback.is_some();
-        let layout = unsafe {
-            with_arrays_layout(layout_counts(), occupancy, |info| {
+        let make_layout = |fetch| {
+            let mut counts = layout_counts();
+            counts[SAMPLED_BINDING as usize] += fetch;
+            with_arrays_layout(counts, occupancy, |info| unsafe {
                 supported(device, info, 1)?;
-                device
-                    .create_descriptor_set_layout(info, None)
-                    .map_err(Error::vulkan("vkCreateDescriptorSetLayout"))
+                let err = Error::vulkan("vkCreateDescriptorSetLayout");
+                device.create_descriptor_set_layout(info, None).map_err(err)
             })
-        }?;
+        };
+        let layout = make_layout(fetch_elements).or_else(|e| match (e, fetch_elements > 0) {
+            (Error::BelowFloor(_), true) => (fetch_elements = 0, make_layout(0)).1,
+            (e, _) => Err(e),
+        })?;
         self.layout = Some(layout);
         // Set 2's layout where the device's limits hold the array and the device answers the
         // layout supported; none otherwise, and the runtime makes no texture with a second plane.
@@ -1743,7 +1783,7 @@ impl Made {
         let mut sizes = vec![
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLED_IMAGE,
-                descriptor_count: SAMPLED_ELEMENTS,
+                descriptor_count: SAMPLED_ELEMENTS + fetch_elements,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_IMAGE,
@@ -1808,7 +1848,11 @@ impl Made {
             self.fallback = Some(unsafe { NullFallback::new(device, memory, queue_family) }?);
         }
         // SAFETY: the set is the device's and no command buffer uses it yet.
-        unsafe { fill(device, set, plain, compare, self.fallback) };
+        unsafe { fill(device, set, plain, compare, self.fallback, fetch_elements) };
+        let mut grants = Grants::new();
+        grants.fetches = (SAMPLED_ELEMENTS..SAMPLED_ELEMENTS + fetch_elements)
+            .rev()
+            .collect();
         Ok(Arrays {
             occupancy: self.fallback.map(|_| Mutex::new(Occupancy::new())),
             first,
@@ -1822,7 +1866,8 @@ impl Made {
             compare,
             fallback: self.fallback,
             writes: AtomicU64::new(0),
-            grants: Mutex::new(Grants::new()),
+            fetch_elements,
+            grants: Mutex::new(grants),
             samplers: Mutex::new(
                 vec![[plain, compare, plain]; SAMPLER_ELEMENTS as usize].into_boxed_slice(),
             ),
@@ -2090,6 +2135,7 @@ unsafe fn fill(
     plain: vk::Sampler,
     compare: vk::Sampler,
     fallback: Option<NullFallback>,
+    fetch_elements: u32,
 ) {
     let null_sampled = fallback.map_or(vk::ImageView::null(), |f| f.sampled_view);
     let null_storage = fallback.map_or(vk::ImageView::null(), |f| f.storage_view);
@@ -2098,7 +2144,7 @@ unsafe fn fill(
         vk::DescriptorImageInfo::default()
             .image_view(null_sampled)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-        SAMPLED_ELEMENTS as usize
+        (SAMPLED_ELEMENTS + fetch_elements) as usize
     ];
     let storage = vec![
         vk::DescriptorImageInfo::default()
