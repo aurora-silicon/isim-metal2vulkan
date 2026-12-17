@@ -275,6 +275,7 @@ fn every_device_of_the_cfgs_kind_opens_presents_and_tears_down_to_zero() {
             ("textures", gauges.textures),
             ("samplers", gauges.samplers),
             ("pipelines", gauges.pipelines),
+            ("libraries", gauges.libraries),
             ("command_buffers", gauges.command_buffers),
             ("descriptor_slots", gauges.descriptor_slots),
             ("blocks", gauges.blocks),
@@ -646,6 +647,14 @@ fn every_device_of_the_cfgs_kind_enables_the_consumers_extensions_it_offers() {
         unsafe { vk_instance.get_physical_device_features2(physical.raw(), &mut features) };
         let multi_draw = features.features.multi_draw_indirect == vk::TRUE;
         let mesh = stages.task_shader == vk::TRUE && stages.mesh_shader == vk::TRUE && multi_draw;
+        // So is unified image layouts' one.
+        let mut layouts = floor::UnifiedImageLayoutsFeatures::default();
+        if (floor::UNIFIED_LAYOUT_EXTENSIONS.iter()).all(|&name| lists(name)) {
+            let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut layouts);
+            // SAFETY: as above; `layouts` lives through the call.
+            unsafe { vk_instance.get_physical_device_features2(physical.raw(), &mut features) };
+        }
+        let unified = layouts.unified_image_layouts == vk::TRUE;
 
         let mut asked = vec![
             DeviceExtension::new(missing),
@@ -670,6 +679,12 @@ fn every_device_of_the_cfgs_kind_enables_the_consumers_extensions_it_offers() {
         let device =
             Device::new(physical, options).unwrap_or_else(|error| panic!("{name}: {error}"));
         let mut expected: Vec<&CStr> = floor::DEVICE_EXTENSIONS.to_vec();
+        // The line rasterization extension, where the device lists it with Bresenham's lines.
+        let bresenham = (device.core().translator.profile().enabled().features)
+            .contains(&metal2vulkan::device::VkFeature::BresenhamLines);
+        if bresenham {
+            expected.extend(floor::LINE_EXTENSIONS);
+        }
         expected.extend(
             floor::OPTIONAL_EXTENSIONS
                 .iter()
@@ -679,6 +694,9 @@ fn every_device_of_the_cfgs_kind_enables_the_consumers_extensions_it_offers() {
         // The attachment reads' extensions, where device creation took them.
         if device.core().feedback_loop {
             expected.extend(floor::ATTACHMENT_READ_EXTENSIONS);
+        }
+        if device.core().raster_order {
+            expected.extend(floor::RASTER_ORDER_EXTENSIONS);
         }
         // The border swizzle's, where the device reports it from the image.
         if from_image {
@@ -696,12 +714,13 @@ fn every_device_of_the_cfgs_kind_enables_the_consumers_extensions_it_offers() {
         if mesh {
             expected.extend(floor::MESH_EXTENSIONS);
         }
-        // The tile image's, or else local reads', where the device takes that form.
-        if device.core().tile_image_color_read {
-            expected.extend(floor::TILE_IMAGE_EXTENSIONS);
+        // Unified image layouts', where the device reports its feature.
+        if unified {
+            expected.extend(floor::UNIFIED_LAYOUT_EXTENSIONS);
         }
-        if device.core().local_read {
-            expected.extend(floor::LOCAL_READ_EXTENSIONS);
+        // The pipeline libraries' pair, where device creation took it.
+        if device.core().pipeline_libraries {
+            expected.extend(floor::PIPELINE_LIBRARY_EXTENSIONS);
         }
         // The clock calibration's: the first of the floor's calibration extensions the device
         // lists whose time domains, by that extension's own query, hold both of the floor's.

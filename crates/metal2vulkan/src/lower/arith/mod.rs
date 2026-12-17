@@ -271,13 +271,15 @@ pub enum ArithStrategy {
         form: Form,
         contract: Contraction,
     },
-    /// `pow` / `fast_pow` / `powr` / `fast_powr` raised to a small positive integer constant
-    /// exponent `k` (`2..=16`) via binary exponentiation (`FMul` chain), avoiding `log2`/`exp2`
-    /// transcendentals and runtime exponent classification while preserving Metal's special values
-    /// (`x < 0 => NaN` and `powr(-0, odd) = +0` when `non_negative` is true).
+    /// `pow`, `fast::pow`, `powr` or `fast::powr` raised to a constant integer exponent `k`
+    /// (`2..=16`): a chain of products by binary exponentiation ([`math::pow_const_int`]), with no
+    /// transcendental and no test of the exponent.
     PowConstInt {
-        k: u8,
-        non_negative: bool,
+        k: math::PowExponent,
+        /// Precise `powr` on `float` lanes, decided by the intrinsic and the type alone: a negative
+        /// base answers a NaN and `-0` at an odd `k` answers `+0`, Metal's answer there; every
+        /// other form answers the chain's signed power and signed zero, as Metal does.
+        precise_powr: bool,
         form: Form,
         contract: Contraction,
     },
@@ -885,38 +887,35 @@ fn const_int(cx: &SelectCx<'_>, v: Value) -> Option<u64> {
     }
 }
 
-/// A uniform small positive integer (`2..=16`) represented as a float scalar or splat vector
-/// constant of `f`'s format (`float` or `half`), if `v` is one.
-fn const_small_pow_int(cx: &SelectCx<'_>, v: Value, f: Form) -> Option<u8> {
+/// The exponent `v` is, as [`math::pow_const_int`] takes one: a constant of `f`'s format (`float`
+/// or `half`) whose every lane holds one integer from 2 to 16. The AIR front end decodes a vector
+/// constant of one value in each lane, whichever record spells it (a data vector, an aggregate of
+/// scalar constants, or a scalar record of the vector's type), as an aggregate of lane constants,
+/// and the all-zero one as `zeroinitializer`, whose zero is no such exponent; any other value,
+/// shape or format is `None`, and the call keeps its own lowering.
+fn const_pow_exponent(cx: &SelectCx<'_>, v: Value, f: Form) -> Option<math::PowExponent> {
     let fmt = match f.float_fmt()? {
         fmt @ (FloatFmt::F32 | FloatFmt::Half) => fmt,
         _ => return None,
     };
     let Value::Const(c) = v else { return None };
-    let decode = |cid| -> Option<f64> {
-        match &cx.entry.module.consts().get(cid)?.value {
-            Const::Float(b) => Some(f64::from(f32::from_bits(fmt.widen_bits(*b) as u32))),
-            _ => None,
+    let consts = cx.entry.module.consts();
+    let value = |c| match &consts.get(c)?.value {
+        Const::Float(b) => {
+            let bits = u32::try_from(fmt.widen_bits(*b)).ok()?;
+            Some(f64::from(f32::from_bits(bits)))
         }
+        _ => None,
     };
-    let val = match &cx.entry.module.consts().get(c)?.value {
-        Const::Float(b) => f64::from(f32::from_bits(fmt.widen_bits(*b) as u32)),
-        Const::Aggregate(elems) => {
-            let (&head, rest) = elems.split_first()?;
-            let first = decode(head)?;
-            if rest.iter().all(|&e| decode(e) == Some(first)) {
-                first
-            } else {
-                return None;
-            }
+    let v = match &consts.get(c)?.value {
+        Const::Aggregate(lanes) => {
+            let (&first, rest) = lanes.split_first()?;
+            let x = value(first)?;
+            rest.iter().all(|&l| value(l) == Some(x)).then_some(x)?
         }
-        _ => return None,
+        _ => value(c)?,
     };
-    if val.is_finite() && (2.0..=16.0).contains(&val) && val.fract() == 0.0 {
-        Some(val as u8)
-    } else {
-        None
-    }
+    math::PowExponent::of_value(v)
 }
 
 /// The lane count of vector value `v`.
@@ -1871,10 +1870,14 @@ fn select_call(
                     refined,
                     FloatFn::Pow | FloatFn::FastPow | FloatFn::Powr | FloatFn::FastPowr
                 ) {
-                    if let Some(k) = args.get(1).and_then(|v| const_small_pow_int(cx, *v, form)) {
+                    // The chain keeps the notes `select_float_fn` recorded for the call,
+                    // `NativeTranscendentals` among them: its products are the device's, where
+                    // Metal's precise `float` `pow` and `powr` are its own routine.
+                    if let Some(k) = args.get(1).and_then(|v| const_pow_exponent(cx, *v, form)) {
                         return Ok(ArithStrategy::PowConstInt {
                             k,
-                            non_negative: matches!(refined, FloatFn::Powr | FloatFn::FastPowr),
+                            precise_powr: refined == FloatFn::Powr
+                                && form.float_fmt() == Some(FloatFmt::F32),
                             form,
                             contract,
                         });
@@ -2840,12 +2843,12 @@ fn value(
         }
         S::PowConstInt {
             k,
-            non_negative,
+            precise_powr,
             form,
             contract,
         } => {
             let x = a(cx, 0)?;
-            math::pow_const_int(fb, *form, x, *k, *non_negative, *contract)?
+            math::pow_const_int(fb, *form, x, *k, *precise_powr, *contract)?
         }
         S::Fma(f) => fma::emit(fb, *f, xs)?,
         S::FastFmod { fma: f } => {
