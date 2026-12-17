@@ -102,7 +102,7 @@ pub(super) fn plan(
     if let Some(b) = e.blend {
         if covered(e.pixel_format, &b, cx.profile) {
             cx.precision.extend(notes(e.pixel_format, &b));
-        } else if shader_blend_supported(e.pixel_format, &b) {
+        } else if shader_blend_supported(e.pixel_format, &b, cx.profile) {
             plan_shader_blend(cx, color, e, &b)?;
         } else {
             return Err(refused_blend(e));

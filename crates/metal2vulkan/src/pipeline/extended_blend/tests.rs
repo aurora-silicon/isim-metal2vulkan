@@ -479,3 +479,53 @@ fn bgr10_multi_attachment_uses_first_alpha_without_dual_source() {
     assert_eq!(b.lanes, None);
     assert!(!b.state.reads_second_output());
 }
+
+#[test]
+fn bgr10_source_color_dst_uses_shader_blend_without_dual_src_blend() {
+    use BlendFactor as F;
+    use BlendOperation as O;
+
+    let dual = crate::pipeline::testing::profile("moltenvk-m3").expect("profile");
+    assert!(dual.fields().fragment.dual_src_blend);
+    let no_dual =
+        crate::pipeline::testing::profile_without("runtime-floor", &[VkFeature::DualSrcBlend])
+            .expect("profile");
+    assert!(!no_dual.fields().fragment.dual_src_blend);
+
+    for (src_rgb, dst_rgb) in [
+        (F::One, F::OneMinusSourceColor),
+        (F::SourceAlpha, F::SourceColor),
+    ] {
+        let mut bgr = ColorAttachmentDescriptor::new(PixelFormat::BGR10XR);
+        bgr.blending_enabled = true;
+        bgr.source_rgb_blend_factor = src_rgb;
+        bgr.destination_rgb_blend_factor = dst_rgb;
+        bgr.rgb_blend_operation = O::Add;
+        let b = ExtendedUnormBlend::of(&bgr);
+
+        assert!(!covered(PixelFormat::BGR10XR, &b, &no_dual));
+        assert!(shader_blend_supported(PixelFormat::BGR10XR, &b, &no_dual));
+        assert!(covered(PixelFormat::BGR10XR, &b, &dual));
+        assert!(!shader_blend_supported(PixelFormat::BGR10XR, &b, &dual));
+    }
+
+    // BGR10_XR with SourceAlpha/OneMinusSourceAlpha continues via fixed-function first_alpha.
+    let mut bgr_alpha = ColorAttachmentDescriptor::new(PixelFormat::BGR10XR);
+    bgr_alpha.blending_enabled = true;
+    bgr_alpha.source_rgb_blend_factor = F::One;
+    bgr_alpha.destination_rgb_blend_factor = F::OneMinusSourceAlpha;
+    bgr_alpha.rgb_blend_operation = O::Add;
+    let b_alpha = ExtendedUnormBlend::of(&bgr_alpha);
+    assert!(covered(PixelFormat::BGR10XR, &b_alpha, &no_dual));
+    assert!(!shader_blend_supported(PixelFormat::BGR10XR, &b_alpha, &no_dual));
+
+    // BGRA10_XR does not support shader blending; keep dual-source coverage intact.
+    let mut bgra = ColorAttachmentDescriptor::new(PixelFormat::BGRA10XR);
+    bgra.blending_enabled = true;
+    bgra.source_rgb_blend_factor = F::One;
+    bgra.destination_rgb_blend_factor = F::OneMinusSourceColor;
+    bgra.rgb_blend_operation = O::Add;
+    let b_bgra = ExtendedUnormBlend::of(&bgra);
+    assert!(covered(PixelFormat::BGRA10XR, &b_bgra, &no_dual));
+    assert!(!shader_blend_supported(PixelFormat::BGRA10XR, &b_bgra, &no_dual));
+}

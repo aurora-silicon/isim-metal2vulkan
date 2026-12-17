@@ -426,6 +426,7 @@ pub fn graphics_state(
                                     || !crate::pipeline::extended_blend::shader_blend_supported(
                                         a.pixel_format,
                                         &b,
+                                        p,
                                     )
                                     || !f.in_place_colors.contains(&color)
                                 {

@@ -306,10 +306,21 @@ fn reads(
     Some((out, [rgb_op, alpha_op]))
 }
 
+/// Whether a `BGR10_XR` blend's fixed-function Vulkan state still requires dual-source
+/// blending even when `first_alpha` carries source alpha in output 0's alpha lane (i.e.
+/// `SourceColor` / `OneMinusSourceColor` destination factors synthesize a second output).
+fn bgr10_needs_dual_src(pf: PixelFormat, b: &ExtendedUnormBlend) -> bool {
+    pf == PixelFormat::BGR10XR
+        && reads(pf, b, true)
+            .is_some_and(|(rs, _)| rs.iter().any(|r| matches!(r, Read::Synthesized(..))))
+}
+
 /// Whether link uses fixed-function blending on this profile. An ordered read can
 /// multiply a two-plane destination without clipping an extended-range mask.
 pub(crate) fn covered(pf: PixelFormat, b: &ExtendedUnormBlend, p: &DeviceProfile) -> bool {
-    fixed_plane_multiply(pf, b, p) || reads(pf, b, false).is_some()
+    fixed_plane_multiply(pf, b, p)
+        || (reads(pf, b, false).is_some()
+            && !(bgr10_needs_dual_src(pf, b) && !p.fields().fragment.dual_src_blend))
 }
 
 /// Whether Metal's blend `b` at an attachment of `pf` is the two-plane multiply:
@@ -360,11 +371,17 @@ fn shader_blend_factor(f: BlendFactor) -> bool {
 /// RGB channels in `A2R10G10B10_UNORM_PACK32` and is readable in place through its input
 /// attachment) can evaluate Metal's RGB blend `b` in the fragment shader. This includes
 /// two-plane multiply. Its alpha plane still blends natively through [`plane_blend`].
-pub(crate) fn shader_blend_supported(pf: PixelFormat, b: &ExtendedUnormBlend) -> bool {
+pub(crate) fn shader_blend_supported(
+    pf: PixelFormat,
+    b: &ExtendedUnormBlend,
+    p: &DeviceProfile,
+) -> bool {
     if !matches!(pf, PixelFormat::RGB10A82PXR10 | PixelFormat::BGR10XR) {
         return false;
     }
-    if reads(pf, b, false).is_some() {
+    if reads(pf, b, false).is_some()
+        && !(bgr10_needs_dual_src(pf, b) && !p.fields().fragment.dual_src_blend)
+    {
         return false;
     }
     if b.rgb_operation == BlendOperation::Unspecialized {
