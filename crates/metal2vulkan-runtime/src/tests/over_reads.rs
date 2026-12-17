@@ -156,8 +156,7 @@ mod on_device {
                 // Without the loop, the read at the fragment's own pixel goes in place where the
                 // target's image took the input usage, its linear image's included; every other
                 // read through the shadow.
-                let inputs =
-                    device.core().reads_inputs() && case == "own pixel" && color.takes_input();
+                let inputs = !looped && case == "own pixel" && color.takes_input();
                 assert_eq!(
                     (in_place_reads == 2, looped || inputs || copies == 1),
                     (inputs, true),
@@ -165,7 +164,7 @@ mod on_device {
                      takes the input usage, else through the shadow"
                 );
                 assert_eq!(
-                    color.looped() && !inputs,
+                    color.looped(),
                     loop_reads == 2,
                     "{name} {case}: the texture's form, its draws'"
                 );

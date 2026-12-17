@@ -1,11 +1,13 @@
 //! The order of a fragment function's colour reads (`[[color(n)]]`) within one draw: Metal orders
 //! each fragment's read after every earlier fragment at its pixel, those of the draw's earlier
-//! primitives included. A draw each of whose reads goes in place through an input attachment, on
-//! a device with local reads or through a render pass object of the own inputs form, is drawn one
-//! primitive at a time with an in-pass barrier between them (`FetchOrder::Split`), where its
-//! functions cannot see the split; any other draw of more than one primitive is drawn whole, its
-//! overlapping fragments' reads unordered (`FetchOrder::Unordered`), and counted
-//! (`Metrics::unordered_fetch_draws`).
+//! primitives included. A draw each of whose reads a by-region barrier inside the pass's rendering
+//! orders (in place through an input attachment of a render pass object of the own inputs form,
+//! or through the attachment feedback loop in a pass of one layer and one sample) is drawn one
+//! primitive at a time with that barrier between them (`FetchOrder::Split`), where its functions
+//! cannot see the split; a draw whose reads order themselves (coherent tile images, input
+//! attachments in rasterization order) is drawn whole, in order; any other draw of more than one
+//! primitive is drawn whole, its overlapping fragments' reads unordered (`FetchOrder::Unordered`),
+//! and counted (`Metrics::unordered_fetch_draws`).
 
 use crate::render::SplitReads;
 use crate::render_encoder::{FetchOrder, SPLIT_MOST};
@@ -82,6 +84,7 @@ fn a_draw_is_split_only_where_its_functions_cannot_see_the_split() {
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
+    use crate::floor::{ATTACHMENT_READ_EXTENSIONS, RASTER_ORDER_EXTENSIONS};
     use crate::render_encoder::SPLIT_MOST;
     use crate::tests::blit::on_device::settled;
     use crate::tests::command::on_device::{each_device, each_device_with};
@@ -107,10 +110,12 @@ mod on_device {
     enum Reads {
         /// Through coherent tile images, which order a draw's fragments themselves.
         TileImage,
-        /// In place through input attachments inside the dynamic rendering (local reads).
-        LocalRead,
-        /// Through the attachment feedback loop, ordered between draws alone.
+        /// Through the attachment feedback loop, ordered by a by-region barrier inside the
+        /// rendering in a pass of one layer and one sample.
         Loop,
+        /// In place through input attachments of a render pass object (the own inputs form) in
+        /// rasterization order, which orders a draw's fragments itself.
+        RasterOrder,
         /// In place through input attachments of a render pass object (the own inputs form).
         Objects,
     }
@@ -120,46 +125,68 @@ mod on_device {
             let core = device.core();
             match (
                 core.tile_image_color_read,
-                core.local_read,
                 core.feedback_loop,
+                core.raster_order,
             ) {
                 (true, _, _) => Reads::TileImage,
-                (_, true, _) => Reads::LocalRead,
-                (_, _, true) => Reads::Loop,
+                (_, true, _) => Reads::Loop,
+                (_, _, true) => Reads::RasterOrder,
                 _ => Reads::Objects,
             }
         }
 
-        /// Whether a list draw that fetches a colour below 4 is drawn one primitive at a time.
+        /// Whether a single-sampled list draw that fetches a colour below 4 is drawn one
+        /// primitive at a time; else it is drawn whole, its reads ordering themselves.
         fn splits(self) -> bool {
-            matches!(self, Reads::LocalRead | Reads::Objects)
+            matches!(self, Reads::Loop | Reads::Objects)
+        }
+
+        /// The loop reads ([`Metrics::attachment_loop_reads`]) one fetching draw counts.
+        fn loop_reads(self) -> u64 {
+            u64::from(self == Reads::Loop)
         }
     }
 
+    /// The extensions the view without the loop leaves out.
+    static WITHOUT_LOOP: &[&std::ffi::CStr] = ATTACHMENT_READ_EXTENSIONS;
+
+    /// The extensions the view without the loop and rasterization order leaves out.
+    static WITHOUT_ORDER: [&std::ffi::CStr; 4] = [
+        ATTACHMENT_READ_EXTENSIONS[0],
+        ATTACHMENT_READ_EXTENSIONS[1],
+        ATTACHMENT_READ_EXTENSIONS[2],
+        RASTER_ORDER_EXTENSIONS[0],
+    ];
+
     /// Runs `body` on each device in its own form under `labels[0]`, then through the view of a
-    /// device without local reads under `labels[1]` (the feedback loop's form), then through the
-    /// view of a device without the loop under `labels[2]` (render pass objects), each with the
+    /// device without the feedback loop and rasterization order under `labels[1]` (render pass
+    /// objects, split), then through the view of a device without the loop under `labels[2]`
+    /// (render pass objects, in rasterization order where the device offers it), each with the
     /// form it reads in.
     fn in_each_form(labels: [Label; 3], mut body: impl FnMut(&str, Reads, Device)) {
         each_device(labels[0], |name, _, device| {
             let reads = Reads::of(&device);
             body(name, reads, device)
         });
-        let without_local_read = || DeviceOptions {
-            without_local_read: true,
+        let without_order = || DeviceOptions {
+            without: &WITHOUT_ORDER,
             ..DeviceOptions::default()
         };
-        each_device_with(labels[1], without_local_read, |name, _, device| {
+        each_device_with(labels[1], without_order, |name, _, device| {
             let reads = Reads::of(&device);
-            body(&format!("{name}, without local reads"), reads, device)
+            assert_eq!(reads, Reads::Objects, "{name}: the view without the loop");
+            body(
+                &format!("{name}, without the loop and its order"),
+                reads,
+                device,
+            )
         });
         let without_loop = || DeviceOptions {
-            without_feedback_loop: true,
+            without: WITHOUT_LOOP,
             ..DeviceOptions::default()
         };
         each_device_with(labels[2], without_loop, |name, _, device| {
             let reads = Reads::of(&device);
-            assert_eq!(reads, Reads::Objects, "{name}: the view without the loop");
             body(&format!("{name}, without the loop"), reads, device)
         });
     }
@@ -275,13 +302,12 @@ mod on_device {
     /// vertex 6 (numbers from 2), indexed through 16-bit and 32-bit indices from base vertex 3
     /// (numbers from 1), and as 2 instances from base instance 3 (numbers from 3, then from 4).
     ///
-    /// Where the draw is split (local reads, or the own inputs form: the device's own form on
-    /// each lab device but lavapipe's multisampled passes, and the view without the loop), every
-    /// pixel is exact and each draw counts one split draw a primitive
-    /// (`Metrics::split_draw_primitives`) and an in-pass barrier between each two; through the
-    /// feedback loop (the view without local reads) the draw is drawn whole and counted
-    /// unordered (`Metrics::unordered_fetch_draws`), its pixels not asserted. Each run prints its
-    /// form and whether its pixels came out in order.
+    /// Where the draw is split (through the feedback loop, each lab device's own form, or the
+    /// own inputs form of the views without the loop), every pixel is exact and each draw counts
+    /// one split draw a primitive (`Metrics::split_draw_primitives`) and an in-pass barrier
+    /// between each two; where its reads order themselves (tile images, rasterization order), it
+    /// is drawn whole, every pixel exact, nothing counted unordered. Each run prints its form and
+    /// whether its pixels came out in order.
     #[test]
     fn every_device_orders_the_overlapping_triangles_of_one_fetching_draw() {
         let Some(order) = library(&engine_dir().join("ipo_primitive_order.ll")) else {
@@ -296,8 +322,8 @@ mod on_device {
         };
         let labels = [
             Label::FetchSplit,
-            Label::FetchSplitLoop,
             Label::FetchSplitObjects,
+            Label::FetchSplitRasterOrder,
         ];
         in_each_form(labels, |name, reads, device| {
             let state = state(name, &device, &d);
@@ -361,27 +387,24 @@ mod on_device {
                 let want = ipo_after(ks);
                 let got = words(&color);
                 let in_order = got.iter().all(|&word| word == want);
+                assert!(in_order, "{name} {case}: every pixel {want:#x}: {got:x?}");
                 if reads.splits() {
-                    assert!(in_order, "{name} {case}: every pixel {want:#x}: {got:x?}");
                     assert_eq!(
                         counted,
                         Counted {
                             split: primitives,
                             unordered: 0,
                             in_pass_barriers: primitives - 1,
-                            loop_reads: 0,
+                            loop_reads: reads.loop_reads(),
                         },
                         "{name} {case}: {reads:?}"
                     );
                 } else {
                     assert_eq!(
                         (counted.split, counted.unordered),
-                        (0, u64::from(reads != Reads::TileImage)),
+                        (0, 0),
                         "{name} {case}: {reads:?}"
                     );
-                    if reads == Reads::TileImage {
-                        assert!(in_order, "{name} {case}: every pixel {want:#x}: {got:x?}");
-                    }
                 }
                 println!(
                     "fetch-split: {name} {case}: {reads:?}, {counted:?}, every pixel in order \
@@ -417,7 +440,7 @@ mod on_device {
     /// the target's pixel (1, 1), and one of `READS` lines across its row 2, each fragment of
     /// `exf_fetch_count` reading its `RGBA32Uint` texel and writing `count * 3 + (1, 2, 3, 4)`,
     /// leave each texel they cover with every read applied, and every other texel as it was
-    /// cleared, where the draw is split; through the loop they are drawn whole, counted unordered.
+    /// cleared, split or drawn whole where their reads order themselves.
     #[test]
     fn every_device_orders_the_overlapping_points_and_lines_of_one_fetching_draw() {
         const READS: u32 = 5;
@@ -436,8 +459,8 @@ mod on_device {
         points.input_primitive_topology = PrimitiveTopologyClass::Point;
         let labels = [
             Label::FetchSplitLists,
-            Label::FetchSplitListsLoop,
             Label::FetchSplitListsObjects,
+            Label::FetchSplitListsRasterOrder,
         ];
         in_each_form(labels, |name, reads, device| {
             let queue = device.new_command_queue(4).expect("a queue");
@@ -484,23 +507,22 @@ mod on_device {
                 let (cleared, read) = (counted_texel(0), counted_texel(READS));
                 let covered = texels.iter().filter(|&&t| t == read).count();
                 let exact = covered > 0 && texels.iter().all(|&t| t == cleared || t == read);
+                assert!(
+                    exact,
+                    "{name} {case}: {READS} reads where covered: {texels:x?}"
+                );
                 if reads.splits() {
-                    assert!(
-                        exact,
-                        "{name} {case}: {READS} reads where covered: {texels:x?}"
-                    );
                     let want = Counted {
                         split: u64::from(READS),
                         unordered: 0,
                         in_pass_barriers: u64::from(READS) - 1,
-                        loop_reads: 0,
+                        loop_reads: reads.loop_reads(),
                     };
                     assert_eq!(counted, want, "{name} {case}: {reads:?}");
                 } else {
-                    let unordered = u64::from(reads != Reads::TileImage);
                     assert_eq!(
                         (counted.split, counted.unordered),
-                        (0, unordered),
+                        (0, 0),
                         "{name} {case}: {reads:?}"
                     );
                 }
@@ -564,13 +586,13 @@ mod on_device {
                 split: 0,
                 unordered: 1,
                 in_pass_barriers: 0,
-                loop_reads: 0,
+                loop_reads: reads.loop_reads(),
             };
             let split = |primitives: u64| Counted {
                 split: primitives,
                 unordered: 0,
                 in_pass_barriers: primitives - 1,
-                loop_reads: 0,
+                loop_reads: reads.loop_reads(),
             };
             let vertices = 3 * TRIANGLES;
             // A strip, and an indirect draw of the list.
@@ -653,14 +675,14 @@ mod on_device {
 
     /// A multisampled pass whose draw fetches: `ipo_fan` and `ipo_mix` into a 4-sample `R32Uint`
     /// target, [`TRIANGLES`] fullscreen triangles in one draw, each sample copied out by
-    /// `engine/ido_draw_order`'s `ido_samples`. A device with local reads of multisampled
-    /// attachments (`Core::local_read_multisampled`) splits it, every sample exact; one with
-    /// local reads of single-sampled attachments alone (lavapipe) reads it through the feedback
-    /// loop, drawn whole and counted unordered, the draw counted a loop read. A device that
-    /// renders no 4-sample `R32Uint` target skips.
+    /// `engine/ido_draw_order`'s `ido_samples`. Through render pass objects (the own inputs
+    /// form, the view without the loop and its order) the draw is split, every sample exact;
+    /// through the feedback loop, whose by-region barrier orders a multisampled pass's reads
+    /// nowhere (`RenderCommandEncoder::pixel_regions`), it is drawn whole and counted unordered,
+    /// the draw counted a loop read; in rasterization order or through tile images it is drawn
+    /// whole, every sample exact. A device that renders no 4-sample `R32Uint` target skips.
     #[test]
-    fn every_device_splits_a_multisampled_fetching_draw_where_it_reads_multisampled_attachments_locally(
-    ) {
+    fn every_device_splits_a_multisampled_fetching_draw_only_through_render_pass_objects() {
         let (Some(order), Some(samples_out)) = (
             library(&engine_dir().join("ipo_primitive_order.ll")),
             library(&engine_dir().join("ido_draw_order.ll")),
@@ -675,9 +697,12 @@ mod on_device {
             return;
         };
         d.raster_sample_count = 4;
-        each_device(Label::FetchSplitMultisampled, |name, _, device| {
-            let core = device.core();
-            let (local, multisampled) = (core.local_read, core.local_read_multisampled);
+        let labels = [
+            Label::FetchSplitMultisampled,
+            Label::FetchSplitMultisampledObjects,
+            Label::FetchSplitMultisampledRasterOrder,
+        ];
+        in_each_form(labels, |name, reads, device| {
             (device.grant_indices(IndexClass::Texture, 4096, 1))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let mut td = TextureDescriptor::new(
@@ -736,8 +761,8 @@ mod on_device {
             let want = ipo_after(0..TRIANGLES);
             let in_order = words.iter().all(|&word| word == want);
             let primitives = u64::from(TRIANGLES);
-            match (local, multisampled) {
-                (true, true) => {
+            match reads {
+                Reads::Objects => {
                     assert!(in_order, "{name}: every sample {want:#x}: {words:x?}");
                     let want = Counted {
                         split: primitives,
@@ -745,12 +770,9 @@ mod on_device {
                         in_pass_barriers: primitives - 1,
                         loop_reads: 0,
                     };
-                    assert_eq!(
-                        counted, want,
-                        "{name}: local reads of multisampled attachments"
-                    );
+                    assert_eq!(counted, want, "{name}: render pass objects");
                 }
-                (true, false) => {
+                Reads::Loop => {
                     let want = Counted {
                         split: 0,
                         unordered: 1,
@@ -759,11 +781,14 @@ mod on_device {
                     };
                     assert_eq!(counted, want, "{name}: through the loop");
                 }
-                (false, _) => println!("{name}: no local reads"),
+                Reads::TileImage | Reads::RasterOrder => {
+                    assert!(in_order, "{name}: every sample {want:#x}: {words:x?}");
+                    assert_eq!((counted.split, counted.unordered), (0, 0), "{name}");
+                }
             }
             println!(
-                "fetch-split-multisampled: {name}: local reads {local}, of multisampled \
-                 attachments {multisampled}: {counted:?}, every sample in order {in_order}"
+                "fetch-split-multisampled: {name}: {reads:?}: {counted:?}, every sample in order \
+                 {in_order}"
             );
             drop(color);
         });

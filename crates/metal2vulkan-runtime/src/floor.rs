@@ -67,7 +67,9 @@ pub(crate) const CALIBRATED_TIMESTAMP_EXTENSIONS: [&CStr; 2] = [
 /// (`Device::import_dma_buf`, on Unix) through the fd's, and the
 /// exports' ([`Device::new_exported_block`](crate::Device::new_exported_block)): the fd's and
 /// the dma-buf's again, an NT handle's, and the foreign queue family a dma-buf's ownership
-/// transfers name, and the DRM format modifier, through which a dma-buf's surface lies in place
+/// transfers name, the semaphore fd's, through which a submission waits for a surface's release
+/// point, a Linux sync file (`Surface::wait_for_release`, on Linux), and the DRM format
+/// modifier, through which a dma-buf's surface lies in place
 /// ([`Device::new_exported_surface`](crate::Device::new_exported_surface)), and
 /// `VK_NV_linear_color_attachment`, with its `linearColorAttachment` feature where the device
 /// reports it, through which an opaque handle's surface plane whose `LINEAR` tiling renders only
@@ -99,6 +101,7 @@ pub const OPTIONAL_EXTENSIONS: &[&CStr] = &[
     ash::ext::external_memory_dma_buf::NAME,
     ash::khr::external_memory_win32::NAME,
     ash::ext::queue_family_foreign::NAME,
+    ash::khr::external_semaphore_fd::NAME,
     ash::ext::image_drm_format_modifier::NAME,
     ash::nv::linear_color_attachment::NAME,
     ash::ext::device_fault::NAME,
@@ -159,106 +162,23 @@ const _: () = {
     assert!(offset_of!(Maintenance8Features, maintenance8) == 16);
 };
 
-/// `VkPhysicalDeviceVulkan14Properties`, which ash 0.38 does not declare, laid out as the
-/// registry defines it: read from a device of Vulkan 1.4 or later, a physical-device query its
-/// own version allows, for `dynamicRenderingLocalReadMultisampledAttachments`
-/// ([`Queried::local_read_multisampled`]). Its layout lists are not read: their pointers stay
-/// null, so the device writes their counts alone.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(crate) struct Vulkan14Properties {
-    s_type: vk::StructureType,
-    p_next: *mut std::ffi::c_void,
-    line_sub_pixel_precision_bits: u32,
-    max_vertex_attrib_divisor: u32,
-    supports_non_zero_first_instance: vk::Bool32,
-    max_push_descriptors: u32,
-    dynamic_rendering_local_read_depth_stencil_attachments: vk::Bool32,
-    dynamic_rendering_local_read_multisampled_attachments: vk::Bool32,
-    early_fragment_multisample_coverage_after_sample_counting: vk::Bool32,
-    early_fragment_sample_mask_test_before_sample_counting: vk::Bool32,
-    depth_stencil_swizzle_one_support: vk::Bool32,
-    polygon_mode_point_size: vk::Bool32,
-    non_strict_single_pixel_wide_lines_use_parallelogram: vk::Bool32,
-    non_strict_wide_lines_use_parallelogram: vk::Bool32,
-    block_texel_view_compatible_multiple_layers: vk::Bool32,
-    max_combined_image_sampler_descriptor_count: u32,
-    fragment_shading_rate_clamp_combiner_inputs: vk::Bool32,
-    default_robustness_storage_buffers: i32,
-    default_robustness_uniform_buffers: i32,
-    default_robustness_vertex_inputs: i32,
-    default_robustness_images: i32,
-    copy_src_layout_count: u32,
-    p_copy_src_layouts: *mut vk::ImageLayout,
-    copy_dst_layout_count: u32,
-    p_copy_dst_layouts: *mut vk::ImageLayout,
-    optimal_tiling_layout_uuid: [u8; vk::UUID_SIZE],
-    identical_memory_type_requirements: vk::Bool32,
-}
-
-// SAFETY: it starts with `sType` and `pNext`, as the chain requires, and the registry lists it in
-// `VkPhysicalDeviceProperties2`'s `structextends`.
-unsafe impl vk::ExtendsPhysicalDeviceProperties2 for Vulkan14Properties {}
-
-impl Default for Vulkan14Properties {
-    fn default() -> Vulkan14Properties {
-        Vulkan14Properties {
-            // `VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_PROPERTIES`.
-            s_type: vk::StructureType::from_raw(56),
-            p_next: std::ptr::null_mut(),
-            line_sub_pixel_precision_bits: 0,
-            max_vertex_attrib_divisor: 0,
-            supports_non_zero_first_instance: vk::FALSE,
-            max_push_descriptors: 0,
-            dynamic_rendering_local_read_depth_stencil_attachments: vk::FALSE,
-            dynamic_rendering_local_read_multisampled_attachments: vk::FALSE,
-            early_fragment_multisample_coverage_after_sample_counting: vk::FALSE,
-            early_fragment_sample_mask_test_before_sample_counting: vk::FALSE,
-            depth_stencil_swizzle_one_support: vk::FALSE,
-            polygon_mode_point_size: vk::FALSE,
-            non_strict_single_pixel_wide_lines_use_parallelogram: vk::FALSE,
-            non_strict_wide_lines_use_parallelogram: vk::FALSE,
-            block_texel_view_compatible_multiple_layers: vk::FALSE,
-            max_combined_image_sampler_descriptor_count: 0,
-            fragment_shading_rate_clamp_combiner_inputs: vk::FALSE,
-            default_robustness_storage_buffers: 0,
-            default_robustness_uniform_buffers: 0,
-            default_robustness_vertex_inputs: 0,
-            default_robustness_images: 0,
-            copy_src_layout_count: 0,
-            p_copy_src_layouts: std::ptr::null_mut(),
-            copy_dst_layout_count: 0,
-            p_copy_dst_layouts: std::ptr::null_mut(),
-            optimal_tiling_layout_uuid: [0; vk::UUID_SIZE],
-            identical_memory_type_requirements: vk::FALSE,
-        }
-    }
-}
-
-/// As for [`Maintenance8Features`]: the registry's C layout on a 64-bit target.
-#[cfg(target_pointer_width = "64")]
-const _: () = {
-    use std::mem::{offset_of, size_of};
-    assert!(size_of::<Vulkan14Properties>() == 144);
-    assert!(
-        offset_of!(
-            Vulkan14Properties,
-            dynamic_rendering_local_read_multisampled_attachments
-        ) == 36
-    );
-    assert!(offset_of!(Vulkan14Properties, p_copy_src_layouts) == 96);
-    assert!(offset_of!(Vulkan14Properties, optimal_tiling_layout_uuid) == 120);
-    assert!(offset_of!(Vulkan14Properties, identical_memory_type_requirements) == 136);
-};
-
-/// The device extension of the attachment feedback loop (`VK_EXT_attachment_feedback_loop_layout`),
-/// through which a draw reads, through a texture, an attachment its own pass renders (Metal's
-/// texture read of a render target): its layout, its image usage and its pipeline flag, which every
-/// render pipeline takes. Device creation enables it, with its feature, where the device lists it
-/// and reports the feature, and not otherwise. A device without it reads attachments through a
-/// copy of the image, and renders every pass through a render pass object
+/// The device extensions of the attachment feedback loop, through which a draw reads, through a
+/// texture, an attachment its own pass renders (Metal's texture read of a render target):
+/// `VK_EXT_attachment_feedback_loop_layout`, its layout and its image usage,
+/// `VK_EXT_attachment_feedback_loop_dynamic_state`, its enable as dynamic state, which every render
+/// pipeline takes and each draw sets: the colour aspect for a draw that reads an attachment
+/// through the loop, none for any other, and `VK_KHR_dynamic_rendering_local_read`, through which
+/// a by-region barrier inside the rendering orders a read through the loop at the fragment's own
+/// pixel after the draws before it. Device creation enables the three, with their features, where
+/// the device lists the three and reports the three features, and none of them otherwise. A
+/// device without them, one with the loop's two alone included, reads attachments through a copy
+/// of the image, and renders every pass through a render pass object
 /// (`Capabilities::feedback_loop`).
-pub const ATTACHMENT_READ_EXTENSIONS: &[&CStr] = &[ash::ext::attachment_feedback_loop_layout::NAME];
+pub const ATTACHMENT_READ_EXTENSIONS: &[&CStr] = &[
+    ash::ext::attachment_feedback_loop_layout::NAME,
+    ash::ext::attachment_feedback_loop_dynamic_state::NAME,
+    ash::khr::dynamic_rendering_local_read::NAME,
+];
 
 /// The device extension of a colour attachment's tile image (`VK_EXT_shader_tile_image`), through
 /// which a fragment function's `[[color(n)]]` read (Metal's programmable blending) reads the
@@ -268,24 +188,91 @@ pub const ATTACHMENT_READ_EXTENSIONS: &[&CStr] = &[ash::ext::attachment_feedback
 /// (`Capabilities::feedback_loop`), lists it, reports that feature and reports
 /// `shaderTileImageCoherentReadAccelerated`, and not otherwise
 /// (`Capabilities::tile_image_color_read`). A device without it reads through the feedback loop,
-/// or without that through a render pass object's input attachments, each ordered between draws
-/// alone. A read through it is undefined in a helper invocation where the device's
+/// ordered between draws alone, or without that through a render pass object's input attachments,
+/// ordered within a draw too where [`RASTER_ORDER_EXTENSIONS`] is enabled
+/// (`Capabilities::raster_order`) and between draws alone elsewhere. A read through it is
+/// undefined in a helper invocation where the device's
 /// `shaderTileImageReadFromHelperInvocation` is false (`PrecisionNote::UndefinedFetchInHelpers`,
 /// on every such read).
 pub const TILE_IMAGE_EXTENSIONS: &[&CStr] = &[ash::ext::shader_tile_image::NAME];
 
-/// The device extension of local reads (`VK_KHR_dynamic_rendering_local_read`), through which a
-/// fragment function's `[[color(n)]]` read reads a colour attachment at its own pixel as an input
-/// attachment inside a dynamic rendering, in the rendering local read layout, ordered after the
-/// fragments of earlier draws, and of earlier primitives of its draw where the runtime draws it
-/// one primitive at a time, by one barrier inside the rendering, by region. Device creation
-/// enables it, with its feature (`dynamicRenderingLocalRead`), where the device has the attachment
-/// feedback loop (`Capabilities::feedback_loop`) and no coherent tile-image reads
-/// (`Capabilities::tile_image_color_read`), lists it and reports that feature, and not otherwise
-/// (`Capabilities::local_read`). A device with the loop without it reads such a colour through the
-/// loop, the rendering ended, one barrier recorded and the rendering begun again before each
-/// fetching draw after an earlier draw of the pass.
-pub const LOCAL_READ_EXTENSIONS: &[&CStr] = &[ash::khr::dynamic_rendering_local_read::NAME];
+/// No Metal counterpart: the device extension of unified image layouts
+/// (`VK_KHR_unified_image_layouts`, which ash 0.38 does not bind), through which the general
+/// layout serves every use of an image as well as each use's own layout does. Device creation
+/// enables it, with its feature `unifiedImageLayouts` ([`UnifiedImageLayoutsFeatures`]) and not
+/// `unifiedImageLayoutsVideo`, where the device lists it and reports that feature, and not
+/// otherwise (`Capabilities::unified_layouts`). On such a device every image of the runtime's
+/// keeps the general layout as its home, and a pass, blit, copy or staging write moves no image
+/// out of it; the feedback layout of a read through the attachment feedback loop, a drawable's
+/// present layout and an image's first use from the undefined layout stay as they are on every
+/// device. A device without it keeps each image in its use's own layout, with the moves between
+/// them.
+pub const UNIFIED_LAYOUT_EXTENSIONS: &[&CStr] = &[c"VK_KHR_unified_image_layouts"];
+
+/// No Metal counterpart: `VkPhysicalDeviceUnifiedImageLayoutsFeaturesKHR`, of
+/// `VK_KHR_unified_image_layouts` ([`UNIFIED_LAYOUT_EXTENSIONS`]), which ash 0.38 does not declare,
+/// laid out as the registry defines it (`sType`, `pNext`, `unifiedImageLayouts`,
+/// `unifiedImageLayoutsVideo`), as the floor reads and enables it ([`Features`]).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct UnifiedImageLayoutsFeatures {
+    s_type: vk::StructureType,
+    pub(crate) p_next: *mut std::ffi::c_void,
+    /// `unifiedImageLayouts`.
+    pub unified_image_layouts: vk::Bool32,
+    /// `unifiedImageLayoutsVideo`: read, never enabled; the runtime makes no video image.
+    pub unified_image_layouts_video: vk::Bool32,
+}
+
+// SAFETY: plain data; the chain pointer is cleared once the structure is read, as ash's
+// structures' are.
+unsafe impl Send for UnifiedImageLayoutsFeatures {}
+// SAFETY: as above.
+unsafe impl Sync for UnifiedImageLayoutsFeatures {}
+// SAFETY: it starts with `sType` and `pNext`, as the chain requires, and the registry lists both
+// structures in its `structextends`.
+unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for UnifiedImageLayoutsFeatures {}
+// SAFETY: as above.
+unsafe impl vk::ExtendsDeviceCreateInfo for UnifiedImageLayoutsFeatures {}
+
+impl Default for UnifiedImageLayoutsFeatures {
+    fn default() -> UnifiedImageLayoutsFeatures {
+        UnifiedImageLayoutsFeatures {
+            // `VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFIED_IMAGE_LAYOUTS_FEATURES_KHR`: extension
+            // number 528, offset 0.
+            s_type: vk::StructureType::from_raw(1_000_527_000),
+            p_next: std::ptr::null_mut(),
+            unified_image_layouts: vk::FALSE,
+            unified_image_layouts_video: vk::FALSE,
+        }
+    }
+}
+
+/// The structure's size and members' offsets, as the registry's C declaration lays them out on a
+/// 64-bit target: a wrong declaration fails the build, not a driver call.
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    use std::mem::{offset_of, size_of};
+    assert!(size_of::<UnifiedImageLayoutsFeatures>() == 24);
+    assert!(offset_of!(UnifiedImageLayoutsFeatures, p_next) == 8);
+    assert!(offset_of!(UnifiedImageLayoutsFeatures, unified_image_layouts) == 16);
+    assert!(offset_of!(UnifiedImageLayoutsFeatures, unified_image_layouts_video) == 20);
+};
+
+/// The device extension of rasterization-order attachment access
+/// (`VK_EXT_rasterization_order_attachment_access`), through which a fragment function's
+/// `[[color(n)]]` read (Metal's programmable blending) in place through an input attachment sees
+/// the colour writes of earlier primitives of its own draw at its pixel, as Metal orders it.
+/// Device creation enables it, with its colour feature (`rasterizationOrderColorAttachmentAccess`)
+/// and never its depth and stencil ones, where the device lacks the attachment feedback loop
+/// (`Capabilities::feedback_loop`), lists it and reports that feature, and not otherwise
+/// (`Capabilities::raster_order`): the own inputs subpass of a render pass object, which reads a
+/// pass's colours as its input attachments, takes its colour flag, and so do that subpass's
+/// pipelines that read input attachments, and no other pipeline. A device without it orders such
+/// a read after earlier draws alone (`PrecisionNote::UnorderedFetchWithinDraw`, on every such
+/// read).
+pub const RASTER_ORDER_EXTENSIONS: &[&CStr] =
+    &[ash::ext::rasterization_order_attachment_access::NAME];
 
 /// The device extension of a sampler's border colour through a view's component mapping
 /// (`VK_EXT_border_color_swizzle`), after `VK_EXT_custom_border_color`, which it requires and of
@@ -317,6 +304,21 @@ pub const BARYCENTRIC_EXTENSIONS: &[&CStr] = &[ash::khr::fragment_shader_barycen
 /// without them refuses every mesh render pipeline state (the translator's
 /// `Unsupported{MeshShading}`, naming what the device lacks).
 pub const MESH_EXTENSIONS: &[&CStr] = &[ash::ext::mesh_shader::NAME];
+
+/// The device extensions of graphics pipeline libraries (`VK_KHR_pipeline_library`, and
+/// `VK_EXT_graphics_pipeline_library`, which requires it): device creation enables both, with
+/// `graphicsPipelineLibrary`, where the device lists both, reports the feature and answers
+/// `graphicsPipelineLibraryFastLinking` and
+/// `graphicsPipelineLibraryIndependentInterpolationDecoration`
+/// (`VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT`), on a driver without
+/// [`DriverBug::PipelineLibraries`], and neither otherwise
+/// ([`Capabilities::pipeline_libraries`]). With them every render content's `VkPipeline` is a fast
+/// link of the content's libraries; without them it is one whole `VkPipeline`, as each is made
+/// there.
+pub const PIPELINE_LIBRARY_EXTENSIONS: &[&CStr] = &[
+    ash::khr::pipeline_library::NAME,
+    ash::ext::graphics_pipeline_library::NAME,
+];
 
 /// The device extensions of Metal's indirect command buffers of draws
 /// (`VK_EXT_device_generated_commands`) and of the one structure its preprocess memory takes
@@ -381,8 +383,12 @@ pub(crate) fn shader_extension(name: &CStr) -> Option<VkExtension> {
         Some(VkExtension::KhrMaintenance8)
     } else if name == ash::ext::line_rasterization::NAME {
         Some(VkExtension::ExtLineRasterization)
+    } else if name == ash::ext::rasterization_order_attachment_access::NAME {
+        Some(VkExtension::ExtRasterizationOrderAttachmentAccess)
     } else if name == ash::ext::attachment_feedback_loop_layout::NAME {
         Some(VkExtension::ExtAttachmentFeedbackLoopLayout)
+    } else if name == ash::khr::dynamic_rendering_local_read::NAME {
+        Some(VkExtension::KhrDynamicRenderingLocalRead)
     } else if name == ash::ext::border_color_swizzle::NAME {
         Some(VkExtension::ExtBorderColorSwizzle)
     } else if name == ash::ext::custom_border_color::NAME {
@@ -401,8 +407,6 @@ pub(crate) fn shader_extension(name: &CStr) -> Option<VkExtension> {
         Some(VkExtension::ExtMeshShader)
     } else if name == ash::ext::shader_tile_image::NAME {
         Some(VkExtension::ExtShaderTileImage)
-    } else if name == ash::khr::dynamic_rendering_local_read::NAME {
-        Some(VkExtension::KhrDynamicRenderingLocalRead)
     // The extensions Vulkan 1.3 promoted ([`PROMOTED`]), enabled on a Vulkan 1.2 device.
     } else if name == ash::ext::subgroup_size_control::NAME {
         Some(VkExtension::ExtSubgroupSizeControl)
@@ -593,12 +597,29 @@ pub struct Features {
     pub portability: vk::PhysicalDevicePortabilitySubsetFeaturesKHR<'static>,
     /// `VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT`, of
     /// `VK_EXT_attachment_feedback_loop_layout`: read where the device lists it, and enabled where
-    /// the device reads attachments through the feedback loop alone.
+    /// the device reads attachments through the feedback loop alone
+    /// ([`Capabilities::feedback_loop`]).
     pub feedback_loop: vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT<'static>,
+    /// `VkPhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT`, of
+    /// `VK_EXT_attachment_feedback_loop_dynamic_state`: read where the device lists it, and enabled
+    /// where the device reads attachments through the feedback loop alone
+    /// ([`Capabilities::feedback_loop`]).
+    pub feedback_loop_dynamic:
+        vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT<'static>,
+    /// `VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR`, of
+    /// `VK_KHR_dynamic_rendering_local_read`: read where the device lists it, and enabled where
+    /// the device reads attachments through the feedback loop alone
+    /// ([`Capabilities::feedback_loop`]).
+    pub local_read: vk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR<'static>,
     /// `VkPhysicalDeviceVertexAttributeDivisorFeaturesKHR`, of `VK_KHR_vertex_attribute_divisor`
     /// and `VK_EXT_vertex_attribute_divisor` (the same structure): read and enabled only where the
     /// device lists one of them, and then only the step-rate feature.
     pub divisor: vk::PhysicalDeviceVertexAttributeDivisorFeaturesKHR<'static>,
+    /// `VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT`, of
+    /// [`RASTER_ORDER_EXTENSIONS`] (Metal has no counterpart; Metal orders a `[[color(n)]]` read
+    /// within a draw on every device): read where the device lists the extension, and enabled,
+    /// its colour feature alone, where [`Capabilities::raster_order`] holds.
+    pub raster_order: vk::PhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT<'static>,
     /// `VkPhysicalDeviceBorderColorSwizzleFeaturesEXT`, of `VK_EXT_border_color_swizzle`: read
     /// where the device lists it, and enabled, both features, where it reports
     /// `borderColorSwizzleFromImage` ([`BORDER_SWIZZLE_EXTENSIONS`]).
@@ -641,10 +662,14 @@ pub struct Features {
     /// `shaderTileImageColorReadAccess` enabled where
     /// [`Capabilities::tile_image_color_read`] holds; none of its other features.
     pub tile_image: vk::PhysicalDeviceShaderTileImageFeaturesEXT<'static>,
-    /// `VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR`, of
-    /// `VK_KHR_dynamic_rendering_local_read` ([`LOCAL_READ_EXTENSIONS`]): read where the device
-    /// lists it, and `dynamicRenderingLocalRead` enabled where [`Capabilities::local_read`] holds.
-    pub local_read: vk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR<'static>,
+    /// `VkPhysicalDeviceUnifiedImageLayoutsFeaturesKHR`, of `VK_KHR_unified_image_layouts`
+    /// ([`UNIFIED_LAYOUT_EXTENSIONS`]): read where the device lists it, and `unifiedImageLayouts`
+    /// enabled where [`Capabilities::unified_layouts`] holds; never `unifiedImageLayoutsVideo`.
+    pub unified_layouts: UnifiedImageLayoutsFeatures,
+    /// `VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT`, of
+    /// `VK_EXT_graphics_pipeline_library`: read where the device lists it, and
+    /// `graphicsPipelineLibrary` enabled with [`PIPELINE_LIBRARY_EXTENSIONS`] alone.
+    pub graphics_pipeline_library: vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT<'static>,
 }
 
 /// One feature: the Vulkan structure that reports it, its member as ash spells it, the member, and
@@ -693,8 +718,17 @@ macro_rules! feature {
     (@structure feedback_loop) => {
         "VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT"
     };
+    (@structure feedback_loop_dynamic) => {
+        "VkPhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT"
+    };
+    (@structure local_read) => {
+        "VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR"
+    };
     (@structure divisor) => {
         "VkPhysicalDeviceVertexAttributeDivisorFeaturesKHR"
+    };
+    (@structure raster_order) => {
+        "VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT"
     };
     (@structure border_swizzle) => {
         "VkPhysicalDeviceBorderColorSwizzleFeaturesEXT"
@@ -732,8 +766,11 @@ macro_rules! feature {
     (@structure tile_image) => {
         "VkPhysicalDeviceShaderTileImageFeaturesEXT"
     };
-    (@structure local_read) => {
-        "VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR"
+    (@structure unified_layouts) => {
+        "VkPhysicalDeviceUnifiedImageLayoutsFeaturesKHR"
+    };
+    (@structure graphics_pipeline_library) => {
+        "VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT"
     };
     (@translator) => {
         None
@@ -940,11 +977,16 @@ pub(crate) const OPTIONAL: &[Feature] = &[
     feature!(maintenance8.maintenance8 => Maintenance8),
 ];
 
-/// The feature of the attachment feedback loop ([`ATTACHMENT_READ_EXTENSIONS`]): enabled where the
-/// device reads attachments and reports it, and not otherwise; a device that reads attachments
-/// without it reads through a copy of the image.
-pub(crate) const ATTACHMENT_READS: &[Feature] =
-    &[feature!(feedback_loop.attachment_feedback_loop_layout => AttachmentFeedbackLoopLayout)];
+/// The features of the attachment feedback loop ([`ATTACHMENT_READ_EXTENSIONS`]): its layout, its
+/// enable as dynamic state, and local reads inside a dynamic rendering, whose by-region barrier
+/// orders a read through the loop at the fragment's own pixel, enabled where the device lists the
+/// three extensions and reports the three, and none of them otherwise; a device without them reads
+/// attachments through a copy of the image.
+pub(crate) const ATTACHMENT_READS: &[Feature] = &[
+    feature!(feedback_loop.attachment_feedback_loop_layout => AttachmentFeedbackLoopLayout),
+    feature!(feedback_loop_dynamic.attachment_feedback_loop_dynamic_state),
+    feature!(local_read.dynamic_rendering_local_read => DynamicRenderingLocalRead),
+];
 
 /// The features device creation enables where the device reports them, for Metal's per-instance
 /// step at a rate above 1, which the translator builds in one form, a binding's divisor, and
@@ -1052,11 +1094,17 @@ pub(crate) const TILE_IMAGE: &[Feature] = &[feature!(
     tile_image.shader_tile_image_color_read_access => ShaderTileImageColorReadAccess
 )];
 
-/// The feature of local reads ([`LOCAL_READ_EXTENSIONS`]): enabled where the device lists the
-/// extension and reports it, on a device with the feedback loop and without coherent tile-image
-/// reads ([`Capabilities::local_read`]).
-pub(crate) const LOCAL_READS: &[Feature] =
-    &[feature!(local_read.dynamic_rendering_local_read => DynamicRenderingLocalRead)];
+/// The feature of `VK_KHR_unified_image_layouts` ([`UNIFIED_LAYOUT_EXTENSIONS`]): enabled with the
+/// extension where the device lists it and reports the feature, and neither otherwise
+/// ([`Capabilities::unified_layouts`]). Its answer chooses the images' homes: the general layout
+/// where it is enabled, each use's own layout elsewhere. The translator does not name it.
+pub(crate) const UNIFIED_LAYOUTS: &[Feature] = &[feature!(unified_layouts.unified_image_layouts)];
+
+/// The colour feature enabled with [`RASTER_ORDER_EXTENSIONS`].
+pub(crate) const RASTER_ORDER: &[Feature] = &[feature!(
+    raster_order.rasterization_order_color_attachment_access
+        => RasterizationOrderColorAttachmentAccess
+)];
 
 /// The features of `VK_EXT_border_color_swizzle` ([`BORDER_SWIZZLE_EXTENSIONS`]): enabled together
 /// where the device lists the extensions and reports `borderColorSwizzleFromImage` (Vulkan requires
@@ -1127,6 +1175,15 @@ pub(crate) const MESH_STAGES: &[Feature] = &[
     feature!(core.multi_draw_indirect => MultiDrawIndirect),
 ];
 
+/// The feature of graphics pipeline libraries ([`PIPELINE_LIBRARY_EXTENSIONS`]): enabled with
+/// both extensions where the device lists them, reports it and answers both properties
+/// [`Capabilities::pipeline_libraries`] reads, on a driver without
+/// [`DriverBug::PipelineLibraries`], and neither otherwise. That answer chooses the
+/// form of every render content's `VkPipeline`s. The translator does not name it.
+pub(crate) const PIPELINE_LIBRARIES: &[Feature] = &[feature!(
+    graphics_pipeline_library.graphics_pipeline_library
+)];
+
 /// The features of [`INDIRECT_COMMANDS`]: enabled together where the device offers indirect
 /// command buffers ([`IndirectCommandLimits`]), and neither otherwise. The translator is told of
 /// neither `maintenance5` nor `VK_KHR_maintenance5`: told, it would hold `A8Unorm` in `A8_UNORM`
@@ -1147,6 +1204,7 @@ pub(crate) const ENABLED: &[&[Feature]] = &[
     PORTABILITY_STATED,
     OPTIONAL,
     ATTACHMENT_READS,
+    RASTER_ORDER,
     STEP_RATES,
     MIN_LOD_CLAMPS,
     FILL_MODES,
@@ -1168,7 +1226,8 @@ pub(crate) const ENABLED: &[&[Feature]] = &[
     INDIRECT_COMMAND_FEATURES,
     MESH_STAGES,
     TILE_IMAGE,
-    LOCAL_READS,
+    UNIFIED_LAYOUTS,
+    PIPELINE_LIBRARIES,
 ];
 
 /// Each feature of a table device creation enables ([`ENABLED`]) that the translator names, with
@@ -1186,12 +1245,14 @@ pub(crate) fn creation_extensions() -> impl Iterator<Item = &'static CStr> {
         .chain(LINE_EXTENSIONS)
         .chain(OPTIONAL_EXTENSIONS)
         .chain(ATTACHMENT_READ_EXTENSIONS)
+        .chain(RASTER_ORDER_EXTENSIONS)
         .chain(BORDER_SWIZZLE_EXTENSIONS)
         .chain(BARYCENTRIC_EXTENSIONS)
         .chain(INDIRECT_COMMANDS)
         .chain(MESH_EXTENSIONS)
         .chain(TILE_IMAGE_EXTENSIONS)
-        .chain(LOCAL_READ_EXTENSIONS)
+        .chain(UNIFIED_LAYOUT_EXTENSIONS)
+        .chain(PIPELINE_LIBRARY_EXTENSIONS)
         .copied()
 }
 
@@ -1262,11 +1323,40 @@ pub(crate) struct Queried {
     /// `VkPhysicalDeviceShaderTileImagePropertiesEXT`, read where the device lists
     /// `VK_EXT_shader_tile_image`.
     pub(crate) tile_image: vk::PhysicalDeviceShaderTileImagePropertiesEXT<'static>,
-    /// Whether a local read may read a multisampled colour attachment: on a device of Vulkan 1.4
-    /// or later, its `dynamicRenderingLocalReadMultisampledAttachments`; on one of Vulkan 1.3,
-    /// whose `VK_KHR_dynamic_rendering_local_read` has no such property, true, as the extension
-    /// reads every attachment it reads.
-    pub(crate) local_read_multisampled: bool,
+    /// The graphics pipeline libraries' properties, read where the device lists
+    /// `VK_EXT_graphics_pipeline_library`.
+    pub(crate) pipeline_library: vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT<'static>,
+    /// The driver bugs of the driver-bug table's rows that apply to the device's driver
+    /// (`driver_bugs::applying`).
+    pub(crate) driver_bugs: Vec<DriverBug>,
+}
+
+/// No Metal counterpart: a driver bug the runtime works around on the drivers that have it, a row
+/// of its driver-bug table, the one place it keys on a driver's identity
+/// ([`Capabilities::driver_bugs`]). A row names the driver's ID and the range of its versions
+/// with the bug, and the bug's minimal repro.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DriverBug {
+    /// AMD's open-source driver (AMDVLK, `VK_DRIVER_ID_AMD_OPEN_SOURCE`), every version: a
+    /// `VkPipeline` linked from graphics pipeline libraries writes the colour of fragments its
+    /// fragment shader demoted where the shader needs the quad, and a library's creation can end
+    /// the process. The device makes every render pipeline whole there:
+    /// [`Capabilities::pipeline_libraries`] is false and device creation enables neither
+    /// extension of [`PIPELINE_LIBRARY_EXTENSIONS`].
+    PipelineLibraries,
+    /// RADV (`VK_DRIVER_ID_MESA_RADV`), every version: an explicit `DRM_FORMAT_MOD_LINEAR`
+    /// image whose plane's pitch in texels times its rows is no multiple of 64 texels, nor of 256
+    /// bytes' texels where those are more, the driver takes and lays where asked, and the Radeon
+    /// RX 550 (Mesa 26.3.2) reads its rows at a larger pitch, in copies, fetches, samples and
+    /// draws alike: a `BGRA8Unorm` 3662x7 at 3,664 texels at 3,712. A texture over a dma-buf whose
+    /// plane is so laid takes the counted copy in place of that image
+    /// ([`PlaneLayoutCause::Misread`](crate::PlaneLayoutCause::Misread)). Mesa lays its own
+    /// linear images so on the GPUs it lays out as GFX6 to GFX8 but checks an asked plane's pitch
+    /// alone. The row copies such a plane on every GPU RADV runs: on GFX9 to GFX11 only one of 8-
+    /// or 16-byte texels, and on GFX12 of any size, where whether the GPU misreads it is not
+    /// measured.
+    LinearPlanePitch,
 }
 
 /// No Metal counterpart: one item of the floor that a device lacks.
@@ -1411,14 +1501,20 @@ pub struct Capabilities {
     /// Always true: the floor's descriptor limits hold the sampled-texture array's second
     /// elements, so a draw may read, through a texture, an attachment its own pass renders on
     /// every device, as Metal reads a render target. It reads through the attachment feedback loop
-    /// where [`feedback_loop`](Self::feedback_loop) holds, and through a copy of the image
-    /// otherwise. Kept for the consumers that report it; the runtime reads it nowhere.
+    /// where [`feedback_loop`](Self::feedback_loop) holds. Otherwise a matching read at the
+    /// fragment's pixel can use an input attachment and other reads use a copy of the image.
+    /// Kept for the consumers that report it; the runtime reads it nowhere.
     pub attachment_reads: bool,
-    /// The attachment-read feature holds, with
-    /// [`ATTACHMENT_READ_EXTENSIONS`]: a draw reads an attachment through the attachment feedback
-    /// loop, the feedback layout its image moves to and the colour flag the pipelines of a state
-    /// whose functions can read a texture take. Where it does not hold, a draw reads through a
-    /// copy of the image, and every pass renders through a render pass object.
+    /// The device lists the three of [`ATTACHMENT_READ_EXTENSIONS`] and reports their three
+    /// features (`attachmentFeedbackLoopLayout`, `attachmentFeedbackLoopDynamicState` and
+    /// `dynamicRenderingLocalRead`), which device creation then enables: a draw reads an
+    /// attachment through the attachment feedback loop, the feedback layout its image moves to,
+    /// and sets the loop's enable, which every render pipeline takes as dynamic state, to the
+    /// colour aspect where it reads an attachment through the loop and to none elsewhere; a read
+    /// at its fragments' own pixels after draws Metal orders before it waits on one by-region
+    /// barrier inside the rendering, which local reads allow. Without all three, every pass
+    /// renders through a render pass object and draws can read through input attachments or
+    /// a copy of the image.
     pub feedback_loop: bool,
     /// [`feedback_loop`](Self::feedback_loop) holds and the device lists
     /// [`TILE_IMAGE_EXTENSIONS`], reports `shaderTileImageColorReadAccess` and reports
@@ -1426,41 +1522,52 @@ pub struct Capabilities {
     /// single-plane colour attachment below 4 whose image holds its format, or its alpha in red,
     /// reads it through its tile image, coherent, so a fetching draw neither ends the rendering
     /// nor records a barrier. Where it does not hold, such a read goes through the feedback loop,
-    /// the rendering ended, one barrier recorded and the rendering begun again before each
-    /// fetching draw after an earlier draw of the pass.
+    /// one by-region barrier recorded inside the rendering before each fetching draw after an
+    /// earlier draw of the pass (in a layered or multisampled pass, the rendering ended, one
+    /// barrier recorded and the rendering begun again).
     pub tile_image_color_read: bool,
-    /// [`feedback_loop`](Self::feedback_loop) holds,
-    /// [`tile_image_color_read`](Self::tile_image_color_read) does not, and the device lists
-    /// [`LOCAL_READ_EXTENSIONS`] and reports `dynamicRenderingLocalRead`: a fragment function's
-    /// `[[color(n)]]` read of a colour attachment below 4 whose image takes the input attachment
-    /// usage, in a pass each of whose colour attachments below 4 does, reads it as an input
-    /// attachment inside the dynamic rendering, in the rendering local read layout, ordered after
-    /// earlier draws by one barrier inside the rendering, by region, and a list draw that reads
-    /// one is drawn one primitive at a time with that barrier between them (the README's Render
-    /// encoders). Where it does not hold, such a read goes through the feedback loop, the
-    /// rendering ended, one barrier recorded and the rendering begun again before each fetching
-    /// draw after an earlier draw of the pass.
-    pub local_read: bool,
-    /// [`local_read`](Self::local_read) holds in a multisampled pass too: the device's
-    /// `dynamicRenderingLocalReadMultisampledAttachments` on Vulkan 1.4, or true on a device of
-    /// Vulkan 1.3, whose extension reads every attachment. Where it does not, a multisampled pass
-    /// reads its colours through the feedback loop.
-    pub local_read_multisampled: bool,
+    /// The device lists [`UNIFIED_LAYOUT_EXTENSIONS`] and reports `unifiedImageLayouts`, which
+    /// device creation then enables: every image's home is the general layout, and a pass, blit,
+    /// copy or staging write uses an image in it, with no move out and back (Metal has no image
+    /// layouts; its moves are this runtime's). Where it does not hold, each image's home is its
+    /// use's own layout, and a use in another layout moves the image there and back. On both, a
+    /// read through the attachment feedback loop moves the image to the feedback layout, a
+    /// drawable moves to the present layout, and an image's first use moves it from the undefined
+    /// layout.
+    pub unified_layouts: bool,
+    /// The device lists [`PIPELINE_LIBRARY_EXTENSIONS`], reports `graphicsPipelineLibrary`, and
+    /// answers `graphicsPipelineLibraryFastLinking` and
+    /// `graphicsPipelineLibraryIndependentInterpolationDecoration`, and its driver is not one of
+    /// [`DriverBug::PipelineLibraries`]: device creation enables both extensions and the
+    /// feature, and every render content is made as graphics pipeline libraries, each of its
+    /// `VkPipeline`s a link of them without link-time optimization. Where it is false, each of a
+    /// content's `VkPipeline`s is made whole.
+    pub pipeline_libraries: bool,
+    /// The device lacks the feedback loop, lists [`RASTER_ORDER_EXTENSIONS`] and reports
+    /// `rasterizationOrderColorAttachmentAccess`, which device creation then enables: a fragment
+    /// function's `[[color(n)]]` read in place through an input attachment sees the colour writes
+    /// of earlier primitives of its own draw at its pixel, as Metal orders it. Where it does not
+    /// hold, such a read sees earlier draws alone (`PrecisionNote::UnorderedFetchWithinDraw`).
+    pub raster_order: bool,
+    /// The driver bugs the runtime works around on this device's driver, each a row of its
+    /// driver-bug table that applies to the driver's ID and version; empty on most devices.
+    pub driver_bugs: Vec<DriverBug>,
     /// The features device creation enables: every one the floor requires, each of the optional,
-    /// step-rate, min-LOD, fill-mode, alpha-to-one, one-form, large-point, quad-control,
-    /// pixel-interlock, linear-attachment and fault-report ones the device reports, Bresenham's
-    /// lines where the device lists [`LINE_EXTENSIONS`] and reports them, the attachment-read ones
-    /// where
-    /// [`feedback_loop`](Self::feedback_loop) holds, the border-swizzle ones where the device reports
+    /// step-rate, min-LOD, fill-mode, alpha-to-one, quad-control, pixel-interlock, linear-attachment
+    /// and fault-report ones the device reports, the attachment-read ones where
+    /// [`feedback_loop`](Self::feedback_loop) holds, the colour ordering feature where
+    /// [`raster_order`](Self::raster_order) holds, the border-swizzle ones where the device reports
     /// both, the barycentric one where the device lists its extension and reports it, the
     /// mesh stages' three where the device lists `VK_EXT_mesh_shader` and reports all three,
     /// the tile image's colour read where [`tile_image_color_read`](Self::tile_image_color_read)
-    /// holds, and `dynamicRenderingLocalRead` where [`local_read`](Self::local_read) holds.
+    /// holds, unified image layouts where [`unified_layouts`](Self::unified_layouts) holds, and
+    /// the pipeline-library one where [`pipeline_libraries`](Self::pipeline_libraries) holds.
     pub features: Features,
     /// The device extensions device creation enables: [`DEVICE_EXTENSIONS`], then
     /// [`LINE_EXTENSIONS`] where the device lists it and reports [`BRESENHAM_LINES`], then each of
     /// [`OPTIONAL_EXTENSIONS`] the device lists, then [`ATTACHMENT_READ_EXTENSIONS`] where
-    /// [`feedback_loop`](Self::feedback_loop) holds, then [`BORDER_SWIZZLE_EXTENSIONS`] where the
+    /// [`feedback_loop`](Self::feedback_loop) holds or [`RASTER_ORDER_EXTENSIONS`] where
+    /// [`raster_order`](Self::raster_order) holds, then [`BORDER_SWIZZLE_EXTENSIONS`] where the
     /// device lists them and reports both the border swizzle's features, then
     /// [`BARYCENTRIC_EXTENSIONS`] where the device lists it and reports its feature, then
     /// [`INDIRECT_COMMANDS`] where the device lists both and reports their features
@@ -1468,7 +1575,9 @@ pub struct Capabilities {
     /// lists it and reports its three features (`taskShader`, `meshShader` and
     /// `multiDrawIndirect`), then [`TILE_IMAGE_EXTENSIONS`] where
     /// [`tile_image_color_read`](Self::tile_image_color_read) holds, then
-    /// [`LOCAL_READ_EXTENSIONS`] where [`local_read`](Self::local_read) holds.
+    /// [`UNIFIED_LAYOUT_EXTENSIONS`] where [`unified_layouts`](Self::unified_layouts) holds, then
+    /// [`PIPELINE_LIBRARY_EXTENSIONS`] where [`pipeline_libraries`](Self::pipeline_libraries)
+    /// holds.
     pub extensions: Vec<&'static CStr>,
     /// The first queue family with graphics and compute, whose timestamps the floor checked.
     pub queue_family: u32,
@@ -1504,9 +1613,10 @@ impl std::fmt::Debug for Capabilities {
             .field("texel_offset_operand", &self.texel_offset_operand)
             .field("attachment_reads", &self.attachment_reads)
             .field("feedback_loop", &self.feedback_loop)
-            .field("tile_image_color_read", &self.tile_image_color_read)
-            .field("local_read", &self.local_read)
-            .field("local_read_multisampled", &self.local_read_multisampled)
+            .field("unified_layouts", &self.unified_layouts)
+            .field("pipeline_libraries", &self.pipeline_libraries)
+            .field("raster_order", &self.raster_order)
+            .field("driver_bugs", &self.driver_bugs)
             .field("extensions", &self.extensions)
             .field("queue_family", &self.queue_family)
             .field("indirect_commands", &self.indirect_commands)
@@ -1665,6 +1775,27 @@ impl Promoted {
 /// Reads what [`decide`] needs. A device below Vulkan 1.2 gets its version read alone; a Vulkan
 /// 1.2 device gets its Vulkan 1.3 features read through [`PROMOTED`], so [`decide`] names every
 /// item it lacks besides the version.
+/// [`check`], for the device tests: the answer of the device as one that lists none of `without`
+/// would have it (`DeviceOptions::without`), every decision that reads a listing made without
+/// them.
+///
+/// # Safety
+///
+/// As [`check`].
+#[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+pub(crate) unsafe fn check_without(
+    entry: &ash::Entry,
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    without: &[&CStr],
+) -> Result<Capabilities, BelowFloor> {
+    // SAFETY: the caller's contract.
+    let mut queried = unsafe { query(entry, instance, physical) };
+    (queried.extensions).retain(|name| !without.contains(&name.as_c_str()));
+    decide(&queried)
+}
+
+/// Reads what [`decide`] needs. A device below Vulkan 1.3 gets its version read alone.
 ///
 /// # Safety
 ///
@@ -1692,7 +1823,8 @@ unsafe fn query(
             time_domains: Default::default(),
             generated_commands: crate::dgc::DgcProperties::default(),
             tile_image: vk::PhysicalDeviceShaderTileImagePropertiesEXT::default(),
-            local_read_multisampled: false,
+            pipeline_library: vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default(),
+            driver_bugs: Vec::new(),
         };
         if version < READABLE {
             return queried;
@@ -1710,6 +1842,8 @@ unsafe fn query(
             (queried.extensions.iter()).any(|name| name.as_c_str() == crate::dgc::NAME);
         let tile_image_listed = (queried.extensions.iter())
             .any(|name| name.as_c_str() == ash::ext::shader_tile_image::NAME);
+        let library_listed = (queried.extensions.iter())
+            .any(|name| name.as_c_str() == ash::ext::graphics_pipeline_library::NAME);
         let mut properties =
             vk::PhysicalDeviceProperties2::default().push_next(&mut queried.vulkan12);
         if generated_listed {
@@ -1718,18 +1852,17 @@ unsafe fn query(
         if tile_image_listed {
             properties = properties.push_next(&mut queried.tile_image);
         }
-        let mut vulkan14 = Vulkan14Properties::default();
-        let vulkan14_read = version >= vk::make_api_version(0, 1, 4, 0);
-        if vulkan14_read {
-            properties = properties.push_next(&mut vulkan14);
+        if library_listed {
+            properties = properties.push_next(&mut queried.pipeline_library);
         }
         instance.get_physical_device_properties2(physical, &mut properties);
-        queried.limits = properties.properties.limits;
+        let read = properties.properties;
+        queried.limits = read.limits;
         queried.vulkan12.p_next = std::ptr::null_mut();
+        queried.driver_bugs = crate::driver_bugs::applying(&read, &queried.vulkan12);
         queried.generated_commands.p_next = std::ptr::null_mut();
         queried.tile_image.p_next = std::ptr::null_mut();
-        queried.local_read_multisampled = !vulkan14_read
-            || vulkan14.dynamic_rendering_local_read_multisampled_attachments == vk::TRUE;
+        queried.pipeline_library.p_next = std::ptr::null_mut();
         // An extension's feature structure may be read only from a device that lists the
         // extension; on another, its features stay false.
         let listed = |extension: &CStr| {
@@ -1747,8 +1880,12 @@ unsafe fn query(
         let robustness2_listed = listed(ash::ext::robustness2::NAME);
         let portability_listed = listed(ash::khr::portability_subset::NAME);
         let feedback_loop_listed = listed(ash::ext::attachment_feedback_loop_layout::NAME);
+        let feedback_loop_dynamic_listed =
+            listed(ash::ext::attachment_feedback_loop_dynamic_state::NAME);
+        let local_read_listed = listed(ash::khr::dynamic_rendering_local_read::NAME);
         let divisor_listed = listed(ash::khr::vertex_attribute_divisor::NAME)
             || listed(ash::ext::vertex_attribute_divisor::NAME);
+        let raster_order_listed = listed(ash::ext::rasterization_order_attachment_access::NAME);
         let border_swizzle_listed = listed(ash::ext::border_color_swizzle::NAME);
         let linear_attachment_listed = listed(ash::nv::linear_color_attachment::NAME);
         let fault_listed = listed(ash::ext::device_fault::NAME);
@@ -1759,7 +1896,7 @@ unsafe fn query(
         let extended_dynamic_state_listed = listed(ash::ext::extended_dynamic_state::NAME);
         let extended_dynamic_state2_listed = listed(ash::ext::extended_dynamic_state2::NAME);
         let mesh_listed = listed(ash::ext::mesh_shader::NAME);
-        let local_read_listed = listed(ash::khr::dynamic_rendering_local_read::NAME);
+        let unified_layouts_listed = UNIFIED_LAYOUT_EXTENSIONS.iter().all(|&name| listed(name));
 
         let Features {
             core,
@@ -1774,7 +1911,10 @@ unsafe fn query(
             robustness2,
             portability,
             feedback_loop,
+            feedback_loop_dynamic,
+            local_read,
             divisor,
+            raster_order,
             border_swizzle,
             linear_attachment,
             fault,
@@ -1787,7 +1927,8 @@ unsafe fn query(
             extended_dynamic_state2,
             mesh,
             tile_image,
-            local_read,
+            unified_layouts,
+            graphics_pipeline_library,
         } = &mut queried.features;
         let mut promoted = Promoted::default();
         let mut features = vk::PhysicalDeviceFeatures2::default()
@@ -1860,8 +2001,17 @@ unsafe fn query(
         if feedback_loop_listed {
             features = features.push_next(&mut *feedback_loop);
         }
+        if feedback_loop_dynamic_listed {
+            features = features.push_next(&mut *feedback_loop_dynamic);
+        }
+        if local_read_listed {
+            features = features.push_next(&mut *local_read);
+        }
         if divisor_listed {
             features = features.push_next(&mut *divisor);
+        }
+        if raster_order_listed {
+            features = features.push_next(&mut *raster_order);
         }
         if border_swizzle_listed {
             features = features.push_next(&mut *border_swizzle);
@@ -1899,8 +2049,11 @@ unsafe fn query(
         if tile_image_listed {
             features = features.push_next(&mut *tile_image);
         }
-        if local_read_listed {
-            features = features.push_next(&mut *local_read);
+        if unified_layouts_listed {
+            features = features.push_next(&mut *unified_layouts);
+        }
+        if library_listed {
+            features = features.push_next(&mut *graphics_pipeline_library);
         }
         instance.get_physical_device_features2(physical, &mut features);
         *core = features.features;
@@ -1918,7 +2071,10 @@ unsafe fn query(
         robustness2.p_next = std::ptr::null_mut();
         portability.p_next = std::ptr::null_mut();
         feedback_loop.p_next = std::ptr::null_mut();
+        feedback_loop_dynamic.p_next = std::ptr::null_mut();
+        local_read.p_next = std::ptr::null_mut();
         divisor.p_next = std::ptr::null_mut();
+        raster_order.p_next = std::ptr::null_mut();
         border_swizzle.p_next = std::ptr::null_mut();
         linear_attachment.p_next = std::ptr::null_mut();
         fault.p_next = std::ptr::null_mut();
@@ -1931,7 +2087,8 @@ unsafe fn query(
         extended_dynamic_state2.p_next = std::ptr::null_mut();
         mesh.p_next = std::ptr::null_mut();
         tile_image.p_next = std::ptr::null_mut();
-        local_read.p_next = std::ptr::null_mut();
+        unified_layouts.p_next = std::ptr::null_mut();
+        graphics_pipeline_library.p_next = std::ptr::null_mut();
 
         queried.families = instance.get_physical_device_queue_family_properties(physical);
         queried.memory = instance.get_physical_device_memory_properties(physical);
@@ -1990,7 +2147,11 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
         .zip(dynamic_states)
         .filter(|(&extension, _)| below && device_lists(extension))
         .map(|(_, feature)| feature);
-    for feature in REQUIRED.iter().chain(portability).chain(listed_dynamic_states) {
+    for feature in REQUIRED
+        .iter()
+        .chain(portability)
+        .chain(listed_dynamic_states)
+    {
         if *(feature.field)(&mut reported) == vk::TRUE {
             *(feature.field)(&mut features) = vk::TRUE;
         } else {
@@ -2077,13 +2238,18 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
             *(feature.field)(&mut features) = vk::TRUE;
         }
     }
-    // A device that reads colours through tile images, coherent, takes no second in-place form.
-    let local_read = feedback_loop
-        && !tile_image_color_read
-        && LOCAL_READ_EXTENSIONS.iter().all(|&name| listed(name))
-        && (LOCAL_READS.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
-    if local_read {
-        for feature in LOCAL_READS {
+    let unified_layouts = UNIFIED_LAYOUT_EXTENSIONS.iter().all(|&name| listed(name))
+        && (UNIFIED_LAYOUTS.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
+    if unified_layouts {
+        for feature in UNIFIED_LAYOUTS {
+            *(feature.field)(&mut features) = vk::TRUE;
+        }
+    }
+    let raster_order = !feedback_loop
+        && RASTER_ORDER_EXTENSIONS.iter().all(|&name| listed(name))
+        && (RASTER_ORDER.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
+    if raster_order {
+        for feature in RASTER_ORDER {
             *(feature.field)(&mut features) = vk::TRUE;
         }
     }
@@ -2131,6 +2297,17 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
             *(feature.field)(&mut features) = vk::TRUE;
         }
     }
+    let library = &device.pipeline_library;
+    let pipeline_libraries = PIPELINE_LIBRARY_EXTENSIONS.iter().all(|&name| listed(name))
+        && (PIPELINE_LIBRARIES.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE)
+        && library.graphics_pipeline_library_fast_linking == vk::TRUE
+        && library.graphics_pipeline_library_independent_interpolation_decoration == vk::TRUE
+        && !device.driver_bugs.contains(&DriverBug::PipelineLibraries);
+    if pipeline_libraries {
+        for feature in PIPELINE_LIBRARIES {
+            *(feature.field)(&mut features) = vk::TRUE;
+        }
+    }
     Ok(Capabilities {
         float16: features.vulkan12.shader_float16 == vk::TRUE,
         storage_read_without_format: features.core.shader_storage_image_read_without_format
@@ -2148,8 +2325,10 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
         attachment_reads,
         feedback_loop,
         tile_image_color_read,
-        local_read,
-        local_read_multisampled: local_read && device.local_read_multisampled,
+        unified_layouts,
+        pipeline_libraries,
+        raster_order,
+        driver_bugs: device.driver_bugs.clone(),
         features,
         extensions: DEVICE_EXTENSIONS
             .iter()
@@ -2162,6 +2341,7 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
                     .filter(|&&extension| listed(extension)),
             )
             .chain(ATTACHMENT_READ_EXTENSIONS.iter().filter(|_| feedback_loop))
+            .chain(RASTER_ORDER_EXTENSIONS.iter().filter(|_| raster_order))
             .chain(BORDER_SWIZZLE_EXTENSIONS.iter().filter(|_| border_swizzle))
             .chain(BARYCENTRIC_EXTENSIONS.iter().filter(|_| barycentric))
             .chain(
@@ -2175,7 +2355,12 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
                     .iter()
                     .filter(|_| tile_image_color_read),
             )
-            .chain(LOCAL_READ_EXTENSIONS.iter().filter(|_| local_read))
+            .chain(UNIFIED_LAYOUT_EXTENSIONS.iter().filter(|_| unified_layouts))
+            .chain(
+                PIPELINE_LIBRARY_EXTENSIONS
+                    .iter()
+                    .filter(|_| pipeline_libraries),
+            )
             .copied()
             .chain(
                 CALIBRATED_TIMESTAMP_EXTENSIONS
@@ -2193,41 +2378,6 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
         indirect_commands,
         constant_views: kernel_buffers_fit(device, 2 * KERNEL_BUFFER_BINDINGS),
     })
-}
-
-/// For the device tests: `capabilities` as a device without local reads would answer
-/// (`without_local_read`), or without the attachment feedback loop and the forms that take it
-/// (`without_loop`): those forms' extensions and features not enabled.
-#[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-pub(crate) fn viewed(
-    mut capabilities: Capabilities,
-    without_local_read: bool,
-    without_loop: bool,
-) -> Capabilities {
-    let mut off = |extensions: &[&CStr], features: &[Feature]| {
-        capabilities
-            .extensions
-            .retain(|name| !extensions.contains(name));
-        for feature in features {
-            *(feature.field)(&mut capabilities.features) = vk::FALSE;
-        }
-    };
-    if without_local_read || without_loop {
-        off(LOCAL_READ_EXTENSIONS, LOCAL_READS);
-        (
-            capabilities.local_read,
-            capabilities.local_read_multisampled,
-        ) = (false, false);
-    }
-    if without_loop {
-        off(TILE_IMAGE_EXTENSIONS, TILE_IMAGE);
-        off(ATTACHMENT_READ_EXTENSIONS, ATTACHMENT_READS);
-        (
-            capabilities.tile_image_color_read,
-            capabilities.feedback_loop,
-        ) = (false, false);
-    }
-    capabilities
 }
 
 /// The indirect commands' limits ([`INDIRECT_COMMANDS`]), their features set in `features`, where
