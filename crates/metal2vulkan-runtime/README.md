@@ -1126,8 +1126,17 @@ integrated or CPU device (`Device::has_unified_memory`, Vulkan's device type), w
 image query for host memory's handle (`VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT`, of
 the linear tiling, format, usage and flags) answers it importable, compatible and not dedicated-only
 at the texture's extent, and the image meets the layout, alignment and feature tests of any texture
-over a buffer in place. Its image is the device's linear image made for that handle, bound in the
-import's memory at the texture's place, in the import's memory type. Vulkan's rule for such an image
+over a buffer in place. Where the device makes no such `LINEAR` image for host memory's handle and
+the texture's linear usage excludes `COLOR_ATTACHMENT` and `STORAGE` (keeping rendered and
+shader-written surfaces in optimal device-local memory), the runtime falls back to an explicit
+`DRM_FORMAT_MOD_LINEAR` image (`VK_EXT_image_drm_format_modifier`, plane offset 0 and the texture's
+`bytes_per_row`) when the modifier query lists `DRM_FORMAT_MOD_LINEAR` with one plane and the
+required features and the external image query answers `HOST_ALLOCATION_EXT` importable, compatible
+and not dedicated-only. Either way, its image
+is bound directly in the import's memory at the texture's place, in the import's memory type,
+provided the image's memory size fits within both the imported block and the logical buffer's
+remaining bytes (`buffer.length() - offset`) so the restore never touches bytes past the buffer.
+Vulkan's rule for such an image
 is two sentences: an image bound in imported memory names the import's handle type when it is made
 (`VUID-vkBindImageMemory-memory-02989`), and an image made with a handle type starts in the
 undefined layout (`VUID-VkImageCreateInfo-pNext-01443`). A move out of the undefined layout may
