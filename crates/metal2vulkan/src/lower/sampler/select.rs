@@ -1289,7 +1289,7 @@ fn select_extended(
                 s.linear = true;
                 if gather.is_none() {
                     s.fetch_levels = true;
-                    s.min_level |= form.blends_levels();
+                    s.min_level |= form.blends_levels() && !form.linear_padded_plane();
                     level = Level::Word {
                         sampler: n,
                         at: at_level,

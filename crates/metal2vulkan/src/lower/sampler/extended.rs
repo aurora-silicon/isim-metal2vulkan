@@ -56,7 +56,8 @@
 //! states a mip filter). A constexpr sampler's clamp bounds are its `half`s; a runtime sampler's
 //! are its `f32`s, which its word states for a nearest mip filter (the levels a nearest mip filter
 //! reads at them) and its slot's `SamplerMinLevel` specialization for a linear one (the minimum on
-//! the grid); a linear one's maximum is not read (the runtime sampler's open gap above). A linear
+//! the grid). Single-level linear padded planes only need the word's whole-level minimum.
+//! A linear mip filter's maximum is not read (the runtime sampler's open gap above). A linear
 //! mip filter is built for the `BGR10_XR` and `BGRA10_XR` forms, the padded forms and their twins
 //! (`ExtendedRange::blends_levels`, below); a bfloat form's is its nearest one, as Metal's; a
 //! two-plane form's and `RGB10A2Unorm_sRGB`'s (not measured) are refused through a constexpr
@@ -897,13 +898,18 @@ fn levels(
             }
             // A linear one's: its clamp's minimum on Metal's grid, in sixty-fourths; its maximum
             // is not read (the module docs' open gap).
-            let Some(min) = cx.decl.families.sampler.min_levels.get(&sampler).copied() else {
-                return Err(cx.fail(format!("sampler slot {sampler} has no minimum level")));
+            let min = if r.form.linear_padded_plane() {
+                // Identity slots supply the sampler word, with a whole-level minimum.
+                super::emit::word_min_level(fb, word)?
+            } else {
+                let Some(min) = cx.decl.families.sampler.min_levels.get(&sampler).copied() else {
+                    return Err(cx.fail(format!("sampler slot {sampler} has no minimum level")));
+                };
+                let min = fb.convert(ConvOp::ConvertUToF, min, t.f32_)?;
+                let step = scalar(fb, t.f32_, u64::from((1f32 / 64.0).to_bits()))?;
+                let step = value(fb, step)?;
+                fb.binary_no_contraction(BinOp::FMul, min, step)?
             };
-            let min = fb.convert(ConvOp::ConvertUToF, min, t.f32_)?;
-            let step = scalar(fb, t.f32_, u64::from((1f32 / 64.0).to_bits()))?;
-            let step = value(fb, step)?;
-            let min = fb.binary_no_contraction(BinOp::FMul, min, step)?;
             let (l0, l1, w) = pair(fb, (min, None))?;
             let mip = scalar(fb, t.u32_, u64::from(SamplerWord::MIP_FILTER))?;
             let mip = value(fb, mip)?;

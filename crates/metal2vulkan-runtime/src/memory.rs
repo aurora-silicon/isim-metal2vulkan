@@ -19,7 +19,7 @@ use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
 use std::panic::{self, AssertUnwindSafe};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -742,6 +742,8 @@ pub(crate) struct Block {
     /// Of a Shared block whose host writes the consumer announces
     /// ([`crate::Block::announce_host_writes`]): set once, from then on.
     pub(crate) announced: AtomicBool,
+    /// Live indexed textures and views in this heap block, by padded plane format.
+    pub(crate) padded_planes: [AtomicUsize; 2],
 }
 
 impl Block {
@@ -759,6 +761,7 @@ impl Block {
             #[cfg(unix)]
             dma_buf: None,
             announced: AtomicBool::new(false),
+            padded_planes: Default::default(),
         }
     }
 
@@ -794,6 +797,7 @@ impl Block {
             #[cfg(unix)]
             dma_buf: None,
             announced: AtomicBool::new(false),
+            padded_planes: Default::default(),
         }
     }
 
@@ -820,6 +824,7 @@ impl Block {
             #[cfg(unix)]
             dma_buf: None,
             announced: AtomicBool::new(false),
+            padded_planes: Default::default(),
         }
     }
 }
@@ -4193,6 +4198,7 @@ pub(crate) fn sparse_block(
         #[cfg(unix)]
         dma_buf: None,
         announced: AtomicBool::new(false),
+        padded_planes: Default::default(),
     }
 }
 

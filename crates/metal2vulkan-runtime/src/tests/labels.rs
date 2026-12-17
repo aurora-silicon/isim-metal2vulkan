@@ -452,6 +452,8 @@ labels! {
     ExportSubmits = "export_submits",
     ExportedOvers = "exported_overs",
     ExtendedRangeArgumentBuffer = "extended_range_argument_buffer",
+    PaddedPhotoPlanes = "padded_photo_planes",
+    PaddedPhotoHeap = "padded_photo_heap",
     ExtendedRangeKernels = "extended_range_kernels",
     ExtendedRangeSrgbTwins = "extended_range_srgb_twins",
     ExtendedRangeTargets = "extended_range_targets",

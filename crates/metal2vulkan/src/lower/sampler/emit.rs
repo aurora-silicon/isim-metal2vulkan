@@ -1840,7 +1840,7 @@ fn query_level(
 /// clamp between whole levels this is not the clamp Metal was measured to answer
 /// (`metal::sampler::query_min_level`); MSL leaves the query undefined outside a fragment function
 /// (MSL 6.13).
-fn word_min_level(fb: &mut FunctionBuilder<'_>, word: SValue) -> BResult<SValue> {
+pub(super) fn word_min_level(fb: &mut FunctionBuilder<'_>, word: SValue) -> BResult<SValue> {
     let u32_const = |fb: &mut FunctionBuilder<'_>, v: u32| -> BResult<SValue> {
         let c = fb.u32_const(v)?;
         fb.module().const_value(c)

@@ -26,7 +26,7 @@ use crate::pipeline::{
 use crate::record::Reach;
 use crate::ring::{CHUNK, Placed};
 use crate::sampler::SamplerState;
-use crate::texture::{Region, StorageGap, Texture, TextureObject};
+use crate::texture::{DeclaredHeaps, Region, StorageGap, Texture, TextureObject};
 use ash::vk;
 use metal2vulkan::metal::TextureUsage;
 use metal2vulkan::metal::format::{BICUBIC_TEXELS_UNBOUND, integer_channels_word};
@@ -306,6 +306,7 @@ pub struct ComputeCommandEncoder {
     imageblock: [u32; 2],
     /// `use_resource` declarations.
     declared: Vec<Declared>,
+    heaps: DeclaredHeaps,
     /// A `use_resource` declaration writes a Shared buffer.
     declared_shared_write: bool,
     /// What the first texture a `use_resource` declaration writes lacks for it: no storage
@@ -560,6 +561,7 @@ impl CommandBuffer {
             threadgroup_lengths: Vec::new(),
             imageblock: [1, 1],
             declared: Vec::new(),
+            heaps: DeclaredHeaps::default(),
             declared_shared_write: false,
             declared_unstored_write: None,
             last: None,
@@ -1045,6 +1047,10 @@ impl ComputeCommandEncoder {
                 if !texture.is_of(building.device.core()) {
                     return Err(Error::Refused(Refusal::OtherDevice));
                 }
+                // An indirect read has no slot at which to specialize the shader.
+                if texture.sampled_codes().is_some() {
+                    return Err(texture.conversion_gap());
+                }
                 // A texture of `Memoryless` storage: plain Metal fails the command buffer.
                 if texture.memoryless() {
                     building.invalid_resource();
@@ -1126,6 +1132,7 @@ impl ComputeCommandEncoder {
         if !unmoved.is_empty() {
             building.places(unmoved.iter().map(|place| (Some(place), Access::Read)))?;
         }
+        self.heaps.insert(block);
         Ok(())
     }
 
@@ -1315,6 +1322,9 @@ impl ComputeCommandEncoder {
         // one lives on the device, and so for a texture held in two planes: a change of either
         // decides the content again.
         let float_handles = inner.whole.interface.handle_float_images;
+        if float_handles {
+            self.heaps.check_float_handles()?;
+        }
         let handles = float_handles && self.core.counters.live(Gauge::ChromaTextures) > 0;
         let plane_handles = float_handles && self.core.counters.live(Gauge::TwoPlaneTextures) > 0;
         if (handles, plane_handles) != (self.facts.chroma.handles, self.facts.chroma.plane_handles)
@@ -1390,14 +1400,24 @@ impl ComputeCommandEncoder {
                     Some(Some(texture)) if stored => match texture.alias() {
                         Some(alias) => {
                             aliases.push((slot, alias.form));
-                            first =
-                                first.or(texture.storage_gap(true, false).map(|gap| (slot, gap)));
+                            first = first.or_else(|| {
+                                texture
+                                    .storage_gap(true, false)
+                                    .map(|gap| element(slot, gap))
+                            });
                             None
                         }
                         None => {
                             texture.storage_gap(formatless && access.writes(), formatless && read)
                         }
                     },
+                    Some(Some(texture)) => {
+                        if let Some(codes) = texture.sampled_codes() {
+                            aliases.push((slot, codes));
+                            first.get_or_insert_with(|| texture.conversion_gap());
+                        }
+                        None
+                    }
                     _ => None,
                 };
                 if let Some(gap) = unstored {
@@ -1434,7 +1454,7 @@ impl ComputeCommandEncoder {
                 (None, 0, false) => None,
                 (first, words, _) => {
                     let aliases = Aliases {
-                        slots: [first.map_or(Vec::new(), |_| aliases), Vec::new()],
+                        slots: [first.as_ref().map_or(Vec::new(), |_| aliases), Vec::new()],
                     };
                     match state.variant(aliases, words, chroma) {
                         Some(variant) => {
@@ -1460,7 +1480,7 @@ impl ComputeCommandEncoder {
                                 }));
                             }
                             match first {
-                                Some((slot, gap)) => return Err(element(slot, gap)),
+                                Some(error) => return Err(error),
                                 None => None,
                             }
                         }
