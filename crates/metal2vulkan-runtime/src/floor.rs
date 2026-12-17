@@ -31,7 +31,7 @@ pub const OPTIONAL_INSTANCE_EXTENSIONS: &[&CStr] = &[ash::khr::portability_enume
 pub const DEVICE_EXTENSIONS: &[&CStr] = &[ash::ext::robustness2::NAME];
 
 /// The line rasterization extension, which device creation enables where the device lists it and
-/// reports [`BRESENHAM_LINES`]: a line is then drawn by Bresenham's rule, Metal's
+/// reports `BRESENHAM_LINES`: a line is then drawn by Bresenham's rule, Metal's
 /// (`VK_LINE_RASTERIZATION_MODE_BRESENHAM_EXT`). On a device without it every line is drawn by the
 /// device's default rule, as a state under alpha to coverage or alpha to one draws its lines on
 /// every device, and a draw of lines records the same precision note either way
@@ -1564,7 +1564,7 @@ pub struct Capabilities {
     /// the pipeline-library one where [`pipeline_libraries`](Self::pipeline_libraries) holds.
     pub features: Features,
     /// The device extensions device creation enables: [`DEVICE_EXTENSIONS`], then
-    /// [`LINE_EXTENSIONS`] where the device lists it and reports [`BRESENHAM_LINES`], then each of
+    /// [`LINE_EXTENSIONS`] where the device lists it and reports `BRESENHAM_LINES`, then each of
     /// [`OPTIONAL_EXTENSIONS`] the device lists, then [`ATTACHMENT_READ_EXTENSIONS`] where
     /// [`feedback_loop`](Self::feedback_loop) holds or [`RASTER_ORDER_EXTENSIONS`] where
     /// [`raster_order`](Self::raster_order) holds, then [`BORDER_SWIZZLE_EXTENSIONS`] where the
@@ -1685,7 +1685,7 @@ pub const PROMOTED: &[&CStr] = &[
 /// No Metal counterpart: the extensions of the dynamic states Vulkan 1.3 made core, which every
 /// render pipeline of the runtime takes (`render.rs`'s dynamic states) and a Vulkan 1.2 device
 /// offers only through them: the floor asks a Vulkan 1.2 device for each, listed and reporting
-/// its feature ([`EXTENDED_DYNAMIC_STATE`], [`EXTENDED_DYNAMIC_STATE2`]), and device creation
+/// its feature (`EXTENDED_DYNAMIC_STATE`, `EXTENDED_DYNAMIC_STATE2`), and device creation
 /// enables them, so the states' commands load by the extensions' names (`crate::vk12`). A Vulkan
 /// 1.3 device has them in its core, with no feature.
 pub const PROMOTED_DYNAMIC_STATES: &[&CStr] = &[
