@@ -487,7 +487,8 @@ pub struct RenderPassDescriptor {
     pub sample_positions: Vec<crate::SamplePosition>,
     /// No Metal counterpart: optional Vulkan `renderArea` hint (`[x, y, width, height]`) when the
     /// caller knows every draw in the pass is clipped within this rectangle. Applied only when
-    /// load/store semantics preserve pixels outside the rectangle (every color attachment loads,
+    /// load/store semantics preserve pixels outside the rectangle (every color loads or is
+    /// memoryless scratch discarded at the end of single-sample dynamic rendering,
     /// any depth/stencil attachment loads or has `StoreAction::DontCare`, no resolves, no YCbCr or
     /// stand-in copies). `None` renders the full pass reach.
     pub render_area_hint: Option<[u32; 4]>,
@@ -1366,6 +1367,23 @@ impl Pass {
         mask
     }
 
+    // A scratch clear may be clipped only if it will actually be discarded.
+    // On an interruption, late store or inline fallback, the clear must cover
+    // the full attachment so that resumed draws can read it anywhere.
+    pub(crate) fn dynamic_area(&self, discard: DiscardMask) -> vk::Rect2D {
+        if self.discard.colors & !discard.colors != 0 {
+            vk::Rect2D {
+                offset: vk::Offset2D::default(),
+                extent: vk::Extent2D {
+                    width: self.reach[0],
+                    height: self.reach[1],
+                },
+            }
+        } else {
+            self.render_area
+        }
+    }
+
     unsafe fn begin_dynamic(
         &self,
         device: &ash::Device,
@@ -1404,7 +1422,7 @@ impl Pass {
             }
         });
         let area = align_render_area(
-            self.render_area,
+            self.dynamic_area(discard),
             vk::Extent2D {
                 width: REACH,
                 height: REACH,
@@ -1935,15 +1953,31 @@ impl Pass {
                 height: pass.reach[1],
             },
         };
+        pass.discard = discardable(&pass, d);
         if let Some([hx, hy, hw, hh]) = d.render_area_hint {
             let mut has_target = false;
             let mut safe = !pass.resolving;
             if safe {
-                for t in pass.colors.iter().flatten().chain(pass.planes.iter()) {
+                // Only dynamic rendering can recheck the selected store ops
+                // below. A nonempty discard mask already excludes extra planes,
+                // layered targets, copies and visibility queries.
+                let scratch = core.feedback_loop
+                    && pass.samples == vk::SampleCountFlags::TYPE_1
+                    && pass.depth.is_none()
+                    && pass.stencil.is_none();
+                for (i, t) in pass
+                    .colors
+                    .iter()
+                    .map(Option::as_ref)
+                    .chain(pass.planes.iter().map(Some))
+                    .enumerate()
+                {
+                    let Some(t) = t else { continue };
                     has_target = true;
                     if t.ycbcr.is_some()
                         || t.stand_in.is_some()
-                        || t.load != vk::AttachmentLoadOp::LOAD
+                        || (t.load != vk::AttachmentLoadOp::LOAD
+                            && !(scratch && pass.discard.color(i)))
                     {
                         safe = false;
                         break;
@@ -2000,7 +2034,6 @@ impl Pass {
             pass.depth.is_some(),
         )?;
         pass.input_layouts(core.feedback_loop);
-        pass.discard = discardable(&pass, d);
         Ok(pass)
     }
 
