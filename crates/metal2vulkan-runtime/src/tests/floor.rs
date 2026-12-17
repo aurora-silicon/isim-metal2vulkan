@@ -13,8 +13,8 @@ use crate::floor::{
     INSTANCE_EXTENSIONS, LARGE_POINTS, LINEAR_ATTACHMENTS, LINE_EXTENSIONS, MAINTENANCE4,
     MEMORY_FLAG_NAMES, MIN_LOD_CLAMPS, ONE_FORM, OPTIONAL, OPTIONAL_EXTENSIONS,
     OPTIONAL_INSTANCE_EXTENSIONS, PIPELINE_ROBUSTNESS, PIXEL_INTERLOCK, PORTABILITY,
-    PORTABILITY_STATED, PRIVATE_MEMORY, PROMOTED, QUAD_CONTROL, REQUIRED, RING_MEMORY,
-    SHARED_MEMORY, STEP_RATES, TILE_IMAGE_EXTENSIONS, TIMESTAMP_BITS, TIME_DOMAINS,
+    PORTABILITY_STATED, PRIVATE_MEMORY, PROMOTED, PROMOTED_DYNAMIC_STATES, QUAD_CONTROL, REQUIRED,
+    RING_MEMORY, SHARED_MEMORY, STEP_RATES, TILE_IMAGE_EXTENSIONS, TIMESTAMP_BITS, TIME_DOMAINS,
     UNIFIED_LAYOUTS, UNIFIED_LAYOUT_EXTENSIONS, VERSION,
 };
 use ash::vk;
@@ -1322,6 +1322,19 @@ fn a_vulkan_1_2_device_is_named_by_everything_it_lacks_never_by_its_version() {
     device
         .extensions
         .extend(PROMOTED.iter().map(|&name| name.to_owned()));
+    // The dynamic states Vulkan 1.3 made core, which a Vulkan 1.2 device takes through their
+    // extensions (`PROMOTED_DYNAMIC_STATES`), each listed with its feature.
+    for &name in PROMOTED_DYNAMIC_STATES {
+        if !device
+            .extensions
+            .iter()
+            .any(|listed| listed.as_c_str() == name)
+        {
+            device.extensions.push(name.to_owned());
+        }
+    }
+    (device.features.extended_dynamic_state).extended_dynamic_state = vk::TRUE;
+    (device.features.extended_dynamic_state2).extended_dynamic_state2 = vk::TRUE;
     let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
     for &name in PROMOTED {
         assert!(
@@ -2375,6 +2388,11 @@ fn the_readme_states_the_floor() {
             PROMOTED
                 .iter()
                 .map(|name| (name, "device of Vulkan 1.2, where listed")),
+        )
+        .chain(
+            PROMOTED_DYNAMIC_STATES[1..]
+                .iter()
+                .map(|name| (name, "device of Vulkan 1.2, required with its feature")),
         )
         .chain(
             LINE_EXTENSIONS
