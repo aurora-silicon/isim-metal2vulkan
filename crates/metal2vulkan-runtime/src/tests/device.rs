@@ -679,6 +679,12 @@ fn every_device_of_the_cfgs_kind_enables_the_consumers_extensions_it_offers() {
         let device =
             Device::new(physical, options).unwrap_or_else(|error| panic!("{name}: {error}"));
         let mut expected: Vec<&CStr> = floor::DEVICE_EXTENSIONS.to_vec();
+        // The line rasterization extension, where the device lists it with Bresenham's lines.
+        let bresenham = (device.core().translator.profile().enabled().features)
+            .contains(&metal2vulkan::device::VkFeature::BresenhamLines);
+        if bresenham {
+            expected.extend(floor::LINE_EXTENSIONS);
+        }
         expected.extend(
             floor::OPTIONAL_EXTENSIONS
                 .iter()
