@@ -150,6 +150,7 @@ pub struct FragmentPass<'a> {
     pub(crate) raster_sample_count: u32,
     pub(crate) rasterization_enabled: bool,
     pub(crate) alpha_to_coverage: bool,
+    pub(crate) alpha_to_one: bool,
     pub(crate) max_call_stack_depth: u32,
     /// The pipeline's `textureWriteRoundingMode`.
     pub(crate) texture_write_rounding_mode: crate::metal::TextureWriteRoundingMode,
@@ -175,6 +176,7 @@ impl<'a> From<&'a RenderPipelineDescriptor> for FragmentPass<'a> {
             raster_sample_count: d.raster_sample_count,
             rasterization_enabled: d.rasterization_enabled,
             alpha_to_coverage: d.alpha_to_coverage,
+            alpha_to_one: d.alpha_to_one,
             max_call_stack_depth: d.max_fragment_call_stack_depth,
             texture_write_rounding_mode: d.texture_write_rounding_mode,
             sample_mask: None,
@@ -195,6 +197,7 @@ impl<'a> From<&'a MeshPipelineDescriptor> for FragmentPass<'a> {
             raster_sample_count: d.raster_sample_count,
             rasterization_enabled: d.rasterization_enabled,
             alpha_to_coverage: d.alpha_to_coverage,
+            alpha_to_one: d.alpha_to_one,
             max_call_stack_depth: 1,
             texture_write_rounding_mode: d.texture_write_rounding_mode,
             sample_mask: None,
@@ -2481,10 +2484,15 @@ pub(crate) fn fragment_inputs(
     out.max_call_stack_depth = call_stack_input(d.max_call_stack_depth);
     // Every attachment's, whether the function writes it or not: the map needs no decode, and the
     // function records the entries of those it writes.
+    let modes = (
+        d.alpha_to_coverage,
+        d.alpha_to_one,
+        d.texture_write_rounding_mode,
+    );
     out.color_writes = crate::pipeline::color_writes::color_writes(
         0..d.color_attachments.len() as u32,
         d.color_attachments,
-        (d.alpha_to_coverage, d.texture_write_rounding_mode),
+        modes,
         p,
     );
     out.extended_range_colors = crate::pipeline::color_writes::extended_range_colors(
@@ -3174,11 +3182,15 @@ fn lower_bounded<K>(
         unbound,
     );
     let mut requirements = module.requirements.clone();
-    if interface
-        .io
-        .color_writes
-        .values()
-        .any(|rules| rules[0] == Some(crate::pipeline::lower_inputs::ChannelWrite::OrderedAdd))
+    if !plan.families.fragment.tile_image_inputs
+        && plan.families.fragment.in_place_colors.keys().any(|c| {
+            interface.io.float_colors.contains_key(c)
+                && interface
+                    .io
+                    .color_writes
+                    .get(c)
+                    .is_some_and(|rs| rs.iter().flatten().any(|r| r.is_float_blend()))
+        })
     {
         requirements
             .features
