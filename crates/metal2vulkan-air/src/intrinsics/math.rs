@@ -70,7 +70,8 @@ pub(super) const OPENCL_STEMS: &[&str] = &[
 ];
 
 /// The types of OpenCL C's `mad` that Apple's OpenCL compiler is measured to spell, as
-/// `air.mad.<type>`: `float`, `float4` and `half` (module doc). Any other type stays undecoded.
+/// `air.mad.<type>`: `float`, `float4` and `half` (module doc). The iOS GL generator
+/// also emits a three-lane half multiply-add for RGB colour conversion.
 pub(super) const MAD_TYPES: &[NumTy] = &[
     NumTy::scalar(Elem::F32),
     NumTy {
@@ -78,6 +79,10 @@ pub(super) const MAD_TYPES: &[NumTy] = &[
         lanes: 4,
     },
     NumTy::scalar(Elem::F16),
+    NumTy {
+        elem: Elem::F16,
+        lanes: 3,
+    },
 ];
 
 /// A math function. Integer functions whose result depends on signedness carry the [`Sign`] the

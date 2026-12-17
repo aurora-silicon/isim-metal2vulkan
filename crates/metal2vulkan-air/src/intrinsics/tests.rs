@@ -1368,6 +1368,7 @@ fn opencl_mad_decodes_in_its_measured_types_alone() {
         ("air.mad.f32", Elem::F32, 1),
         ("air.mad.v4f32", Elem::F32, 4),
         ("air.mad.f16", Elem::F16, 1),
+        ("air.mad.v3f16", Elem::F16, 3),
     ] {
         let AirIntrinsic::Math(m) = air(name) else {
             panic!("{name}");
