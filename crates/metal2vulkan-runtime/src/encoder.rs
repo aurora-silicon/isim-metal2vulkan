@@ -1698,6 +1698,15 @@ impl ComputeCommandEncoder {
                     }
                 }
             }
+            if !building.shadow_clean_empty() {
+                for &(slot, access) in &interface.textures {
+                    if let (true, Some(Some(texture))) =
+                        (access.writes(), self.textures.get(slot as usize))
+                    {
+                        building.shadow_invalidate_image(texture.hazard_id());
+                    }
+                }
+            }
             let wrote = building.dispatch_hazards(self.serial, interface, &accesses)?;
             let written = accesses.overs(interface, true, true);
             building.overs_after(written, interface.writes_unbound);

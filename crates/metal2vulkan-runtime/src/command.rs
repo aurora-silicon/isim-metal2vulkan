@@ -383,6 +383,9 @@ pub(crate) struct Building {
     /// What its commands did to the heap placements with links they touched (`crate::alias`),
     /// from the first such touch.
     marks: Option<Box<Marks>>,
+    /// Subresources of non-aliased, non-buffer textures whose shadow image is known to match the
+    /// attachment image at this point in the command buffer, keyed by `hazard_id`.
+    shadow_clean: Vec<(u32, Vec<crate::shadow::Area>)>,
 }
 
 /// For the device tests: one thing a command buffer recorded that bears on the attachment feedback
@@ -713,6 +716,7 @@ impl CommandBuffer {
                         tally: Tally::default(),
                         presents: Vec::new(),
                         marks: None,
+                        shadow_clean: Vec::new(),
                     })),
                     ended: None,
                     times: Times::default(),
@@ -1752,6 +1756,8 @@ impl Building {
     }
 
     fn wait(&mut self, event: &Arc<EventInner>, value: u64) -> Result<(), Error> {
+        // Another submission signalled before this wait may have modified any texture.
+        self.shadow_invalidate_all();
         let last = self.last();
         if last.command.is_some() || !last.signals.is_empty() {
             self.split()?;
@@ -1868,6 +1874,9 @@ impl Building {
         uses: &[(&Arc<Placement>, Access)],
         rendering: bool,
     ) -> Result<Vec<vk::ImageMemoryBarrier2<'static>>, Error> {
+        if uses.iter().any(|(_, access)| access.writes()) {
+            self.shadow_invalidate_all();
+        }
         if !rendering && !self.last().signals.is_empty() {
             self.split()?;
         }
@@ -2474,6 +2483,7 @@ impl Building {
     /// A command recorded may write through something other than its bound slots.
     pub(crate) fn note_writes_unbound(&mut self) {
         self.writes_unbound = true;
+        self.shadow_invalidate_all();
     }
 
     /// A command recorded may write Shared memory of `block`; nothing for `None`
@@ -2678,6 +2688,9 @@ impl Building {
         if copies.is_empty() {
             return Ok(());
         }
+        if !copies.into.is_empty() {
+            self.shadow_invalidate_all();
+        }
         let command = self.ordered_command()?;
         let core = Arc::clone(self.device.core());
         // SAFETY: the command buffer records outside any render pass and keeps each texture,
@@ -2751,11 +2764,97 @@ impl Building {
         }
     }
 
-    /// A command writes `texture`: where it is over a Managed buffer's device copy in an image of
-    /// its own, it owes its copy back to the later commands of the command buffer that reach the
-    /// buffer, and from the segment's submission, where none of them took it, to the readers
-    /// submitted after (`crate::over::ManagedOvers`).
+    /// Whether no cross-pass shadow subresources are currently tracked clean.
+    pub(crate) fn shadow_clean_empty(&self) -> bool {
+        self.shadow_clean.is_empty()
+    }
+
+    /// Clean shadow subresources known to match the attachment image of `hazard` at this point in
+    /// the command buffer.
+    pub(crate) fn shadow_clean_for(&self, hazard: u32) -> &[crate::shadow::Area] {
+        self.shadow_clean
+            .iter()
+            .find(|(id, _)| *id == hazard)
+            .map_or(&[], |(_, areas)| areas.as_slice())
+    }
+
+    /// Records non-rendered areas just copied into `hazard`'s shadow so later passes in this
+    /// command buffer can reuse them without re-copying.
+    pub(crate) fn shadow_record_clean(
+        &mut self,
+        hazard: u32,
+        areas: impl IntoIterator<Item = crate::shadow::Area>,
+    ) {
+        let mut iter = areas.into_iter().filter(|area| !area.is_empty()).peekable();
+        if iter.peek().is_none() {
+            return;
+        }
+        let list = if let Some(pos) = self.shadow_clean.iter().position(|(id, _)| *id == hazard) {
+            &mut self.shadow_clean[pos].1
+        } else {
+            if self.shadow_clean.len() == 32 {
+                self.shadow_clean.remove(0);
+            }
+            self.shadow_clean.push((hazard, Vec::new()));
+            &mut self.shadow_clean.last_mut().expect("just pushed").1
+        };
+        for area in iter {
+            crate::shadow::keep(list, area);
+        }
+    }
+
+    /// Invalidates all tracked cross-pass shadow state (e.g. after an event wait or unbound write).
+    pub(crate) fn shadow_invalidate_all(&mut self) {
+        self.shadow_clean.clear();
+    }
+
+    /// Invalidates all tracked shadow subresources for image `hazard`.
+    pub(crate) fn shadow_invalidate_image(&mut self, hazard: u32) {
+        if let Some(pos) = self.shadow_clean.iter().position(|(id, _)| *id == hazard) {
+            self.shadow_clean.swap_remove(pos);
+        }
+    }
+
+    /// Invalidates tracked shadow subresources of `hazard` overlapping `(level, layers)`.
+    pub(crate) fn shadow_invalidate_subresource(
+        &mut self,
+        hazard: u32,
+        level: u32,
+        layers: [u32; 2],
+    ) {
+        if let Some(pos) = self.shadow_clean.iter().position(|(id, _)| *id == hazard) {
+            let areas = &mut self.shadow_clean[pos].1;
+            areas.retain(|area| {
+                area.level != level || area.layers[1] <= layers[0] || layers[1] <= area.layers[0]
+            });
+            if areas.is_empty() {
+                self.shadow_clean.swap_remove(pos);
+            }
+        }
+    }
+
+    /// A command writes `texture`: invalidates any cross-pass shadow state for its image and,
+    /// where it is over a Managed buffer's device copy in an image of its own, marks its copy back
+    /// (`crate::over::ManagedOvers`).
     pub(crate) fn wrote_texture_managed(&mut self, texture: &impl TextureObject) {
+        self.shadow_invalidate_image(texture.hazard_id());
+        self.mark_texture_managed_written(texture);
+    }
+
+    /// A render pass writes attachment/resolve subresource `(level, layers)` of `texture`:
+    /// invalidates only that subresource in cross-pass shadow state while keeping other mip
+    /// levels/layers clean, and marks any Managed copy back.
+    pub(crate) fn wrote_attachment_managed(
+        &mut self,
+        texture: &impl TextureObject,
+        level: u32,
+        layers: [u32; 2],
+    ) {
+        self.shadow_invalidate_subresource(texture.hazard_id(), level, layers);
+        self.mark_texture_managed_written(texture);
+    }
+
+    fn mark_texture_managed_written(&mut self, texture: &impl TextureObject) {
         let Some(buffer) = texture.managed_over() else {
             return;
         };

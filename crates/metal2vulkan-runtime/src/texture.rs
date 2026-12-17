@@ -8916,6 +8916,14 @@ pub(crate) trait TextureObject {
         }
     }
 
+    /// Whether cross-pass shadow subresource reuse within one command buffer is sound for this
+    /// texture: not aliased with any overlapping heap placement (`Placement::linked`) and not
+    /// backed by a buffer.
+    fn shadow_trackable(&self) -> bool {
+        !self.object().place.as_ref().is_some_and(|p| p.linked())
+            && self.backing() != TextureBacking::Buffer
+    }
+
     /// Whether it reads through a swizzle other than each channel's own.
     fn swizzled(&self) -> bool {
         TextureInner::reads(self.object()) != TextureSwizzleChannels::DEFAULT

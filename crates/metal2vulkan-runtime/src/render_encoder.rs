@@ -332,6 +332,9 @@ struct Shadowed {
     /// The pass resolves into the image: each end of its rendering may write it other than as
     /// its attachment.
     resolved: bool,
+    /// Whether non-rendered subresources copied into this shadow can be reused by later passes in
+    /// the same command buffer (`TextureObject::shadow_trackable` and not resolved into).
+    trackable: bool,
 }
 
 impl Shadowed {
@@ -1435,13 +1438,27 @@ fn begin(
     // The attachments and resolve textures the pass writes, marked after `ordered_command`, which
     // may have split the recording at a signal: the marks are the pass's own segment's
     // (`crate::over::ManagedOvers`). YCbCr planes are marked in `end()` after the store draws.
-    for texture in (pass
-        .targets()
-        .filter(|t| t.ycbcr.is_none())
-        .map(|t| &t.texture))
-    .chain(resolves().map(|r| &r.texture))
-    {
-        building.wrote_texture_managed(texture);
+    for target in pass.targets() {
+        let layers = [
+            target.attachment.layer,
+            target.attachment.layer + pass.layers,
+        ];
+        if target.ycbcr.is_none() {
+            building.wrote_attachment_managed(&target.texture, target.attachment.level, layers);
+        } else {
+            building.shadow_invalidate_subresource(
+                target.texture.hazard_id(),
+                target.attachment.level,
+                layers,
+            );
+        }
+    }
+    for resolve in resolves() {
+        let layers = [
+            resolve.attachment.layer,
+            resolve.attachment.layer + pass.layers,
+        ];
+        building.wrote_attachment_managed(&resolve.texture, resolve.attachment.level, layers);
     }
     // Marked after `ordered_command`, as a blit's copy marks them, in one walk of the attachments,
     // resolve textures and chroma planes: each in Shared memory is the pass's to write
@@ -3356,6 +3373,9 @@ impl RenderCommandEncoder {
         for shadowed in &mut self.shadowed {
             shadowed.held.written();
         }
+        if let Some(building) = self.building.as_deref_mut() {
+            building.shadow_invalidate_all();
+        }
     }
 
     /// Where a copy back the encoder's work took before or inside its rendering left the pass's
@@ -3396,8 +3416,19 @@ impl RenderCommandEncoder {
             )
         });
         building.overs_after(reached, false);
-        for texture in textures() {
-            building.wrote_texture_managed(texture);
+        for target in pass.targets().filter(|t| t.ycbcr.is_none()) {
+            let layers = [
+                target.attachment.layer,
+                target.attachment.layer + pass.layers,
+            ];
+            building.wrote_attachment_managed(&target.texture, target.attachment.level, layers);
+        }
+        for resolve in resolves() {
+            let layers = [
+                resolve.attachment.layer,
+                resolve.attachment.layer + pass.layers,
+            ];
+            building.wrote_attachment_managed(&resolve.texture, resolve.attachment.level, layers);
         }
     }
 
@@ -3517,6 +3548,15 @@ impl RenderCommandEncoder {
                     let same = texture.shadow_format() == Some(a.format);
                     let resolved = self.pass.resolving
                         && (self.pass.resolves()).any(|r| r.attachment.image == a.image);
+                    let trackable = texture.shadow_trackable() && !resolved;
+                    let held = if trackable {
+                        let building = (self.building.as_deref()).expect(
+                            "an encoder holds its command buffer's recording until it ends",
+                        );
+                        Held::seeded(building.shadow_clean_for(hazard))
+                    } else {
+                        Held::default()
+                    };
                     self.shadowed.push(Shadowed {
                         hazard,
                         image: a.image,
@@ -3526,9 +3566,10 @@ impl RenderCommandEncoder {
                         layout: target.layout,
                         home: a.home,
                         texel: target.texture.texel_bytes(),
-                        held: Held::default(),
+                        held,
                         cleared: target.clear_color().filter(|_| same),
                         resolved,
+                        trackable,
                     });
                     self.shadowed.len() - 1
                 }
@@ -3652,7 +3693,33 @@ impl RenderCommandEncoder {
             building.count_by(Metric::HomeMoves, home_moves(&away) + home_moves(&back));
             core.counters.attachment_read_copied(count, &copied_bytes);
             Ok(())
-        })
+        })?;
+        // Record copied non-rendered subresources so later passes in this command buffer (such as
+        // mipmap downsample chains) skip re-copying unmodified levels/layers.
+        let pass = &self.pass;
+        let building = (self.building.as_deref_mut())
+            .expect("an encoder holds its command buffer's recording until it ends");
+        for (s, plan) in self.shadowed.iter().zip(&planned) {
+            if !s.trackable || plan.is_empty() {
+                continue;
+            }
+            let clean = plan.iter().map(|copy| copy.area).filter(|area| {
+                !pass.targets().any(|t| {
+                    t.texture.hazard_id() == s.hazard
+                        && area.level == t.attachment.level
+                        && area.layers[0] < t.attachment.layer + pass.layers
+                        && t.attachment.layer < area.layers[1]
+                }) && !(pass.resolving
+                    && pass.resolves().any(|r| {
+                        r.texture.hazard_id() == s.hazard
+                            && area.level == r.attachment.level
+                            && area.layers[0] < r.attachment.layer + pass.layers
+                            && r.attachment.layer < area.layers[1]
+                    }))
+            });
+            building.shadow_record_clean(s.hazard, clean);
+        }
+        Ok(())
     }
 
     /// `useResource:usage:stages:` (`useResources:count:usage:stages:` is a loop of it, as are the
@@ -4908,6 +4975,22 @@ impl RenderCommandEncoder {
         }
         if self.facts.host {
             building.wrote_host();
+        }
+        if (writes_memory || commands) && !building.shadow_clean_empty() {
+            if commands
+                || (self.pipeline.as_ref())
+                    .is_some_and(|state| state.inner.compiled.draws.writes_unbound)
+            {
+                building.shadow_invalidate_all();
+            } else if let Some(state) = &self.pipeline {
+                for &(table, slot, access) in &state.inner.compiled.draws.textures {
+                    if access.writes() {
+                        if let Some(texture) = self.tables[table].texture(slot) {
+                            building.shadow_invalidate_image(texture.hazard_id());
+                        }
+                    }
+                }
+            }
         }
         // A state whose functions may reach a resource no encoder call named, and an execution
         // of an indirect command buffer's commands, hold every release committed after this
