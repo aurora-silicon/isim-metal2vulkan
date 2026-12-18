@@ -1400,12 +1400,14 @@ pub(crate) fn run(core: Arc<Core>) {
         };
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         state.waits_for.clone_from(&values);
+        // The oldest batch in flight's SYNC_FD stands for the watched events too. Each pending
+        // event signal was staged in a submission still in flight (`stage`, `sent`), at or after
+        // that batch on the one queue, so the poll ends by the time the submission that signals the
+        // event has finished, and the next round confirms the event itself. That can be later than
+        // the signal, by the rest of its submission, but it is not a spin (Turnip's KGSL timeline
+        // `WAIT_ANY` polls in userspace). An event with no batch in flight keeps the timeline wait.
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        let sync_target = state
-            .watched
-            .is_empty()
-            .then_some(target)
-            .flatten()
+        let sync_target = target
             .and_then(|t| {
                 let sync = done.sync_wait.get()?;
                 let (_, fd) = state.syncs.iter().find(|(v, _)| *v == t)?;
