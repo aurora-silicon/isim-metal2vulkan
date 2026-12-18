@@ -1096,6 +1096,9 @@ pub struct RenderCommandEncoder {
     /// Scissor cells an ordinary draw may have written since the last split restart.
     /// Until the first split, every cell requires a restart.
     fetch_hazards: u32,
+    /// Colours the last eligible fetch read. A tracked ordinary draw keeps the mask
+    /// for a disjoint split. Only relevant while `fetch_tail` or the split run holds.
+    fetch_colors: u8,
     /// A whole fetch can follow the last fetch using just the in-pass barrier.
     /// A disjoint split leaves earlier ordinary writes pending for a whole fetch.
     fetch_tail: bool,
@@ -1225,6 +1228,7 @@ impl CommandBuffer {
                     in_place_first_pending: true,
                     in_place_unflagged: false,
                     fetch_hazards: FETCH_RESTART,
+                    fetch_colors: 0,
                     fetch_tail: false,
                     drew_here: false,
                     inputs: None,
@@ -3343,7 +3347,8 @@ impl RenderCommandEncoder {
     ///
     /// The in-pass barrier orders each split piece after earlier pieces. An intervening
     /// ordinary draw needs a restart if it may have written a pixel this fetch reads.
-    /// Keep the union of those writes across disjoint splits.
+    /// Keep the union of those writes across disjoint splits. A newly fetched colour
+    /// requires a restart even if no scissor overlaps (`Self::draw_part`).
     ///
     /// A framebuffer-fetch draw with nothing to split restarts too where an ordinary draw came
     /// before it in this rendering instance: on Adreno 750 the in-pass barrier alone does not
@@ -4550,8 +4555,7 @@ impl RenderCommandEncoder {
         // Restart before the draw to store and reload the attachments. On Adreno 750 this
         // avoids black edges on in-place reads, without copying attachments per piece.
         // Skip draws whose shaders can observe the split or whose results prevent it.
-        if self.can_upgrade_own_inputs
-            && (!draws.in_place_colors.is_empty() || !draws.fetched.is_empty())
+        if self.can_upgrade_own_inputs && (draws.in_place_colors != 0 || !draws.fetched.is_empty())
         {
             self.ensure_own_inputs(true)?;
         }
@@ -4564,12 +4568,18 @@ impl RenderCommandEncoder {
             && !self.core.raster_order
             && self.pass.samples == vk::SampleCountFlags::TYPE_1
             && !self.results.open()
-            && (!draws.in_place_colors.is_empty() || !draws.fetched.is_empty())
+            && (draws.in_place_colors != 0 || !draws.fetched.is_empty())
             && draws.planes_fetched.is_empty()
             && !draws.patches
             && !draws.reads_primitive_id
             && !draws.writes_memory
             && draws.stencil_bit.is_none();
+        // Core Animation fetches colour 0 to populate colour 1, then fetches both for
+        // a pressed button. On Adreno 750 an in-pass barrier can leave the first read
+        // of colour 1 stale, even after a clear. Only skip restarts for colours the
+        // preceding fetch read too, including across disjoint ordinary draws.
+        let fetch_colors = draws.in_place_colors;
+        let adds_color = fetch_colors & !self.fetch_colors != 0;
         // The instances of one draw overlap as its triangles do (Core Animation clears, fills and
         // blits a path's coverage with instanced strips that read it in place): one instance a
         // draw, in Metal's order. Each keeps its own `[[instance_id]]`, which counts from the base
@@ -4627,7 +4637,11 @@ impl RenderCommandEncoder {
             _ => None,
         });
         if let Some([count, base]) = instances.filter(|_| split_instances || pieces.is_some()) {
-            let kept = self.order_fetch_split(fetch_hazards)?;
+            let kept = self.order_fetch_split(if adds_color {
+                FETCH_RESTART
+            } else {
+                fetch_hazards
+            })?;
             let saved = self.winding;
             let (n, step, width) = pieces.unwrap_or((1, 0, 0));
             for instance in 0..count {
@@ -4691,9 +4705,13 @@ impl RenderCommandEncoder {
         let [instance_count, base_instance] = instances.unwrap_or([1, 0]);
         // A draw of nothing records nothing once it is checked, so it restarts nothing either.
         let empty = count == Some(0) || instance_count == 0;
-        // A fetching draw recorded whole reads what an ordinary draw before it wrote only after a
-        // restart, as a split one does.
-        if separate_fetches && !split_piece && !empty && self.drew_here && !self.fetch_tail {
+        // A whole fetch also restarts on an ordinary write or a newly fetched colour.
+        if separate_fetches
+            && !split_piece
+            && !empty
+            && self.drew_here
+            && (!self.fetch_tail || adds_color)
+        {
             self.order_fetch_split(FETCH_RESTART)?;
         }
         let Some(state) = &self.pipeline else {
@@ -4824,7 +4842,7 @@ impl RenderCommandEncoder {
         // what the earlier draws left out of date in the shadow.
         if (!draws.fetched.is_empty()
             || (self.own_inputs()
-                && (!draws.in_place_colors.is_empty() || !draws.in_place_textures.is_empty())))
+                && (draws.in_place_colors != 0 || !draws.in_place_textures.is_empty())))
             && self.drew
         {
             self.pixel_owed = true;
@@ -4927,7 +4945,7 @@ impl RenderCommandEncoder {
         let track_ordinary = fetch_hazards != FETCH_RESTART
             && !writes_memory
             && draws.fetched.is_empty()
-            && draws.in_place_colors.is_empty()
+            && draws.in_place_colors == 0
             && draws.planes_fetched.is_empty()
             && matches!(call, Call::Direct { .. } | Call::Indexed { .. })
             && self.pixel_regions()
@@ -4939,7 +4957,7 @@ impl RenderCommandEncoder {
         let strides = draws.strides;
         let planes = draws.planes;
         let inputs = draws.inputs && own_inputs;
-        let in_place_colors = !draws.in_place_colors.is_empty();
+        let in_place_colors = draws.in_place_colors != 0;
         let building = (self.building.as_deref())
             .expect("an encoder holds its command buffer's recording until it ends");
         // An execution's shape and its preprocess region, before anything is recorded.
@@ -5138,6 +5156,9 @@ impl RenderCommandEncoder {
         // A pipeline that reads no input attachment takes no rasterization-order flag
         // (`crate::render`); a later read of what it wrote pays the in-pass barrier.
         self.in_place_unflagged |= own_inputs && !inputs;
+        if separate_fetches {
+            self.fetch_colors = fetch_colors;
+        }
         self.fetch_tail = separate_fetches && !split_piece;
         let (bind, first) =
             building.bind_graphics(&self.core, pipeline, (strides, self.core.feedback_loop));
@@ -5972,10 +5993,7 @@ impl RenderCommandEncoder {
                     && target.stand_in.is_none()
                     && target.attachment.aspects == vk::ImageAspectFlags::COLOR
                     && draws.planes_fetched.binary_search(&color).is_err());
-            if in_place_pass
-                && draws.in_place_colors.binary_search(&color).is_ok()
-                && in_place_emulation
-            {
+            if in_place_pass && draws.in_place_colors & (1 << color) != 0 && in_place_emulation {
                 const { assert!(crate::pass::MAX_COLOR_ATTACHMENTS <= u8::BITS as usize) }
                 found.in_place.colors |= 1 << color;
                 continue;
@@ -6111,7 +6129,7 @@ impl RenderCommandEncoder {
     fn draw_needs_own_inputs(&self, draws: &Draws, executes: bool) -> bool {
         if !draws.fetched.is_empty()
             || draws.needs_own_inputs
-            || !draws.in_place_colors.is_empty()
+            || draws.in_place_colors != 0
             || (executes && draws.inputs)
         {
             return true;

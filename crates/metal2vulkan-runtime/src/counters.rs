@@ -4931,8 +4931,9 @@ pub struct Metrics {
     /// kernel. No Metal counterpart: a Metal render encoder is one pass.
     pub rendering_interrupts: u64,
     /// Restarts skipped before a split framebuffer fetch: an earlier split in the same
-    /// rendering ordered the load and no intervening ordinary draw could have written a
-    /// pixel the fetch reads (`crate::render_encoder`). No Metal counterpart.
+    /// rendering ordered the load, the previous split fetched every required colour and
+    /// no intervening ordinary draw could have written a pixel the fetch reads
+    /// (`crate::render_encoder`). No Metal counterpart.
     pub fetch_restarts_skipped: u64,
     /// Mesh draws refused because an object or mesh threadgroup was within Metal's maximum for its
     /// stage and past the state's on this device, which the stage's Vulkan limits hold

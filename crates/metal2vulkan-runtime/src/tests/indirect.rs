@@ -103,7 +103,7 @@ fn draws(fields: Vec<(DrawPlace, usize, FieldValue)>) -> Draws {
         own_pixel: Vec::new(),
         fetched: Vec::new(),
         planes_fetched: Vec::new(),
-        in_place_colors: Vec::new(),
+        in_place_colors: 0,
         in_place_textures: Vec::new(),
         arrays: 0,
         bicubic: Vec::new(),

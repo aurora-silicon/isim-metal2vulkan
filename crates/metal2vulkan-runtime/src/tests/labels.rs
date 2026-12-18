@@ -503,6 +503,7 @@ labels! {
     FetchInstancedStrip = "instanced_strip_fetch",
     FetchWholeStrip = "whole_strip_fetch",
     FetchScissors = "fetch_scissors",
+    FetchOtherColor = "other_color_fetch",
     FetchMixed = "mixed_fetch",
     FetchOver = "fetch_over",
     FetchRenderTarget = "fetch_render_target",

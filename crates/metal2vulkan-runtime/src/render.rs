@@ -395,11 +395,10 @@ pub(crate) struct Draws {
     /// `RGB10A8_2P_XR10` attachment whose plane the pass renders in the feedback layout
     /// (`crate::render_encoder`).
     pub(crate) planes_fetched: Vec<u32>,
-    /// The colours of `fetched` the fragment function reads through its input attachment where
-    /// the word a draw pushes for it says so (`StageInterface::in_place_colors`), sorted: on a
-    /// device without the attachment feedback loop, a draw reads such a colour in place where the
-    /// pass renders it as its own input (`crate::render_pass::own_input`).
-    pub(crate) in_place_colors: Vec<u32>,
+    /// Bit i for each colour i of `fetched` the fragment function can read through its input
+    /// attachment (`StageInterface::in_place_colors`). A draw reads such a colour in place
+    /// where the pass renders it as its own input (`crate::render_pass::own_input`).
+    pub(crate) in_place_colors: u8,
     /// The slots of `own_pixel` whose texel reads read the input attachment of the colour their
     /// resource ID's word names where it says so (`StageInterface::in_place_textures`), sorted: on
     /// a device without the attachment feedback loop, a draw reads such a slot's texture in place
@@ -1965,19 +1964,21 @@ fn draws(
     let divided = (pipeline.vertex_input.bindings.iter()).any(|binding| binding.divisor != 1);
     let reads_front_facing = fragment_reads_front_facing(&pipeline.stages);
     // Only a fragment stage states them.
-    let mut own_pixel: Vec<u32> = (pipeline.stages.iter())
-        .flat_map(|stage| stage.own_pixel_textures.iter().copied())
-        .collect();
-    own_pixel.sort_unstable();
-    own_pixel.dedup();
     let sorted = |of: fn(&metal2vulkan::pipeline::StageModule) -> &Vec<u32>| {
         let mut all: Vec<u32> = (pipeline.stages.iter()).flat_map(of).copied().collect();
         all.sort_unstable();
         all.dedup();
         all
     };
-    let in_place_colors = sorted(|stage| &stage.in_place_colors);
+    let own_pixel = sorted(|stage| &stage.own_pixel_textures);
     let in_place_textures = sorted(|stage| &stage.in_place_textures);
+    const { assert!(metal2vulkan::pipeline::IN_PLACE_COLORS <= u8::BITS) }
+    let mut in_place_colors = 0;
+    for &color in pipeline.stages.iter().flat_map(|s| &s.in_place_colors) {
+        in_place_colors |= 1u8
+            .checked_shl(color)
+            .ok_or_else(|| draw_input(DrawInputCause::PushField))?;
+    }
     fetched.sort_unstable();
     fetched.dedup();
     planes_fetched.sort_unstable();
@@ -4205,7 +4206,7 @@ impl RenderPipelineState {
     /// fragment textures.
     pub fn uses_own_inputs(&self) -> bool {
         let draws = &self.inner.compiled.draws;
-        !draws.fetched.is_empty() || draws.needs_own_inputs || !draws.in_place_colors.is_empty()
+        !draws.fetched.is_empty() || draws.needs_own_inputs || draws.in_place_colors != 0
     }
 
     /// No Metal counterpart: bitmasks `(vertex, fragment)` of buffer slots (`0..31`) that draws
