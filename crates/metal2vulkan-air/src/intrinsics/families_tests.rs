@@ -792,6 +792,8 @@ const OBSERVED: &[(&str, &str)] = &[
     // OpenCL C's `mad(a, b, c)` of `float`, `float4` and `half` (Apple's OpenCL compiler in Metal's
     // OpenCL mode, macOS 27.0.1, AIR 2.9).
     ("air.mad.f32", "f32 (f32, f32, f32)"),
+    // libmpv's OpenGL ES shaders on iOS.
+    ("air.mad.v3f32", "v3f32 (v3f32, v3f32, v3f32)"),
     ("air.mad.v4f32", "v4f32 (v4f32, v4f32, v4f32)"),
     ("air.mad.f16", "f16 (f16, f16, f16)"),
     // OpenGL ES RGB conversion on iOS.
