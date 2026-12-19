@@ -263,7 +263,10 @@ fn every_device_orders_a_two_plane_target_s_store_after_its_pass_and_before_a_ve
         };
         let read_and_rendered = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
         // Two indices each: the texture and its chroma plane.
-        let planes = [(PixelFormat::RGB84442P, 4096), (PixelFormat::RGB84202P, 4101)];
+        let planes = [
+            (PixelFormat::RGB84442P, 4096),
+            (PixelFormat::RGB84202P, 4101),
+        ];
         let planes = planes.map(|(format, index)| {
             (buffer.new_ycbcr_texture(
                 &sized(format, read_and_rendered),
@@ -329,7 +332,10 @@ fn every_device_orders_a_two_plane_target_s_store_after_its_pass_and_before_a_ve
                 "{name}: {with}: no barrier between the pass and the draws that store its planes"
             );
             let want = [code, 0, 0, 255].repeat((SIDE * SIDE) as usize);
-            assert!(read(&target, 4) == want, "{name}: {with}: the luma a vertex function read");
+            assert!(
+                read(&target, 4) == want,
+                "{name}: {with}: the luma a vertex function read"
+            );
         }
     });
 }
@@ -369,8 +375,8 @@ fn every_device_orders_a_resolve_s_copy_into_a_buffer_before_a_vertex_function()
             (buffer.new_texture(&td, Some(index), 0, ROW))
                 .unwrap_or_else(|error| panic!("{name}: {error}"))
         });
-        let renders = (over.object().image_usage())
-            .contains(ash::vk::ImageUsageFlags::COLOR_ATTACHMENT);
+        let renders =
+            (over.object().image_usage()).contains(ash::vk::ImageUsageFlags::COLOR_ATTACHMENT);
         let through = over.copied_over().is_none() && !renders;
         println!("{name}: through a resolve image: {through}");
         let mut samples =
@@ -406,7 +412,10 @@ fn every_device_orders_a_resolve_s_copy_into_a_buffer_before_a_vertex_function()
             encoder.end_encoding();
             run(name, &command_buffer);
             let want = [code, 0, 0, 255].repeat((SIDE * SIDE) as usize);
-            assert!(read(&target, 4) == want, "{name}: the texel a vertex function read");
+            assert!(
+                read(&target, 4) == want,
+                "{name}: the texel a vertex function read"
+            );
         }
     });
 }

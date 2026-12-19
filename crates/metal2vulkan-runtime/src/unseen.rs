@@ -146,7 +146,12 @@ mod tests {
             assert!(matches!(unseen.pass(Some(owed)), Reach::Commands));
         }
         unseen.seen();
-        for owed in [None, Some(Owed::Unbound), Some(Owed::ArenaPiece), Some(Owed::Other)] {
+        for owed in [
+            None,
+            Some(Owed::Unbound),
+            Some(Owed::ArenaPiece),
+            Some(Owed::Other),
+        ] {
             assert!(matches!(unseen.pass(owed), Reach::Commands));
         }
         for indirect in [false, true] {
@@ -155,7 +160,10 @@ mod tests {
                 matches!(unseen.after_pass(reach), Reach::Compute { indirect: i } if i == indirect)
             );
         }
-        assert!(matches!(unseen.after_pass(Reach::Commands), Reach::Commands));
+        assert!(matches!(
+            unseen.after_pass(Reach::Commands),
+            Reach::Commands
+        ));
         assert!(matches!(unseen.after_pass(Reach::Host), Reach::Host));
         unseen.memory();
         let reach = Reach::Dispatches { indirect: true };

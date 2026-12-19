@@ -528,8 +528,9 @@ fn plane_alpha<'c>(
                     texels: SampledType::Float,
                 },
             )?;
-            let pushed: ArmFn<'_, EmitCx<'c>> =
-                Box::new(move |fb, cx| Ok(ArmEnd::FallThrough(vec![fetched_plane(cx, fb, color)?])));
+            let pushed: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, cx| {
+                Ok(ArmEnd::FallThrough(vec![fetched_plane(cx, fb, color)?]))
+            });
             super::input::color_texel(
                 cx,
                 fb,
@@ -546,11 +547,7 @@ fn plane_alpha<'c>(
 
 /// Fetches color `color`'s second (alpha) plane through the second-plane array element pushed in
 /// `PushField::FetchedPlane { color }`.
-fn fetched_plane(
-    cx: &mut EmitCx<'_>,
-    fb: &mut FunctionBuilder<'_>,
-    color: u32,
-) -> BResult<SValue> {
+fn fetched_plane(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, color: u32) -> BResult<SValue> {
     let Some(planes) = cx.decl.families.texture.planes else {
         return Err(cx.fail(format!(
             "the second-plane array of fetched color {color} is not declared"

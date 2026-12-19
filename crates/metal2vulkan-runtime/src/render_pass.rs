@@ -901,7 +901,16 @@ impl Begun {
             None => (&self.held.begin, DiscardMask::EMPTY),
         };
         // SAFETY: the caller records inline commands in this final rendering.
-        unsafe { self.begin_with(device, command, pass, object, mask, vk::SubpassContents::INLINE) };
+        unsafe {
+            self.begin_with(
+                device,
+                command,
+                pass,
+                object,
+                mask,
+                vk::SubpassContents::INLINE,
+            )
+        };
         mask
     }
 

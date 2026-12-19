@@ -88,11 +88,7 @@ fn drain_after_ends_a_submit_info_and_splits_intermediate_parts() {
         drain_after,
         ..Staged::default()
     };
-    let segments = [
-        seg(1, false, &[]),
-        seg(2, true, &[]),
-        seg(3, false, &[9]),
-    ];
+    let segments = [seg(1, false, &[]), seg(2, true, &[]), seg(3, false, &[9])];
     assert_eq!(
         shape(&segments),
         vec![(vec![], vec![1, 2], vec![]), (vec![], vec![3], vec![9])]
@@ -100,11 +96,7 @@ fn drain_after_ends_a_submit_info_and_splits_intermediate_parts() {
 
     let mut parts = vec![(
         9,
-        vec![
-            seg(1, false, &[]),
-            seg(2, true, &[]),
-            seg(3, false, &[9]),
-        ],
+        vec![seg(1, false, &[]), seg(2, true, &[]), seg(3, false, &[9])],
     )];
     split_parts_at_drains(&mut parts);
     assert_eq!(parts.len(), 2);

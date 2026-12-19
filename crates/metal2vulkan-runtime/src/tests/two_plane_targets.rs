@@ -1482,7 +1482,16 @@ mod on_device {
                  mixed={} both planes exact",
                 core.render_pass_inputs, core.raster_order, mixed
             );
-            drop((state, command_buffer, queue, target0, source, other, buffer, block));
+            drop((
+                state,
+                command_buffer,
+                queue,
+                target0,
+                source,
+                other,
+                buffer,
+                block,
+            ));
         });
     }
 }

@@ -22,9 +22,9 @@ pub(crate) mod on_device {
         Buffer, BufferLayout, ClearColor, ColorAttachmentDescriptor, CommandQueue, Device,
         DeviceOptions, DrawKind, Error, ExportHandle, FunctionDescriptor, Gap, IndexBuffer,
         IndexClass, IndexType, Instance, Library, LoadAction, MemoryClass, PixelFormat, PlaneSpec,
-        PrimitiveType, Region, RenderPassDescriptor, RenderPipelineDescriptor, StageSource, StorageMode,
-        SurfaceForm, SurfaceSpec, Texture, TextureDescriptor, TexturePlace, TextureType,
-        TextureUsage, VisibilityResultMode,
+        PrimitiveType, Region, RenderPassDescriptor, RenderPipelineDescriptor, StageSource,
+        StorageMode, SurfaceForm, SurfaceSpec, Texture, TextureDescriptor, TexturePlace,
+        TextureType, TextureUsage, VisibilityResultMode,
     };
     use metal2vulkan::metal::{BlendFactor, ColorWriteMask};
     use metal2vulkan_devtools::{engine_dir, llvm_assemble_text, AssembleError};
@@ -900,7 +900,11 @@ define <4 x i32> @add_both(<4 x i32> %color, <4 x i32> %saved) memory(none) {
                         drawn().fold(
                             clear,
                             |count, &(fetches, _, base)| {
-                                if fetches { count * 3 + base } else { base }
+                                if fetches {
+                                    count * 3 + base
+                                } else {
+                                    base
+                                }
                             },
                         )
                     })
@@ -1156,7 +1160,8 @@ define <{ <4 x i32>, <4 x i32> }> @fetch_mixed(<4 x i32> %in_place, <4 x i32> %s
     fn a_draw_that_saves_the_color_below_it_reads_the_draws_before_it() {
         const WIDE: u32 = 512;
         let Some(vertex) = examples() else { return };
-        let bitcode = match llvm_assemble_text(r#"target datalayout = "e-p:64:64-i1:8:8-i8:8-i16:16-i32:32-i64:64-v128:128:128"
+        let bitcode = match llvm_assemble_text(
+            r#"target datalayout = "e-p:64:64-i1:8:8-i8:8-i16:16-i32:32-i64:64-v128:128:128"
 target triple = "air64_v28-apple-macosx26.0.0"
 
 define <{ <4 x float> }> @save(<4 x float> %below) memory(none) {
@@ -1207,7 +1212,8 @@ done:
 !9 = !{!10}
 !10 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
 !11 = !{!12}
-!12 = !{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"at"}"#) {
+!12 = !{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"at"}"#,
+        ) {
             Ok(bitcode) => bitcode,
             Err(AssembleError::Missing(why)) => {
                 eprintln!("SKIPPED: {why}");
@@ -1275,10 +1281,16 @@ done:
                     };
                 }
                 let mut encoder = (command.render_command_encoder(&pass)).expect("an encoder");
-                encoder.set_vertex_buffer(Some(&xyz), 0, 0).expect("positions");
-                encoder.set_vertex_buffer(Some(&shades), 0, 1).expect("colors");
+                encoder
+                    .set_vertex_buffer(Some(&xyz), 0, 0)
+                    .expect("positions");
+                encoder
+                    .set_vertex_buffer(Some(&shades), 0, 1)
+                    .expect("colors");
                 for state in [&drawing, &save] {
-                    encoder.set_render_pipeline_state(state).expect("the pipeline state");
+                    encoder
+                        .set_render_pipeline_state(state)
+                        .expect("the pipeline state");
                     (encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0))
                         .unwrap_or_else(|e| panic!("{name}: {e}"));
                 }
@@ -1298,10 +1310,15 @@ done:
                 };
                 let [drawn, saved] = [&targets[0], &targets[1]].map(texels);
                 let other = |texels: &[u8]| {
-                    (texels.chunks(4).zip(&want)).filter(|(got, want)| got != want).count()
+                    (texels.chunks(4).zip(&want))
+                        .filter(|(got, want)| got != want)
+                        .count()
                 };
                 let wrong = [other(&drawn), other(&saved)];
-                assert_eq!(wrong, [0; 2], "{name}: round {round}: texels drawn, then saved, wrong");
+                assert_eq!(
+                    wrong, [0; 2],
+                    "{name}: round {round}: texels drawn, then saved, wrong"
+                );
             }
         });
     }

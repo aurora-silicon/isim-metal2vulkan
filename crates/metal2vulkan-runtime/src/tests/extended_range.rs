@@ -1443,17 +1443,14 @@ mod on_device {
                 return;
             }
 
-            let state = (device.new_render_pipeline_state(&pd, crate::tests::no_constexpr_samplers))
-                .unwrap_or_else(|e| panic!("{name}: 4x BGRA10_XR shader blend pipeline: {e}"));
+            let state = (device
+                .new_render_pipeline_state(&pd, crate::tests::no_constexpr_samplers))
+            .unwrap_or_else(|e| panic!("{name}: 4x BGRA10_XR shader blend pipeline: {e}"));
             (state.finish_pipeline())
                 .unwrap_or_else(|e| panic!("{name}: 4x BGRA10_XR finish_pipeline: {e}"));
 
-            let mut resolve_desc = TextureDescriptor::new(
-                TextureType::Type2D,
-                PixelFormat::BGRA10XR,
-                SIDE,
-                SIDE,
-            );
+            let mut resolve_desc =
+                TextureDescriptor::new(TextureType::Type2D, PixelFormat::BGRA10XR, SIDE, SIDE);
             resolve_desc.usage = TextureUsage::RENDER_TARGET;
             resolve_desc.storage_mode = StorageMode::Shared;
             let resolved = (device.new_texture_for_views(&resolve_desc))

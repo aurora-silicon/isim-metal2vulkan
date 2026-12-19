@@ -4294,11 +4294,13 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
                 // and its end only the feedback layout's move home.
                 let start = u64::from(!color.renders_at_home());
                 let home = u64::from(start != 0 || looped);
-                let barriers = start + home + match (looped, in_place) {
-                    (true, _) => 3,
-                    (false, true) => 3,
-                    (false, false) => 7,
-                };
+                let barriers = start
+                    + home
+                    + match (looped, in_place) {
+                        (true, _) => 3,
+                        (false, true) => 3,
+                        (false, false) => 7,
+                    };
                 assert_eq!(
                     (
                         after.barriers - before.barriers,

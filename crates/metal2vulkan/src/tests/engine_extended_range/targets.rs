@@ -1335,7 +1335,10 @@ fn uncovered_two_plane_and_bgr10_blends_use_in_place_input_attachments() {
             for (kind, fb_inputs) in [("bare", &bare_inputs), ("arrayed", &arrayed_inputs)] {
                 let f = compile_with(&bc, "rt6_fill_rgba16float", &ordered, fb_inputs)
                     .unwrap_or_else(|e| panic!("ordered {kind} multiply: {e}"));
-                assert!(f.interface.in_place_colors.is_empty(), "ordered {kind} multiply");
+                assert!(
+                    f.interface.in_place_colors.is_empty(),
+                    "ordered {kind} multiply"
+                );
                 assert!(
                     f.precision
                         .contains(&PrecisionNote::ExtendedRangeBlendWindow),
@@ -2213,7 +2216,10 @@ fn bgra10_xr_shader_blend_source_alpha_saturated_uses_one_in_alpha_lane() {
 
     let sat = lower_alpha(BlendFactor::SourceAlphaSaturated);
     let one = lower_alpha(BlendFactor::One);
-    assert_eq!(sat, one, "SourceAlphaSaturated in alpha lane must lower identically to One");
+    assert_eq!(
+        sat, one,
+        "SourceAlphaSaturated in alpha lane must lower identically to One"
+    );
 }
 
 /// Uncovered `BGRA10_XR` blends (such as Porter-Duff `DestinationOver`, `SourceIn`, `SourceATop`,
@@ -2307,7 +2313,9 @@ fn bgra10xr_uncovered_blends_lower_in_shader() {
             assert!(
                 f.precision.contains(&PrecisionNote::ExtendedRangeFetch)
                     && f.precision.contains(&PrecisionNote::ExtendedRangeBlend)
-                    && !f.precision.contains(&PrecisionNote::UnorderedFetchWithinDraw),
+                    && !f
+                        .precision
+                        .contains(&PrecisionNote::UnorderedFetchWithinDraw),
                 "{name} x{samples}"
             );
             let l = link(&[&v_ordered, &f], &render(&r), &ordered)
@@ -2347,11 +2355,17 @@ fn bgra10xr_uncovered_blends_lower_in_shader() {
         );
         let uf = compile_with(&bc, "rt6_fill_rgba32float", &unordered, &u_inputs)
             .unwrap_or_else(|e| panic!("bgra10 unordered {name}: {e}"));
-        assert_eq!(uf.interface.in_place_colors, [0u32], "bgra10 unordered {name}");
+        assert_eq!(
+            uf.interface.in_place_colors,
+            [0u32],
+            "bgra10 unordered {name}"
+        );
         assert!(
             uf.precision.contains(&PrecisionNote::ExtendedRangeFetch)
                 && uf.precision.contains(&PrecisionNote::ExtendedRangeBlend)
-                && uf.precision.contains(&PrecisionNote::UnorderedFetchWithinDraw),
+                && uf
+                    .precision
+                    .contains(&PrecisionNote::UnorderedFetchWithinDraw),
             "bgra10 unordered {name}"
         );
         let ul = link(&[&v_unordered, &uf], &render(&r), &unordered)
@@ -2359,7 +2373,10 @@ fn bgra10xr_uncovered_blends_lower_in_shader() {
         let s0 = ul.graphics.as_ref().expect("graphics").color_attachments[0].expect("color 0");
         assert_eq!(s0.format, vk::Format::R16G16B16A16_UNORM);
         assert_eq!(s0.write_mask, C::R | C::G | C::B | C::A);
-        assert!(s0.blend.is_none(), "bgra10 unordered {name}: shader-blended");
+        assert!(
+            s0.blend.is_none(),
+            "bgra10 unordered {name}: shader-blended"
+        );
         for s in [&*v_unordered, &*uf] {
             let w = relocate(s, &ul.table).expect("relocate");
             check_words_valid(&w, &s.requirements, &unordered)
@@ -2430,8 +2447,8 @@ fn bgra10xr_uncovered_blends_lower_in_shader() {
 /// blends at slot 4 remain refused.
 #[test]
 fn two_plane_multiply_at_color_slot_4_keeps_fixed_blend_on_mixed_profile() {
-    use crate::device::{Device, VkExtension};
     use crate::device::requirements::VkFeature;
+    use crate::device::{Device, VkExtension};
     use crate::metal::{BlendFactor as F, BlendOperation as O};
     use crate::pipeline::artifact::PrecisionNote;
     use vk::BlendFactor as V;
@@ -2446,7 +2463,8 @@ fn two_plane_multiply_at_color_slot_4_keeps_fixed_blend_on_mixed_profile() {
     let mut desc = crate::pipeline::testing::description("lavapipe").expect("lavapipe");
     desc.extensions
         .insert(VkExtension::ExtAttachmentFeedbackLoopLayout);
-    desc.features.insert(VkFeature::AttachmentFeedbackLoopLayout);
+    desc.features
+        .insert(VkFeature::AttachmentFeedbackLoopLayout);
     desc.extensions
         .insert(VkExtension::ExtRasterizationOrderAttachmentAccess);
     desc.features

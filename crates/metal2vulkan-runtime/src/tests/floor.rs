@@ -2897,7 +2897,11 @@ fn the_typical_profile_states_the_floor_and_its_one_form_features() {
             stated.insert((structure.clone(), member.clone()));
         }
     }
-    let left_the_floor = ["robust_image_access2", "null_descriptor", "storage_buffer8_bit_access"];
+    let left_the_floor = [
+        "robust_image_access2",
+        "null_descriptor",
+        "storage_buffer8_bit_access",
+    ];
     let code: BTreeSet<(String, String)> = (ONE_FORM.iter())
         .chain(LARGE_POINTS)
         .chain(BRESENHAM_LINES)
@@ -2910,7 +2914,11 @@ fn the_typical_profile_states_the_floor_and_its_one_form_features() {
         .chain(VIEWPORT_INDEX)
         .chain(CLIP_DISTANCES)
         .chain(VERTEX_STORES)
-        .chain(OPTIONAL.iter().filter(|f| left_the_floor.contains(&f.member)))
+        .chain(
+            OPTIONAL
+                .iter()
+                .filter(|f| left_the_floor.contains(&f.member)),
+        )
         .map(|feature| (feature.structure.to_string(), vulkan_name(feature.member)))
         .collect();
     assert_eq!(stated, code, "the typical profile's features");
@@ -3340,7 +3348,9 @@ fn raster_order_requires_colour_access_and_the_render_pass_path() {
         .features
         .tile_image
         .shader_tile_image_color_read_access = vk::TRUE;
-    device.tile_image.shader_tile_image_coherent_read_accelerated = vk::TRUE;
+    device
+        .tile_image
+        .shader_tile_image_coherent_read_accelerated = vk::TRUE;
     check(&device, false);
 }
 
@@ -3665,7 +3675,9 @@ fn ordered_input_attachments_preferred_over_bare_feedback_loop() {
         .features
         .tile_image
         .shader_tile_image_color_read_access = vk::TRUE;
-    device.tile_image.shader_tile_image_coherent_read_accelerated = vk::FALSE;
+    device
+        .tile_image
+        .shader_tile_image_coherent_read_accelerated = vk::FALSE;
     let unaccel = decide(&device).unwrap_or_else(|below| panic!("{below}"));
     assert!(unaccel.feedback_loop);
     assert!(unaccel.raster_order);
@@ -3673,7 +3685,9 @@ fn ordered_input_attachments_preferred_over_bare_feedback_loop() {
     assert!(unaccel.render_pass_inputs());
 
     // Coherent accelerated shader_tile_image takes dynamic rendering with tile-image reads.
-    device.tile_image.shader_tile_image_coherent_read_accelerated = vk::TRUE;
+    device
+        .tile_image
+        .shader_tile_image_coherent_read_accelerated = vk::TRUE;
     let tiled = decide(&device).unwrap_or_else(|below| panic!("{below}"));
     assert!(tiled.feedback_loop);
     assert!(tiled.tile_image_color_read);

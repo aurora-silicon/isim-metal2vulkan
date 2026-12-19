@@ -490,7 +490,8 @@ mod on_device {
                 encoder.end_encoding();
                 run(name, &command_buffer);
                 let after = counters.metrics();
-                let in_place = core.render_pass_inputs && color.takes_input() && other.takes_input();
+                let in_place =
+                    core.render_pass_inputs && color.takes_input() && other.takes_input();
                 if in_place && native_blend {
                     assert_eq!(
                         after.in_pass_barriers - before.in_pass_barriers,

@@ -259,9 +259,9 @@ mod upload;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod validation;
 mod vertex_attachment_reads;
+mod vertex_strides;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod vertex_waits;
-mod vertex_strides;
 mod view;
 mod view_loop_reads;
 mod viewports;

@@ -47,10 +47,7 @@ fn input_updates_keep_sparse_bindings_and_live_image_infos() {
                 // until this callback returns, as vkUpdateDescriptorSets requires.
                 let info = unsafe { &*write.p_image_info };
                 assert_eq!(info.image_view.as_raw(), 100 + u64::from(color));
-                assert_eq!(
-                    info.image_layout.as_raw(),
-                    layout_for(color).as_raw()
-                );
+                assert_eq!(info.image_layout.as_raw(), layout_for(color).as_raw());
                 assert_eq!(info.sampler, vk::Sampler::null());
             }
             assert_eq!(found, mask);

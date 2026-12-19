@@ -151,7 +151,8 @@ pub(super) fn mode(cx: &mut SelectCx<'_>) -> Result<Option<ExecMode>, Error> {
         return Ok(Some(ExecMode::PixelInterlockOrdered));
     }
     if fragment.unordered_raster_order {
-        cx.precision.insert(PrecisionNote::UnorderedRasterOrderGroup);
+        cx.precision
+            .insert(PrecisionNote::UnorderedRasterOrderGroup);
         return Ok(None);
     }
     Err(Unsupported::needs_any_of(

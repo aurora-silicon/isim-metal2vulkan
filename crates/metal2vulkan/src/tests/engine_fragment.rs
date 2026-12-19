@@ -730,7 +730,8 @@ fn two_plane_alpha_fetch_falls_back_to_feedback_loop_past_input_slot_3() {
     let mut desc = crate::pipeline::testing::description("lavapipe").expect("lavapipe");
     desc.extensions
         .insert(VkExtension::ExtAttachmentFeedbackLoopLayout);
-    desc.features.insert(VkFeature::AttachmentFeedbackLoopLayout);
+    desc.features
+        .insert(VkFeature::AttachmentFeedbackLoopLayout);
     desc.extensions
         .insert(VkExtension::ExtRasterizationOrderAttachmentAccess);
     desc.features
@@ -748,8 +749,7 @@ fn two_plane_alpha_fetch_falls_back_to_feedback_loop_past_input_slot_3() {
         Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm)),
     ];
     let mut inputs = fetch_inputs(&four, p);
-    inputs.input_attachments =
-        crate::pipeline::color_writes::input_attachments(&four, false, p);
+    inputs.input_attachments = crate::pipeline::color_writes::input_attachments(&four, false, p);
     assert!(
         inputs.input_attachments.contains_key(&0) && !inputs.input_attachments.contains_key(&4),
         "slot 4 sits past IN_PLACE_COLORS: {:?}",
@@ -802,7 +802,10 @@ fn two_plane_alpha_fetch_falls_back_to_feedback_loop_past_input_slot_3() {
     let bare = compile_with(&blend, "exf_fetch_blend", p, &bare_inputs)
         .expect("3-color bare two-plane fetch");
     assert!(bare.interface.in_place_colors.is_empty());
-    assert_eq!(own.interface.push.fields.len(), bare.interface.push.fields.len());
+    assert_eq!(
+        own.interface.push.fields.len(),
+        bare.interface.push.fields.len()
+    );
     link_and_validate(&bare, p).expect("3-color bare spirv-val");
 }
 

@@ -504,9 +504,19 @@ fn bgr10_source_color_dst_uses_shader_blend_without_dual_src_blend() {
         let b = ExtendedUnormBlend::of(&bgr);
 
         assert!(!covered_on(PixelFormat::BGR10XR, &b, true, &no_dual));
-        assert!(shader_blend_supported(PixelFormat::BGR10XR, &b, true, &no_dual));
+        assert!(shader_blend_supported(
+            PixelFormat::BGR10XR,
+            &b,
+            true,
+            &no_dual
+        ));
         assert!(covered_on(PixelFormat::BGR10XR, &b, true, &dual));
-        assert!(!shader_blend_supported(PixelFormat::BGR10XR, &b, true, &dual));
+        assert!(!shader_blend_supported(
+            PixelFormat::BGR10XR,
+            &b,
+            true,
+            &dual
+        ));
     }
 
     // BGR10_XR with SourceAlpha/OneMinusSourceAlpha continues via fixed-function first_alpha.
@@ -517,7 +527,12 @@ fn bgr10_source_color_dst_uses_shader_blend_without_dual_src_blend() {
     bgr_alpha.rgb_blend_operation = O::Add;
     let b_alpha = ExtendedUnormBlend::of(&bgr_alpha);
     assert!(covered_on(PixelFormat::BGR10XR, &b_alpha, true, &no_dual));
-    assert!(!shader_blend_supported(PixelFormat::BGR10XR, &b_alpha, true, &no_dual));
+    assert!(!shader_blend_supported(
+        PixelFormat::BGR10XR,
+        &b_alpha,
+        true,
+        &no_dual
+    ));
 
     // BGRA10_XR also falls back to the shader without a second output.
     let mut bgra = ColorAttachmentDescriptor::new(PixelFormat::BGRA10XR);
@@ -527,7 +542,12 @@ fn bgr10_source_color_dst_uses_shader_blend_without_dual_src_blend() {
     bgra.rgb_blend_operation = O::Add;
     let b_bgra = ExtendedUnormBlend::of(&bgra);
     assert!(!covered_on(PixelFormat::BGRA10XR, &b_bgra, false, &no_dual));
-    assert!(shader_blend_supported(PixelFormat::BGRA10XR, &b_bgra, false, &no_dual));
+    assert!(shader_blend_supported(
+        PixelFormat::BGRA10XR,
+        &b_bgra,
+        false,
+        &no_dual
+    ));
 }
 
 /// `BGRA10_XR`'s source-over, whose destination factors Vulkan reads from a second output, takes

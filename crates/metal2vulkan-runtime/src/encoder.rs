@@ -2,7 +2,7 @@
 
 use crate::alias::Placement;
 use crate::arena;
-use crate::bound::{Descriptor, null};
+use crate::bound::{null, Descriptor};
 use crate::buffer::{Buffer, BufferInner, BufferObject};
 use crate::command::{Building, CommandBuffer, Owed, Unbound};
 use crate::counters::{Gauge, Metric};
@@ -20,22 +20,22 @@ use crate::kernel_map::{Aliases, Chroma};
 use crate::memory::BlockId;
 use crate::over::{self, Reached, Span};
 use crate::pipeline::{
-    Compiled, ComputePipelineState, FieldValue, Form, Interface, Kernel, Need, PUSH_STAGES, Place,
-    SQUARE, VariantRefusal, Which, address_word,
+    address_word, Compiled, ComputePipelineState, FieldValue, Form, Interface, Kernel, Need, Place,
+    VariantRefusal, Which, PUSH_STAGES, SQUARE,
 };
 use crate::record::Reach;
-use crate::ring::{CHUNK, Placed};
+use crate::ring::{Placed, CHUNK};
 use crate::sampler::SamplerState;
 use crate::texture::{DeclaredHeaps, Region, StorageGap, Texture, TextureObject};
 use ash::vk;
+use metal2vulkan::metal::format::{integer_channels_word, BICUBIC_TEXELS_UNBOUND};
 use metal2vulkan::metal::TextureUsage;
-use metal2vulkan::metal::format::{BICUBIC_TEXELS_UNBOUND, integer_channels_word};
 use metal2vulkan::pipeline::{
-    DEEP_THREADGROUP, GRID_TILE_THREADS, Stage, grid_tile, nonuniform_region_bytes, region_bytes,
+    grid_tile, nonuniform_region_bytes, region_bytes, Stage, DEEP_THREADGROUP, GRID_TILE_THREADS,
 };
 use std::ops::BitOr;
-use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::Arc;
 
 /// Metal's count of buffer argument table entries per stage.
 pub(crate) const BUFFER_SLOTS: u32 = 31;

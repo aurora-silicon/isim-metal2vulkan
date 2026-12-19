@@ -796,8 +796,14 @@ impl CommandBuffer {
                 heaps: Vec::new(),
                 reach: None,
             };
-            let ranges =
-                Ranges::of(&gpu.kept, &gpu.blocks, &gpu.read_blocks, &recorded, false, false);
+            let ranges = Ranges::of(
+                &gpu.kept,
+                &gpu.blocks,
+                &gpu.read_blocks,
+                &recorded,
+                false,
+                false,
+            );
             Ok(Some(RetainedSharedRanges(
                 ranges.map_or_else(Vec::new, |ranges| ranges.reached),
             )))

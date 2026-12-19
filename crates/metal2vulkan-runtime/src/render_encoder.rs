@@ -136,12 +136,12 @@
 use crate::alias::{self, Placement};
 use crate::buffer::{Buffer, BufferInner, BufferObject};
 use crate::command::{Building, CommandBuffer, Unbound};
-use crate::counters::{Gauge, Metric, home_moves};
-use crate::depth_stencil::{BitDraws, DepthStencilState, EVERY_FRAGMENT, Face, Tests};
+use crate::counters::{home_moves, Gauge, Metric};
+use crate::depth_stencil::{BitDraws, DepthStencilState, Face, Tests, EVERY_FRAGMENT};
 use crate::device::Core;
 use crate::encoder::{
-    BUFFER_SLOTS, Declared, Resource, ResourceUsage, SAMPLER_SLOTS, TEXTURE_SLOTS, check_alignment,
-    check_usage, merge,
+    check_alignment, check_usage, merge, Declared, Resource, ResourceUsage, BUFFER_SLOTS,
+    SAMPLER_SLOTS, TEXTURE_SLOTS,
 };
 use crate::error::{
     AttachmentReadCause, ChromaPairsGap, DrawKind, Error, Gap, IndirectCommandsKind, Limit,
@@ -156,14 +156,14 @@ use crate::memory::BlockId;
 use crate::mesh_draw::{self, Launch, MeshCall, MeshGrid};
 use crate::over::{self, Reached};
 use crate::pass::{
-    LoadAction, Pass, RenderPassDescriptor, StandIn, StoreAction, Target, VisibilityResultType,
-    YCbCrTarget, layout_barrier, ops, resolving,
+    layout_barrier, ops, resolving, LoadAction, Pass, RenderPassDescriptor, StandIn, StoreAction,
+    Target, VisibilityResultType, YCbCrTarget,
 };
-use crate::pipeline::{FieldValue, PUSH_STAGES, address_word};
-use crate::record::{Reach, memory_barrier};
+use crate::pipeline::{address_word, FieldValue, PUSH_STAGES};
+use crate::record::{memory_barrier, Reach};
 use crate::render::{
-    BindingStride, DrawBinding, DrawPlace, Draws, FRAGMENT, MESH, OBJECT, OffsetLayout, OffsetUse,
-    Raster, RenderPipelineState, TABLES, VERTEX,
+    BindingStride, DrawBinding, DrawPlace, Draws, OffsetLayout, OffsetUse, Raster,
+    RenderPipelineState, FRAGMENT, MESH, OBJECT, TABLES, VERTEX,
 };
 use crate::ring::Placed;
 use crate::sampler::SamplerState;
@@ -180,11 +180,11 @@ use metal2vulkan::metal::{
     TriangleFillMode, Winding,
 };
 use metal2vulkan::pipeline::{
-    ConvertedPlanes, IN_PLACE, IN_PLACE_COLORS, INPUT_ATTACHMENT_SET, OwnKernel, PrecisionNote,
-    Stage, YCbCrDraw, YCbCrStoreBlock, in_place_word,
+    in_place_word, ConvertedPlanes, OwnKernel, PrecisionNote, Stage, YCbCrDraw, YCbCrStoreBlock,
+    INPUT_ATTACHMENT_SET, IN_PLACE, IN_PLACE_COLORS,
 };
-use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::Arc;
 
 /// `MTLViewport`: an origin and size in pixels, and a depth range.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1084,8 +1084,7 @@ impl Declarations {
     fn reads(&self, texture: &Texture) -> bool {
         let hazard = texture.hazard_id();
         (self.each.iter()).any(|&([id, _], access, ..)| id == hazard && access.reads())
-            || (TextureObject::object(texture).heap_block())
-                .is_some_and(|b| self.heaps.contains(b))
+            || (TextureObject::object(texture).heap_block()).is_some_and(|b| self.heaps.contains(b))
     }
 }
 
@@ -2134,9 +2133,11 @@ impl RenderCommandEncoder {
                 continue;
             };
             if stored {
-                if let (true, Some(alias), Some(slots)) =
-                    (lowered[table], texture.alias(), aliases.slots.get_mut(table))
-                {
+                if let (true, Some(alias), Some(slots)) = (
+                    lowered[table],
+                    texture.alias(),
+                    aliases.slots.get_mut(table),
+                ) {
                     slots.push((slot, alias.form));
                 }
             } else if let Some(codes) = texture.sampled_codes() {
@@ -7050,12 +7051,7 @@ impl RenderCommandEncoder {
         let own = {
             let building = (self.building.as_ref())
                 .expect("an encoder holds its command buffer's recording until it ends");
-            crate::render_pass::begun_for(
-                building.device.core(),
-                &self.pass,
-                true,
-                allow_discard,
-            )?
+            crate::render_pass::begun_for(building.device.core(), &self.pass, true, allow_discard)?
         };
         if !self.begun {
             let building = (self.building.as_mut())

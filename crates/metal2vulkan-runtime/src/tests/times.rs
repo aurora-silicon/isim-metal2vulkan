@@ -151,7 +151,10 @@ fn an_early_pairing_keeps_the_latest_end_across_tick_wrap() {
     let seen = 5_001_000_000;
     let before = u64::from(u32::MAX) - 7;
     pair.check_end(&ticks, 6, 5_000_000_000, seen, [6, before]);
-    assert_eq!(pair.place(&ticks, (before, 6), (0, seen)), (seen - 14, seen));
+    assert_eq!(
+        pair.place(&ticks, (before, 6), (0, seen)),
+        (seen - 14, seen)
+    );
 }
 
 /// A device without clock calibration pairs its clocks at completions (`Calibration::seen`): the

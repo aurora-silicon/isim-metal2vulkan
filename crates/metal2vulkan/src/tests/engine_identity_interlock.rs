@@ -197,7 +197,10 @@ fn a_consumer_that_takes_raster_order_groups_unordered_compiles_them_without_the
     let p = pipeline(&without, &examples, &groups, "rog_buffer")
         .unwrap_or_else(|e| panic!("rog_buffer taken unordered: {e}"));
     let m = fragment(&p);
-    assert!(!interlocks(&m.spirv), "rog_buffer taken unordered: no interlock");
+    assert!(
+        !interlocks(&m.spirv),
+        "rog_buffer taken unordered: no interlock"
+    );
     assert!(
         (m.precision_notes).contains(&PrecisionNote::UnorderedRasterOrderGroup),
         "rog_buffer taken unordered: {:?}",
@@ -213,7 +216,11 @@ fn a_consumer_that_takes_raster_order_groups_unordered_compiles_them_without_the
     assert!(!with.profile().fragment().unordered_raster_order);
     let ordered = pipeline(&with, &examples, &groups, "rog_buffer")
         .unwrap_or_else(|e| panic!("rog_buffer with the interlock: {e}"));
-    assert!(interlocks(&fragment(&ordered).spirv), "rog_buffer runs in the interlock");
-    assert!(!(fragment(&ordered).precision_notes)
-        .contains(&PrecisionNote::UnorderedRasterOrderGroup));
+    assert!(
+        interlocks(&fragment(&ordered).spirv),
+        "rog_buffer runs in the interlock"
+    );
+    assert!(
+        !(fragment(&ordered).precision_notes).contains(&PrecisionNote::UnorderedRasterOrderGroup)
+    );
 }

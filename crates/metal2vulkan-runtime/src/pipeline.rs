@@ -1883,7 +1883,8 @@ pub(crate) fn created_through_cache(
     let cache = creation.handle();
     // A driver whose compiler faults over the shader (Android's run in this process) fails the
     // one pipeline, not the process.
-    let made = crate::driver_guard::guarded(|| timed_creation(core, |feedback| create(cache, feedback)));
+    let made =
+        crate::driver_guard::guarded(|| timed_creation(core, |feedback| create(cache, feedback)));
     drop(creation);
     let made = match made {
         Ok(made) => made,

@@ -4776,10 +4776,10 @@ pub(crate) fn free_all(core: &mut Core) {
 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
 mod retirement_recheck {
     use super::*;
-    use crate::tests::command::on_device::{PATIENCE, within};
+    use crate::tests::command::on_device::{within, PATIENCE};
     use crate::tests::devices_of_the_cfgs_kind;
     use crate::{Device, DeviceOptions, Gauges};
-    use std::sync::{Barrier, mpsc};
+    use std::sync::{mpsc, Barrier};
     use std::thread;
 
     struct Unpark<'a>(&'a Barrier);
@@ -4865,11 +4865,9 @@ mod retirement_recheck {
                     .expect("the retirement wait window");
                 let live = changed.then(|| take(2 * ALLOCATION_LEN));
                 let state = pool.lock();
-                assert!(
-                    state.allocations[MemoryClass::Private.index()]
-                        .iter()
-                        .any(|allocation| allocation.id == original && allocation.live == 0)
-                );
+                assert!(state.allocations[MemoryClass::Private.index()]
+                    .iter()
+                    .any(|allocation| allocation.id == original && allocation.live == 0));
                 assert_eq!(
                     matches!(
                         pool.rule(&state, MemoryClass::Private, pass),

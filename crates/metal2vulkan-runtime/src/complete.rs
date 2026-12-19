@@ -1443,13 +1443,12 @@ pub(crate) fn run(core: Arc<Core>) {
         // the signal, by the rest of its submission, but it is not a spin (Turnip's KGSL timeline
         // `WAIT_ANY` polls in userspace). An event with no batch in flight keeps the timeline wait.
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        let sync_target = target
-            .and_then(|t| {
-                let sync = done.sync_wait.get()?;
-                let (_, fd) = state.syncs.iter().find(|(v, _)| *v == t)?;
-                drain_eventfd(&sync.wake_fd);
-                Some((sync, Arc::clone(fd)))
-            });
+        let sync_target = target.and_then(|t| {
+            let sync = done.sync_wait.get()?;
+            let (_, fd) = state.syncs.iter().find(|(v, _)| *v == t)?;
+            drain_eventfd(&sync.wake_fd);
+            Some((sync, Arc::clone(fd)))
+        });
         drop(state);
         let wait_timelines = || {
             let wait = vk::SemaphoreWaitInfo::default()

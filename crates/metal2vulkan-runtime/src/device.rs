@@ -959,8 +959,7 @@ impl Device {
         let mut features = vk::PhysicalDeviceFeatures2::default()
             .features(core)
             .push_next(&mut vulkan11)
-            .push_next(&mut vulkan12)
-            ;
+            .push_next(&mut vulkan12);
         // An optional extension's structure goes in only where the extension is enabled.
         let enabled = |name: &std::ffi::CStr| capabilities.extensions.contains(&name);
         if !below {
