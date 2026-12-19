@@ -511,6 +511,52 @@ fn nearest_even(
 /// writes or reads are the pipeline's ([`wanted_alpha_in_red`]), and its texture writes
 /// that Metal's mode 2 stores otherwise compiled under the pipeline's `textureWriteRoundingMode`
 /// (`StageIo::texture_write_rounding`), else `NeedsInput(ColorWrites)`.
+/// Whether a render pipeline whose color attachments are `colors` stores nothing of what a fragment
+/// function writes to color `c`: it has no attachment there, or it blends a second output
+/// (dual-source blending, a `Source1` factor at some attachment) and `c`'s attachment, which blends
+/// none, takes an empty write mask, so Metal stores none of `c` (but color 0 under alpha to
+/// coverage, `alpha_to_coverage`, whose alpha the coverage reads). Vulkan admits no output past
+/// `maxFragmentDualSrcAttachments` (1 on most devices, Direct3D 12's too) beside a second output
+/// (VUID-RuntimeSpirv-Fragment-06427), so such a color keeps no output variable
+/// (`LoweringInputs::unattached_colors`): QuartzCore's `path_blit_frag_lph` writes color 1 under
+/// an empty mask beside its blended second output at color 0.
+pub(crate) fn stored_nowhere(
+    colors: &[Option<ColorAttachmentDescriptor>],
+    alpha_to_coverage: bool,
+    c: u32,
+) -> bool {
+    if alpha_to_coverage && c == 0 {
+        return false;
+    }
+    let Some(a) = colors.get(c as usize).copied().flatten() else {
+        return true;
+    };
+    let dual = colors.iter().flatten().any(blends_second_output);
+    dual && a.write_mask.is_empty() && !blends_second_output(&a)
+}
+
+/// Whether Metal's blend at attachment `a` reads the fragment function's second output.
+fn blends_second_output(a: &ColorAttachmentDescriptor) -> bool {
+    use metal::BlendFactor as F;
+    a.blending_enabled
+        && [
+            a.source_rgb_blend_factor,
+            a.destination_rgb_blend_factor,
+            a.source_alpha_blend_factor,
+            a.destination_alpha_blend_factor,
+        ]
+        .into_iter()
+        .any(|f| {
+            matches!(
+                f,
+                F::Source1Color
+                    | F::OneMinusSource1Color
+                    | F::Source1Alpha
+                    | F::OneMinusSource1Alpha
+            )
+        })
+}
+
 pub(crate) fn check(
     fragment: Option<&FunctionArtifact>,
     colors: &[Option<ColorAttachmentDescriptor>],
@@ -521,9 +567,8 @@ pub(crate) fn check(
         return Ok(());
     };
     let io = &fragment.interface.io;
-    let unattached = io.unattached_colors.iter().all(|&c| {
-        colors.get(c as usize).copied().flatten().is_none() && !(alpha_to_coverage && c == 0)
-    });
+    let unattached =
+        (io.unattached_colors.iter()).all(|&c| stored_nowhere(colors, alpha_to_coverage, c));
     if writes_hold(
         fragment,
         colors,

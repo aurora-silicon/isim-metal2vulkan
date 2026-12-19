@@ -2453,8 +2453,9 @@ fn signed_colors_fetched(
 }
 
 /// The colors the specialized fragment entry `spec` writes (either dual-source index) that a
-/// render pipeline whose color attachments are `colors` has no attachment for
-/// (`LoweringInputs::unattached_colors`), but color 0 under alpha to coverage
+/// render pipeline whose color attachments are `colors` stores nothing of
+/// (`LoweringInputs::unattached_colors`, `color_writes::stored_nowhere`): no attachment, or an
+/// empty write mask beside a blended second output; but color 0 under alpha to coverage
 /// (`alpha_to_coverage`), whose alpha Metal's coverage reads with or without the attachment.
 pub(crate) fn unattached_colors_written(
     spec: &air::Entry,
@@ -2474,8 +2475,7 @@ pub(crate) fn unattached_colors_written(
             } => Some(a),
             _ => None,
         })
-        .filter(|&a| !(alpha_to_coverage && a == 0))
-        .filter(|&a| colors.get(a as usize).copied().flatten().is_none())
+        .filter(|&a| crate::pipeline::color_writes::stored_nowhere(colors, alpha_to_coverage, a))
         .collect()
 }
 

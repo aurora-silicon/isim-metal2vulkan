@@ -479,7 +479,10 @@ pub struct LoweringInputs {
     #[cfg_attr(feature = "serde", serde(default))]
     pub addressed_function_tables: bool,
     /// Colors the fragment function's render pipeline has no attachment for, by color index:
-    /// plain Metal discards what the function writes there. The function keeps no output variable
+    /// plain Metal discards what the function writes there. Also the colors whose attachment takes
+    /// an empty write mask in a pipeline that blends a second output, which Metal stores nothing of
+    /// either, and which Vulkan admits no output for past `maxFragmentDualSrcAttachments`
+    /// (`pipeline::color_writes::stored_nowhere`). The function keeps no output variable
     /// at each it writes, its writes stored nowhere, so the pipeline writes no location without a
     /// color attachment (`StageIo::unattached_colors`). `Device::compile_render_pipeline` sets it
     /// for a `Function` fragment stage to the colors it writes without an attachment, but color 0
