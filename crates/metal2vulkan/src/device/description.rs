@@ -64,7 +64,7 @@ pub struct DeviceDescription {
     pub allocation: AllocationLimits,
     /// The consumer takes a fragment function's raster order groups unordered where the device
     /// has no `fragmentShaderPixelInterlock`: the function compiles without the interlock, and
-    /// notes [`PrecisionNote::UnorderedRasterOrderGroup`](crate::PrecisionNote). False (the
+    /// notes [`PrecisionNote::UnorderedRasterOrderGroup`](crate::pipeline::PrecisionNote). False (the
     /// default): such a function is refused (`Unsupported{RasterOrderGroups}`). A choice of the
     /// consumer, not a fact of the device; read into the profile
     /// ([`FragmentCaps::unordered_raster_order`](crate::device::FragmentCaps)), so artifacts of

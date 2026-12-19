@@ -2475,8 +2475,8 @@ fn two_plane_multiply_at_color_slot_4_keeps_fixed_blend_on_mixed_profile() {
     let mixed = device.profile().clone();
 
     let mut r = RenderLinkInputs::new();
-    for slot in 0..4 {
-        r.color_attachments[slot] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
+    for slot in &mut r.color_attachments[..4] {
+        *slot = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
     }
     let mut mul = ColorAttachmentDescriptor::new(PixelFormat::RGB10A82PXR10);
     mul.blending_enabled = true;

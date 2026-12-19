@@ -1606,7 +1606,7 @@ pub struct Capabilities {
     /// colour aspect where it reads an attachment through the loop and to none elsewhere; a read
     /// at its fragments' own pixels after draws Metal orders before it waits on one by-region
     /// barrier inside the rendering, which local reads allow. When
-    /// [`render_pass_inputs`](Self::render_pass_inputs) also holds (because
+    /// `render_pass_inputs()` also holds (because
     /// [`raster_order`](Self::raster_order) holds without
     /// [`tile_image_color_read`](Self::tile_image_color_read)), passes use ordered subpass input
     /// attachments while keeping the feedback loop enabled as a fallback for reads whose planes
@@ -1644,7 +1644,7 @@ pub struct Capabilities {
     /// `rasterizationOrderColorAttachmentAccess`, which device creation then enables: a fragment
     /// function's `[[color(n)]]` read in place through an input attachment sees the colour writes
     /// of earlier primitives of its own draw at its pixel, as Metal orders it. Used whenever
-    /// [`render_pass_inputs`](Self::render_pass_inputs) holds. Where it does not hold, such a read
+    /// `render_pass_inputs()` holds. Where it does not hold, such a read
     /// sees earlier draws alone (`PrecisionNote::UnorderedFetchWithinDraw`).
     pub raster_order: bool,
     /// The driver bugs the runtime works around on this device's driver, each a row of its

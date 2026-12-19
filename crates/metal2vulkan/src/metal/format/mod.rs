@@ -2088,7 +2088,7 @@ pub(crate) fn extended_unorm_field(sixteen: bool) -> (f32, f32, f32) {
 }
 
 /// Whether an image of `format` holding `pf` (one of the formats held as the UNORM codes of their
-/// bits, [`extended_unorm`]) has red and blue exchanged where `pf`'s own holding has not:
+/// bits, `extended_unorm`) has red and blue exchanged where `pf`'s own holding has not:
 /// `BGR10_XR` and `RGB10A8_2P_XR10`'s color plane in `A2B10G10R10_UNORM_PACK32`, on a device that
 /// lacks `A2R10G10B10_UNORM_PACK32` for the usages. The bytes are Metal's all the same (copies,
 /// blits, an IOSurface's memory and the CPU see them unchanged) and a sampled view exchanges the
