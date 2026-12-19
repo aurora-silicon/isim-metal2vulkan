@@ -25,11 +25,12 @@
 //! type's `HOST_COHERENT` speaks only for the mappings Vulkan makes, and no Vulkan query says
 //! whether the driver's GPU mapping of a dma-buf from another driver sees the host's caches. So
 //! the Shared type's flag is a proxy, and the refusal errs to the safe side: where it refuses, a
-//! pointer import of the same pages is coherent by its type's flag. On one device it refuses, a
+//! pointer import of the same pages follows its own rule. On one device it refuses, a
 //! Meteor Lake GPU under Mesa's Intel driver and the i915 kernel driver, the kernel driver maps
-//! such a dma-buf with no cache coherency, and its pointer import (userptr) snoops. Host memory is
-//! imported into the first type the pointer's query offers that is host-visible and
-//! host-coherent, on every device.
+//! such a dma-buf with no cache coherency, and its pointer import (userptr) snoops.
+//! [`Device::import_host_memory`] prefers a host-visible, host-coherent type. Its fallback on
+//! aarch64 Android with ARM's proprietary driver requires a mapping at the original address
+//! and active Shared coherence tracking.
 
 use crate::block::Block;
 #[cfg(unix)]
@@ -90,6 +91,14 @@ pub(crate) struct Imports {
     pub(crate) sparse: Option<Sparse>,
     /// The host-visible and host-coherent memory types, one bit each.
     pub(crate) coherent: u32,
+    /// The host-visible memory types (coherent or not), one bit each.
+    pub(crate) host_visible: u32,
+    /// The host-visible and host-cached memory types, one bit each.
+    pub(crate) host_cached: u32,
+    /// Whether host-pointer imports may fall back to a non-coherent `HOST_VISIBLE` type mapped
+    /// in-place via `vkMapMemory` and maintained by `Coherence` (gated in `device.rs` to
+    /// aarch64 Android PIPT caches + ARM proprietary Mali driver with active Shared coherence).
+    pub(crate) non_coherent_host_import: bool,
     /// What the dma-buf rule reads of the device's memory types ([`dma_buf_type`]).
     #[cfg(unix)]
     pub(crate) dma_buf_types: DmaBufTypes,
@@ -145,6 +154,7 @@ impl Imports {
         device: &ash::Device,
         extensions: &[&std::ffi::CStr],
         memory: &vk::PhysicalDeviceMemoryProperties,
+        non_coherent_host_import: bool,
     ) -> Imports {
         let enabled = |name: &std::ffi::CStr| extensions.contains(&name);
         let importable = |handle: ImportHandle| {
@@ -186,6 +196,21 @@ impl Imports {
             .zip(memory.memory_types_as_slice())
             .filter(|(_, kind)| kind.property_flags.contains(COHERENT))
             .fold(0, |bits, (index, _)| bits | 1 << index);
+        let host_visible = (0u32..)
+            .zip(memory.memory_types_as_slice())
+            .filter(|(_, kind)| {
+                kind.property_flags
+                    .contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
+            })
+            .fold(0, |bits, (index, _)| bits | 1 << index);
+        let host_cached = (0u32..)
+            .zip(memory.memory_types_as_slice())
+            .filter(|(_, kind)| {
+                kind.property_flags.contains(
+                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_CACHED,
+                )
+            })
+            .fold(0, |bits, (index, _)| bits | 1 << index);
         #[cfg(unix)]
         let dma_buf_types = DmaBufTypes::of(memory.memory_types_as_slice());
         Imports {
@@ -195,6 +220,9 @@ impl Imports {
             #[cfg(unix)]
             sparse: None,
             coherent,
+            host_visible,
+            host_cached,
+            non_coherent_host_import,
             #[cfg(unix)]
             dma_buf_types,
         }
@@ -678,6 +706,32 @@ pub(crate) fn host_type(offered: u32, listed: u32, coherent: u32) -> Option<u32>
     (bits != 0).then(|| bits.trailing_zeros())
 }
 
+/// Host-memory type selection: prefers a `coherent` type (returning `vk_mapped = false`), and
+/// where none is offered and `allow_non_coherent` holds (the device already maintains Shared
+/// coherence via `vkFlushMappedMemoryRanges` / `vkInvalidateMappedMemoryRanges`), falls back to
+/// a `host_visible` type (preferring `host_cached`) with `vk_mapped = true`.
+pub(crate) fn host_type_for(
+    offered: u32,
+    listed: u32,
+    coherent: u32,
+    host_visible: u32,
+    host_cached: u32,
+    allow_non_coherent: bool,
+) -> Option<(u32, bool)> {
+    if let Some(index) = host_type(offered, listed, coherent) {
+        return Some((index, false));
+    }
+    if !allow_non_coherent {
+        return None;
+    }
+    let cached = offered & listed & host_visible & host_cached;
+    if cached != 0 {
+        return Some((cached.trailing_zeros(), true));
+    }
+    let visible = offered & listed & host_visible;
+    (visible != 0).then(|| (visible.trailing_zeros(), true))
+}
+
 impl Device {
     /// `newBufferWithBytesNoCopy:length:options:deallocator:`'s memory, from a Linux dma-buf: a
     /// block over the first `len` bytes of the dma-buf `fd`, for the consumer to place buffers in
@@ -721,8 +775,8 @@ impl Device {
     /// the rule does not take refuses it, and so does a device whose Shared memory type is not
     /// host-coherent, whatever it offers: the consumer writes the pages through its own cached
     /// mapping, and no Vulkan query says whether the driver's mapping of the dma-buf sees the
-    /// host's caches. The consumer chooses what comes next; a pointer import of the same pages
-    /// ([`Device::import_host_memory`]) takes a host-coherent type by its flag.
+    /// host's caches. The consumer can try [`Device::import_host_memory`] where its pointer
+    /// import rules allow it.
     ///
     /// Err: [`Limit::NoImport`] where the device does not import a dma-buf;
     /// [`Limit::ImportCoherence`] where the device's Shared memory type is not host-coherent;
@@ -791,6 +845,7 @@ impl Device {
         let own = Own::Import {
             handle,
             memory_type: index,
+            vk_mapped: false,
         };
         match unsafe { memory::import(core, &info, handle.vk(), None, own) } {
             Ok(memory) => {
@@ -1041,8 +1096,14 @@ impl Device {
     ///
     /// It imports into the first memory type the pointer's query
     /// (`vkGetMemoryHostPointerPropertiesEXT`) offers that is host-visible and host-coherent and
-    /// that the buffer's memory requirements list, and returns the block with the index of that
-    /// type. Every refusal comes before any allocation is attempted, with nothing imported. A
+    /// that the buffer's memory requirements list. When none is host-coherent and
+    /// `non_coherent_host_import` is enabled (aarch64 Android PIPT caches + ARM proprietary Mali
+    /// driver with active Shared `Coherence`), it falls back to the first host-visible type
+    /// (preferring host-cached), maps the imported `VkDeviceMemory` whole via `vkMapMemory`, and
+    /// verifies the returned mapping pointer matches `pointer` in-place before accepting the
+    /// import. Returns the block with the index of that type. Every refusal comes before any
+    /// allocation is attempted (or undoes the import cleanly if `vkMapMemory` fails or does not
+    /// map in-place), with nothing imported. A
     /// driver may refuse memory of some kinds at the import itself (RADV, Mesa 26.2, refused the
     /// pages of a shared mapping of a memfd with `VK_ERROR_INVALID_EXTERNAL_HANDLE`, after its
     /// query offered a type), which returns its [`Error::Vulkan`] with nothing imported.
@@ -1113,13 +1174,19 @@ impl Device {
         .map_err(Error::vulkan("vkGetMemoryHostPointerPropertiesEXT"))?;
         let needs = memory::import_requirements(core, len, handle.vk());
         let offered = properties.memory_type_bits;
-        let index = host_type(offered, needs.memory_type_bits, core.imports.coherent).ok_or(
-            Error::Limit(Limit::ImportType {
-                handle,
-                offered,
-                listed: needs.memory_type_bits,
-            }),
-        )?;
+        let (index, vk_mapped) = host_type_for(
+            offered,
+            needs.memory_type_bits,
+            core.imports.coherent,
+            core.imports.host_visible,
+            core.imports.host_cached,
+            core.imports.non_coherent_host_import,
+        )
+        .ok_or(Error::Limit(Limit::ImportType {
+            handle,
+            offered,
+            listed: needs.memory_type_bits,
+        }))?;
         check_size(handle, len, &needs)?;
         let mut import = vk::ImportMemoryHostPointerInfoEXT::default()
             .handle_type(handle.vk())
@@ -1141,6 +1208,7 @@ impl Device {
                 Own::Import {
                     handle,
                     memory_type: index,
+                    vk_mapped,
                 },
             )
         }

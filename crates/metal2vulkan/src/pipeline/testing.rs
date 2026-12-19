@@ -129,6 +129,18 @@ pub fn profile_without(
     Ok(dev.profile().clone())
 }
 
+/// Committed profile `stem` with `features` besides its own: a floor device with a feature the
+/// runtime's floor leaves optional, for one.
+pub fn profile_adding(
+    stem: &str,
+    features: &[crate::device::requirements::VkFeature],
+) -> Result<DeviceProfile, String> {
+    let mut desc = description(stem)?;
+    desc.features.extend(features.iter().copied());
+    let dev = Device::from_queries(desc).map_err(|e| format!("{stem}: {e}"))?;
+    Ok(dev.profile().clone())
+}
+
 /// Committed profile `stem` with `storage` storage buffers a stage
 /// (`maxPerStageDescriptorStorageBuffers`).
 pub fn profile_with_storage_buffers(stem: &str, storage: u32) -> Result<DeviceProfile, String> {
@@ -213,7 +225,11 @@ pub fn fragment_inputs(
     inputs.color_writes = crate::pipeline::color_writes::color_writes(
         0..r.color_attachments.len() as u32,
         &r.color_attachments,
-        (r.alpha_to_coverage, r.texture_write_rounding_mode),
+        (
+            r.alpha_to_coverage,
+            r.alpha_to_one,
+            r.texture_write_rounding_mode,
+        ),
         p,
     );
     inputs.extended_range_colors = crate::pipeline::color_writes::extended_range_colors(
@@ -221,7 +237,7 @@ pub fn fragment_inputs(
         r.texture_write_rounding_mode,
     );
     inputs.extended_unorm_colors =
-        crate::pipeline::color_writes::extended_unorm_colors(&r.color_attachments);
+        crate::pipeline::color_writes::extended_unorm_colors(&r.color_attachments, p);
     inputs.word_colors =
         crate::pipeline::color_writes::word_colors(&r.color_attachments, r.alpha_to_coverage, p);
     inputs.rotated_colors = crate::pipeline::color_writes::rotated_colors(&r.color_attachments, p);

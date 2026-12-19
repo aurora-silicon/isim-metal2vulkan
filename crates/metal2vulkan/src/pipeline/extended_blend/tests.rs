@@ -104,6 +104,7 @@ fn blend(src: BlendFactor, dst: BlendFactor, op: BlendOperation) -> ExtendedUnor
 /// an uncovered one is a factor or an operation the module refuses.
 #[test]
 fn every_factor_pair_and_operation_is_classified_at_the_corners() {
+    let p = crate::pipeline::testing::profile("moltenvk-m3").expect("unordered profile");
     let factors: Vec<BlendFactor> = BlendFactor::ALL
         .iter()
         .copied()
@@ -125,11 +126,11 @@ fn every_factor_pair_and_operation_is_classified_at_the_corners() {
                 for &op in &operations {
                     let b = blend(src, dst, op);
                     let what = format!("{pf:?} {src:?} {dst:?} {op:?}");
-                    if !covered(pf, &b) {
+                    if !covered(pf, &b, &p) {
                         let refused = op == BlendOperation::ReverseSubtract
                             || (op != BlendOperation::Min
                                 && op != BlendOperation::Max
-                                && (!folds(pf, src) || read(pf, dst, false).is_none()));
+                                && (!folds(pf, src) || read(pf, dst, false, false).is_none()));
                         assert!(refused, "{what}: uncovered");
                         counted[0] += 1;
                         continue;
@@ -170,6 +171,7 @@ fn every_factor_pair_and_operation_is_classified_at_the_corners() {
 /// of the source's color do not; one and zero, added, carries no note.
 #[test]
 fn the_named_blends_hold_the_window_or_not() {
+    let p = crate::pipeline::testing::profile("moltenvk-m3").expect("profile");
     use BlendFactor as F;
     use BlendOperation as O;
     for pf in [PixelFormat::BGR10XR, PixelFormat::BGRA10XR] {
@@ -198,7 +200,7 @@ fn the_named_blends_hold_the_window_or_not() {
             ),
             ("modulate", blend(F::Zero, F::SourceColor, O::Add), false),
         ] {
-            assert!(covered(pf, &b), "{pf:?} {name}");
+            assert!(covered(pf, &b, &p), "{pf:?} {name}");
             assert_eq!(window_holds(pf, &b), holds, "{pf:?} {name}");
             assert_eq!(
                 notes(pf, &b).contains(&PrecisionNote::ExtendedRangeBlendWindow),
@@ -308,7 +310,13 @@ fn two_plane_blends_split_between_the_planes() {
     let mut mask = two_plane(F::DestinationColor, F::Zero, O::Add);
     mask.source_alpha_blend_factor = F::Zero;
     mask.destination_alpha_blend_factor = F::One;
-    let b = extended_blend(&mask, &p).expect("multiply").expect("blend");
+    let unordered = crate::pipeline::testing::profile("moltenvk-m3").expect("unordered profile");
+    let factors = ExtendedUnormBlend::of(&mask);
+    assert!(covered(mask.pixel_format, &factors, &unordered));
+    assert!(!covered(mask.pixel_format, &factors, &p));
+    let b = extended_blend(&mask, &unordered)
+        .expect("multiply")
+        .expect("blend");
     assert_eq!(
         (
             b.state.src_color,
@@ -320,7 +328,9 @@ fn two_plane_blends_split_between_the_planes() {
     );
     assert_eq!(b.state.color_op, vk::BlendOp::ADD);
     assert_eq!(b.lanes, None);
-    let alpha = plane_blend(&mask, &p).expect("keep alpha").expect("blend");
+    let alpha = plane_blend(&mask, &unordered)
+        .expect("keep alpha")
+        .expect("blend");
     assert_eq!((alpha.src_color, alpha.dst_color), (V::ZERO, V::ONE));
     // The alpha plane.
     for (name, c, want) in [
@@ -374,4 +384,178 @@ fn two_plane_blends_split_between_the_planes() {
     }
     let e = plane_blend(&two_plane(F::One, F::Source1Alpha, O::Add), &p).expect_err("second");
     assert!(two_plane_refusal(&e), "{e}");
+}
+
+/// Multi-attachment `BGR10_XR` (and any profile without `dualSrcBlend`) falls back to reading
+/// source-alpha destination factors from output 0's alpha lane (`SRC_ALPHA` /
+/// `ONE_MINUS_SRC_ALPHA`, `lanes == None`), avoiding `MaxFragmentDualSrcAttachments` refusals
+/// while single-attachment `BGR10_XR` on a dual-source profile keeps its dual-source path.
+#[test]
+fn bgr10_multi_attachment_uses_first_alpha_without_dual_source() {
+    use vk::BlendFactor as V;
+    use BlendFactor as F;
+    use BlendOperation as O;
+
+    let p = crate::pipeline::testing::profile("moltenvk-m3").expect("profile");
+    assert!(p.fields().fragment.dual_src_blend);
+    assert_eq!(p.fields().limits.max_fragment_dual_src_attachments, 1);
+
+    let mut bgr = ColorAttachmentDescriptor::new(PixelFormat::BGR10XR);
+    bgr.blending_enabled = true;
+    bgr.source_rgb_blend_factor = F::One;
+    bgr.destination_rgb_blend_factor = F::OneMinusSourceAlpha;
+    bgr.rgb_blend_operation = O::Add;
+    bgr.source_alpha_blend_factor = F::One;
+    bgr.destination_alpha_blend_factor = F::OneMinusSourceAlpha;
+    bgr.alpha_blend_operation = O::Add;
+
+    // Single BGR10_XR attachment on a dual-source profile keeps dual-source blending.
+    let single = [Some(bgr)];
+    assert!(!bgr10_uses_first_alpha(0, &single, &p));
+
+    // Two attachments, within a driver's reported limit, still take the first alpha: a driver
+    // reporting dual-source blending for several attachments need not compile it (Mali-G715).
+    let mut wide = p.clone();
+    wide.edit(|f| f.limits.max_fragment_dual_src_attachments = 8);
+    let two = [
+        Some(bgr),
+        Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA16Float)),
+    ];
+    assert!(bgr10_uses_first_alpha(0, &two, &wide));
+    assert!(!bgr10_uses_first_alpha(0, &single, &wide));
+
+    // Three-attachment pass (e.g. CoreGraphics [BGR10_XR, RGBA16Float, R32Float]) exceeds
+    // max_dual_src_attachments = 1 and switches to first_alpha.
+    let three = [
+        Some(bgr),
+        Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA16Float)),
+        Some(ColorAttachmentDescriptor::new(PixelFormat::R32Float)),
+    ];
+    assert!(bgr10_uses_first_alpha(0, &three, &p));
+
+    for (name, dst_f, want_dst) in [
+        (
+            "source-over",
+            F::OneMinusSourceAlpha,
+            V::ONE_MINUS_SRC_ALPHA,
+        ),
+        ("dst-in", F::SourceAlpha, V::SRC_ALPHA),
+    ] {
+        let mut c = bgr;
+        c.destination_rgb_blend_factor = dst_f;
+        let b = extended_blend_for(&c, true, &p)
+            .unwrap_or_else(|e| panic!("{name}: {e}"))
+            .unwrap_or_else(|| panic!("{name}: a blend"));
+        assert_eq!(
+            (
+                b.state.src_color,
+                b.state.dst_color,
+                b.state.src_alpha,
+                b.state.dst_alpha,
+                b.state.alpha_op,
+            ),
+            (
+                V::ONE,
+                want_dst,
+                V::ONE,
+                V::ONE_MINUS_SRC_ALPHA,
+                vk::BlendOp::ADD
+            ),
+            "{name}"
+        );
+        assert!(!b.state.reads_second_output(), "{name}");
+        assert_eq!(b.lanes, None, "{name}");
+    }
+
+    // Without dual_src_blend, even a single BGR10_XR attachment uses first_alpha and succeeds.
+    let floor =
+        crate::pipeline::testing::profile_without("runtime-floor", &[VkFeature::DualSrcBlend])
+            .expect("profile");
+    assert!(!floor.fields().fragment.dual_src_blend);
+    assert!(bgr10_uses_first_alpha(0, &single, &floor));
+    let b = extended_blend_for(&bgr, true, &floor)
+        .expect("no dual_src_blend")
+        .expect("a blend");
+    assert_eq!(b.lanes, None);
+    assert!(!b.state.reads_second_output());
+}
+
+#[test]
+fn bgr10_source_color_dst_uses_shader_blend_without_dual_src_blend() {
+    use BlendFactor as F;
+    use BlendOperation as O;
+
+    let dual = crate::pipeline::testing::profile("moltenvk-m3").expect("profile");
+    assert!(dual.fields().fragment.dual_src_blend);
+    let no_dual =
+        crate::pipeline::testing::profile_without("runtime-floor", &[VkFeature::DualSrcBlend])
+            .expect("profile");
+    assert!(!no_dual.fields().fragment.dual_src_blend);
+
+    for (src_rgb, dst_rgb) in [
+        (F::One, F::OneMinusSourceColor),
+        (F::SourceAlpha, F::SourceColor),
+    ] {
+        let mut bgr = ColorAttachmentDescriptor::new(PixelFormat::BGR10XR);
+        bgr.blending_enabled = true;
+        bgr.source_rgb_blend_factor = src_rgb;
+        bgr.destination_rgb_blend_factor = dst_rgb;
+        bgr.rgb_blend_operation = O::Add;
+        let b = ExtendedUnormBlend::of(&bgr);
+
+        assert!(!covered_on(PixelFormat::BGR10XR, &b, true, &no_dual));
+        assert!(shader_blend_supported(PixelFormat::BGR10XR, &b, true, &no_dual));
+        assert!(covered_on(PixelFormat::BGR10XR, &b, true, &dual));
+        assert!(!shader_blend_supported(PixelFormat::BGR10XR, &b, true, &dual));
+    }
+
+    // BGR10_XR with SourceAlpha/OneMinusSourceAlpha continues via fixed-function first_alpha.
+    let mut bgr_alpha = ColorAttachmentDescriptor::new(PixelFormat::BGR10XR);
+    bgr_alpha.blending_enabled = true;
+    bgr_alpha.source_rgb_blend_factor = F::One;
+    bgr_alpha.destination_rgb_blend_factor = F::OneMinusSourceAlpha;
+    bgr_alpha.rgb_blend_operation = O::Add;
+    let b_alpha = ExtendedUnormBlend::of(&bgr_alpha);
+    assert!(covered_on(PixelFormat::BGR10XR, &b_alpha, true, &no_dual));
+    assert!(!shader_blend_supported(PixelFormat::BGR10XR, &b_alpha, true, &no_dual));
+
+    // BGRA10_XR also falls back to the shader without a second output.
+    let mut bgra = ColorAttachmentDescriptor::new(PixelFormat::BGRA10XR);
+    bgra.blending_enabled = true;
+    bgra.source_rgb_blend_factor = F::One;
+    bgra.destination_rgb_blend_factor = F::OneMinusSourceColor;
+    bgra.rgb_blend_operation = O::Add;
+    let b_bgra = ExtendedUnormBlend::of(&bgra);
+    assert!(!covered_on(PixelFormat::BGRA10XR, &b_bgra, false, &no_dual));
+    assert!(shader_blend_supported(PixelFormat::BGRA10XR, &b_bgra, false, &no_dual));
+}
+
+/// `BGRA10_XR`'s source-over, whose destination factors Vulkan reads from a second output, takes
+/// the shader's blend on a device without `dualSrcBlend`, Vulkan's on one with it; an alpha factor
+/// the shader does not evaluate (the blend color) keeps it out.
+#[test]
+fn bgra10_xr_source_over_takes_the_shader_s_blend_without_dual_source_blending() {
+    use BlendFactor as F;
+    use BlendOperation as O;
+    let p = crate::pipeline::testing::profile("moltenvk-m3").expect("profile");
+    let mut without = p.clone();
+    without.edit(|f| f.fragment.dual_src_blend = false);
+    let mut a = ColorAttachmentDescriptor::new(PixelFormat::BGRA10XR);
+    a.blending_enabled = true;
+    a.source_rgb_blend_factor = F::One;
+    a.destination_rgb_blend_factor = F::OneMinusSourceAlpha;
+    a.rgb_blend_operation = O::Add;
+    a.source_alpha_blend_factor = F::One;
+    a.destination_alpha_blend_factor = F::OneMinusSourceAlpha;
+    a.alpha_blend_operation = O::Add;
+    let pf = PixelFormat::BGRA10XR;
+    let b = ExtendedUnormBlend::of(&a);
+    assert!(covered_on(pf, &b, false, &p));
+    assert!(!shader_blend_supported(pf, &b, false, &p));
+    assert!(!covered_on(pf, &b, false, &without));
+    assert!(shader_blend_supported(pf, &b, false, &without));
+
+    a.destination_alpha_blend_factor = F::BlendAlpha;
+    let constant = ExtendedUnormBlend::of(&a);
+    assert!(!shader_blend_supported(pf, &constant, false, &without));
 }

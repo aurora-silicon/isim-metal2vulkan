@@ -327,9 +327,24 @@ pub(crate) struct Held {
     written: bool,
     /// A barrier left it holding nothing, and it has held nothing since.
     dropped: bool,
+    /// Whether this pass has already planned a copy into the shadow, kept separate from
+    /// `!areas.is_empty()` when seeded with clean subresources from earlier passes in the same
+    /// command buffer.
+    copied: bool,
 }
 
 impl Held {
+    /// Starts with subresources already known to match the shadow from earlier passes in the same
+    /// command buffer.
+    pub(crate) fn seeded(clean: &[Area]) -> Self {
+        let mut held = Self::default();
+        for &area in clean {
+            if !area.is_empty() {
+                keep(&mut held.areas, area);
+            }
+        }
+        held
+    }
     /// The copies a draw that reads `reads` of the image, each with whether it is at the
     /// fragment's own pixel, makes first: for each read, what of it the shadow does not hold, the
     /// least area one held area leaves of it, or all of it, and what of it lies in each area out
@@ -374,6 +389,9 @@ impl Held {
             }
             keep(&mut self.fresh, copy.area);
         }
+        if !copies.is_empty() {
+            self.copied = true;
+        }
         if !self.areas.is_empty() {
             self.dropped = false;
         }
@@ -405,6 +423,7 @@ impl Held {
             if !self.areas.is_empty() {
                 self.dropped = true;
             }
+            self.copied = false;
             self.areas.clear();
             self.rendered.clear();
             self.stale.clear();
@@ -419,17 +438,17 @@ impl Held {
 
     /// When a draw's copies of what is new to the shadow come, taken before the draw plans them.
     fn moment(&self) -> Moment {
-        match (self.areas.is_empty(), self.dropped) {
-            (false, _) => Moment::BeyondHeld,
-            (true, false) => Moment::FirstInPass,
-            (true, true) => Moment::AfterBarrier,
+        match (self.copied, self.dropped) {
+            (true, _) => Moment::BeyondHeld,
+            (false, false) => Moment::FirstInPass,
+            (false, true) => Moment::AfterBarrier,
         }
     }
 }
 
 /// `area` into `areas`, each held whole: an area inside it is dropped, and past [`HELD`] the
 /// oldest, which only forgets what is held.
-fn keep(areas: &mut Vec<Area>, area: Area) {
+pub(crate) fn keep(areas: &mut Vec<Area>, area: Area) {
     areas.retain(|held| !area.contains(held));
     if areas.len() == HELD {
         areas.remove(0);

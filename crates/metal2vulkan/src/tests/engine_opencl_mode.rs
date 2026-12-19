@@ -1094,19 +1094,23 @@ fn runtime_devices() -> Vec<(String, crate::device::Device)> {
 /// wrapper of two operands or of three, and a parameter each call site binds. Without the mode the
 /// same AIR's flags are Metal's `mem_flags`: 1 is `mem_device` and 2 `mem_threadgroup`. Each
 /// barrier is `OpControlBarrier(Workgroup, Workgroup, AcquireRelease | ..)` in the pipeline's
-/// module, on every committed profile that takes threadgroup memory, under the runtime's policy.
+/// module, on every committed profile that takes threadgroup memory, under the runtime's policy. The
+/// first is the one after the threads zero the kernel's threadgroup memory.
 #[test]
 fn an_opencl_mode_barrier_orders_the_memory_its_opencl_flags_name() {
     let b = Budget::standard();
     let devices = runtime_devices();
     let (uniform, workgroup) = (0x40, 0x100);
     let barrier = |storage| (2, 2, storage, true);
+    let zeroed = barrier(workgroup);
     let opencl = [
+        zeroed,
         barrier(workgroup),
         barrier(uniform),
         barrier(uniform | workgroup),
     ];
     let metal = [
+        zeroed,
         barrier(uniform),
         barrier(workgroup),
         barrier(uniform | workgroup),
@@ -1175,8 +1179,8 @@ fn an_opencl_mode_barrier_of_a_flag_opencl_does_not_name_is_refused() {
             .unwrap_or_else(|e| panic!("{route} without the mode: {e}"));
         assert_eq!(
             control_barriers(&metal.stage.spirv),
-            [(2, 2, 0x800, true)],
-            "{route} without the mode"
+            [(2, 2, 0x100, true), (2, 2, 0x800, true)],
+            "{route} without the mode, after the zeroed memory's"
         );
     }
 }
@@ -1207,6 +1211,7 @@ fn an_opencl_mode_simdgroup_barrier_keeps_metals_flags() {
         let storage: Vec<u32> = (control_barriers(&p.stage.spirv).into_iter())
             .map(|(_, _, storage, _)| storage)
             .collect();
-        assert_eq!(storage, [0x100], "OpenCL mode {open_cl_mode}");
+        // The zeroed memory's, then the kernel's.
+        assert_eq!(storage, [0x100, 0x100], "OpenCL mode {open_cl_mode}");
     }
 }

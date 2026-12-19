@@ -116,6 +116,44 @@ fn a_span_longer_than_its_kernel_start_to_its_completion_ends_at_the_completion(
     );
 }
 
+#[test]
+fn a_device_clock_ahead_of_its_queries_pairs_by_the_latest_end_in_the_round() {
+    let ticks = Ticks::new(52.083_332, 48);
+    let mut pair = calibration(327_524_000, 30_000_000_000);
+    let (first, last) = ((1_000, 1_096), (1_192, 1_288));
+    let seen = 30_000_200_000;
+    assert!(pair.at(&ticks, first.1) < 13_000_000_000);
+    pair.check_end(&ticks, first.1, 30_000_000_000, seen, [last.1, first.1]);
+    assert_eq!(
+        pair.place(&ticks, first, (0, seen)),
+        (seen - 15_000, seen - 10_000)
+    );
+    assert_eq!(pair.place(&ticks, last, (0, seen)), (seen - 5_000, seen));
+}
+
+#[test]
+fn a_reading_checks_against_kernel_start_not_completion_latency() {
+    let ticks = Ticks::new(1.0, 64);
+    let mut pair = calibration(5, 200_000_000);
+    let seen = 50_000_000_000;
+    for lower in [0, 199_000_000, 300_000_000, seen + 1] {
+        pair.check_end(&ticks, 5, lower, seen, [5]);
+        assert_eq!(pair.at(&ticks, 5), 200_000_000);
+    }
+    pair.check_end(&ticks, 5, 300_000_001, seen, [5]);
+    assert_eq!(pair.at(&ticks, 5), seen);
+}
+
+#[test]
+fn an_early_pairing_keeps_the_latest_end_across_tick_wrap() {
+    let ticks = Ticks::new(1.0, 32);
+    let mut pair = calibration(900_000_000, 5_000_000_000);
+    let seen = 5_001_000_000;
+    let before = u64::from(u32::MAX) - 7;
+    pair.check_end(&ticks, 6, 5_000_000_000, seen, [6, before]);
+    assert_eq!(pair.place(&ticks, (before, 6), (0, seen)), (seen - 14, seen));
+}
+
 /// A device without clock calibration pairs its clocks at completions (`Calibration::seen`): the
 /// round's latest end timestamp at the host time the round was seen. A later round seen sooner
 /// after its end moves the pairing earlier, and a command buffer placed before the move keeps its

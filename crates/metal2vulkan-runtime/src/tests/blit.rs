@@ -3213,6 +3213,103 @@ pub(crate) mod on_device {
                 want[start as usize..end as usize].fill(0xab);
                 assert_eq!(read(&buffer), want, "{name}: the fill of {start}..{end}");
             }
+            // Ascending fills share a barrier pair. Joining equal values keeps gaps and
+            // partial words intact. An overlap or a return to earlier bytes starts a new pair.
+            for (ranges, values, barriers, records) in [
+                ([(1, 7), (7, 13), (16, 32)], [0x19, 0xf3, 0x47], 2, 3),
+                ([(1, 9), (7, 13), (16, 32)], [0x19, 0xf3, 0x47], 4, 3),
+                ([(16, 32), (1, 7), (6, 13)], [0x19, 0xf3, 0x47], 6, 3),
+                ([(4, 12), (12, 20), (20, 32)], [0x19; 3], 2, 1),
+                ([(4, 12), (12, 20), (20, 32)], [0x19, 0x19, 0xf3], 2, 2),
+                ([(4, 12), (16, 20), (24, 32)], [0x19; 3], 2, 3),
+                ([(1, 7), (7, 13), (13, 32)], [0x19; 3], 2, 3),
+                ([(1, 8), (8, 16), (16, 31)], [0x19; 3], 2, 3),
+            ] {
+                let mut want = pattern(64, 21);
+                write(&buffer, &want);
+                settled(&device);
+                let before = counters.metrics().blit_barriers;
+                let recorded = crate::fill::record_calls();
+                let cb = queue.command_buffer().expect("a command buffer");
+                let mut encoder = cb.blit_command_encoder().expect("a blit encoder");
+                for ((start, end), value) in ranges.into_iter().zip(values) {
+                    encoder
+                        .fill_buffer(&buffer, start..end, value)
+                        .expect("fill");
+                    want[start as usize..end as usize].fill(value);
+                }
+                encoder.end_encoding();
+                cb.commit().expect("commit");
+                finished(name, &cb);
+                assert_eq!(cb.error(), None, "{name}: {ranges:?}");
+                assert_eq!(
+                    counters.metrics().blit_barriers - before,
+                    barriers,
+                    "{name}: {ranges:?}"
+                );
+                assert_eq!(
+                    crate::fill::record_calls() - recorded,
+                    records,
+                    "{name}: {ranges:?}: fill records"
+                );
+                assert_eq!(read(&buffer), want, "{name}: {ranges:?}");
+            }
+            // Refusing an invalid fill preserves the preceding write and lets the encoder
+            // continue with the next adjacent fill.
+            for (start, end) in [(8, 8), (12, 4), (60, 68)] {
+                let mut want = pattern(64, 21);
+                write(&buffer, &want);
+                settled(&device);
+                let before = counters.metrics().blit_barriers;
+                let cb = queue.command_buffer().expect("a command buffer");
+                let mut encoder = cb.blit_command_encoder().expect("a blit encoder");
+                encoder.fill_buffer(&buffer, 4..12, 0x19).expect("fill");
+                assert!(
+                    matches!(
+                        encoder.fill_buffer(&buffer, start..end, 0xf3),
+                        Err(Error::Refused(Refusal::FillRange { len: 64, .. }))
+                    ),
+                    "{name}: {start}..{end}"
+                );
+                encoder.fill_buffer(&buffer, 12..20, 0x19).expect("fill");
+                drop(encoder);
+                cb.commit().expect("commit");
+                finished(name, &cb);
+                assert_eq!(cb.error(), None, "{name}: {start}..{end}");
+                assert_eq!(counters.metrics().blit_barriers - before, 2, "{name}");
+                want[4..20].fill(0x19);
+                assert_eq!(read(&buffer), want, "{name}: {start}..{end}");
+            }
+            // A fence and a switch of buffer each close a run. The copy must see both
+            // writes to its source, even when the encoder ends by being dropped.
+            let other = device
+                .new_buffer(block.id, 512, 64, Some(1))
+                .expect("a buffer");
+            let fence = device.new_fence();
+            settled(&device);
+            let before = counters.metrics().blit_barriers;
+            let cb = queue.command_buffer().expect("a command buffer");
+            let mut encoder = cb.blit_command_encoder().expect("a blit encoder");
+            encoder.fill_buffer(&other, 0..4, 0x11).expect("fill");
+            encoder.fill_buffer(&buffer, 4..12, 0x22).expect("fill");
+            encoder.update_fence(&fence).expect("update");
+            encoder.fill_buffer(&buffer, 12..20, 0x33).expect("fill");
+            encoder.fill_buffer(&buffer, 20..64, 0x44).expect("fill");
+            encoder
+                .copy_from_buffer_to_buffer(&buffer, 4, &other, 4, 60)
+                .expect("copy");
+            encoder.fill_buffer(&buffer, 4..64, 0x55).expect("fill");
+            drop(encoder);
+            cb.commit().expect("commit");
+            finished(name, &cb);
+            assert_eq!(cb.error(), None, "{name}");
+            assert_eq!(counters.metrics().blit_barriers - before, 10, "{name}");
+            let mut want = vec![0x44; 64];
+            want[..4].fill(0x11);
+            want[4..12].fill(0x22);
+            want[12..20].fill(0x33);
+            assert_eq!(read(&other), want, "{name}");
+            assert_eq!(read(&buffer)[4..], [0x55; 60], "{name}");
         });
     }
 

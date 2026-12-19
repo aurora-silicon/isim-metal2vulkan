@@ -20,6 +20,7 @@ impl Refusal {
             Refusal::ZeroRangePastBlock { .. } => RefusalBasis::Ours,
             Refusal::ZeroRangeShared { .. } => RefusalBasis::Ours,
             Refusal::NotExported { .. } => RefusalBasis::Ours,
+            Refusal::NotHostWritable { .. } => RefusalBasis::Ours,
             Refusal::SurfacePlanes { .. } => RefusalBasis::Ours,
             Refusal::SurfaceModifiers { .. } => RefusalBasis::Ours,
             Refusal::ModifiedRange { .. } => RefusalBasis::Ours,

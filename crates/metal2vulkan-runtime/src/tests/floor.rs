@@ -9,13 +9,14 @@ use crate::floor::{
     IndirectCommandLimits, MemoryTypes, Missing, Promoted, Queried, ALPHA_TO_ONE, ATTACHMENT_READS,
     ATTACHMENT_READ_EXTENSIONS, BARYCENTRICS, BARYCENTRIC_EXTENSIONS, BORDER_SWIZZLE,
     BORDER_SWIZZLE_EXTENSIONS, BRESENHAM_LINES, CACHE_CONTROL, CALIBRATED_TIMESTAMP_EXTENSIONS,
-    DEVICE_EXTENSIONS, EXTENDED_DYNAMIC_STATE, FAULT_REPORTS, FILL_MODES, INDIRECT_COMMANDS,
-    INSTANCE_EXTENSIONS, LARGE_POINTS, LINEAR_ATTACHMENTS, LINE_EXTENSIONS, MAINTENANCE4,
-    MEMORY_FLAG_NAMES, MIN_LOD_CLAMPS, ONE_FORM, OPTIONAL, OPTIONAL_EXTENSIONS,
-    OPTIONAL_INSTANCE_EXTENSIONS, PIPELINE_ROBUSTNESS, PIXEL_INTERLOCK, PORTABILITY,
-    PORTABILITY_STATED, PRIVATE_MEMORY, PROMOTED, PROMOTED_DYNAMIC_STATES, QUAD_CONTROL, REQUIRED,
-    RING_MEMORY, SHARED_MEMORY, STEP_RATES, TILE_IMAGE_EXTENSIONS, TIMESTAMP_BITS, TIME_DOMAINS,
-    UNIFIED_LAYOUTS, UNIFIED_LAYOUT_EXTENSIONS, VERSION,
+    CLIP_DISTANCES, DEVICE_EXTENSIONS, DUAL_SOURCE_BLENDS, EXTENDED_DYNAMIC_STATE, FAULT_REPORTS,
+    FILL_MODES, INDIRECT_COMMANDS, INSTANCE_EXTENSIONS, LARGE_POINTS, LINEAR_ATTACHMENTS,
+    LINE_EXTENSIONS, LOGIC_OPS, MAINTENANCE4, MEMORY_FLAG_NAMES, MIN_LOD_CLAMPS, MULTI_VIEWPORTS,
+    ONE_FORM, OPTIONAL, OPTIONAL_EXTENSIONS, OPTIONAL_INSTANCE_EXTENSIONS, PIPELINE_ROBUSTNESS,
+    PIXEL_INTERLOCK, PORTABILITY, PORTABILITY_STATED, PRIVATE_MEMORY, PROMOTED,
+    PROMOTED_DYNAMIC_STATES, QUAD_CONTROL, REQUIRED, RING_MEMORY, SHARED_MEMORY, STEP_RATES,
+    TESS_POINT_SIZES, TILE_IMAGE_EXTENSIONS, TIMESTAMP_BITS, TIME_DOMAINS, UNIFIED_LAYOUTS,
+    UNIFIED_LAYOUT_EXTENSIONS, VERSION, VERTEX_STORES, VIEWPORT_INDEX,
 };
 use ash::vk;
 use std::collections::BTreeSet;
@@ -91,16 +92,11 @@ pub(super) fn at_the_floor() -> Queried {
     features.core.depth_bias_clamp = vk::TRUE;
     features.core.draw_indirect_first_instance = vk::TRUE;
     features.core.depth_clamp = vk::TRUE;
-    features.core.shader_clip_distance = vk::TRUE;
-    features.core.shader_tessellation_and_geometry_point_size = vk::TRUE;
     features.core.large_points = vk::TRUE;
     features.vulkan12.shader_output_layer = vk::TRUE;
-    features.core.multi_viewport = vk::TRUE;
-    features.vulkan12.shader_output_viewport_index = vk::TRUE;
     features.core.shader_int16 = vk::TRUE;
     features.vulkan12.shader_int8 = vk::TRUE;
     features.vulkan11.storage_buffer16_bit_access = vk::TRUE;
-    features.vulkan12.storage_buffer8_bit_access = vk::TRUE;
     features.vulkan12.scalar_block_layout = vk::TRUE;
     features.vulkan12.uniform_buffer_standard_layout = vk::TRUE;
     features.vulkan12.vulkan_memory_model = vk::TRUE;
@@ -108,13 +104,11 @@ pub(super) fn at_the_floor() -> Queried {
     features.vulkan13.subgroup_size_control = vk::TRUE;
     features.vulkan13.compute_full_subgroups = vk::TRUE;
     features.vulkan13.robust_image_access = vk::TRUE;
-    features.robustness2.robust_image_access2 = vk::TRUE;
     features.core.independent_blend = vk::TRUE;
     features.core.fragment_stores_and_atomics = vk::TRUE;
     features.core.tessellation_shader = vk::TRUE;
     features.core.dual_src_blend = vk::TRUE;
     features.core.sample_rate_shading = vk::TRUE;
-    features.core.vertex_pipeline_stores_and_atomics = vk::TRUE;
     features.core.occlusion_query_precise = vk::TRUE;
     features.vulkan11.multiview = vk::TRUE;
     features.vulkan11.shader_draw_parameters = vk::TRUE;
@@ -128,7 +122,6 @@ pub(super) fn at_the_floor() -> Queried {
     features.vulkan13.dynamic_rendering = vk::TRUE;
     features.vulkan13.pipeline_creation_cache_control = vk::TRUE;
     features.vulkan13.maintenance4 = vk::TRUE;
-    features.robustness2.null_descriptor = vk::TRUE;
     features.line_rasterization.bresenham_lines = vk::TRUE;
 
     Queried {
@@ -149,8 +142,8 @@ pub(super) fn at_the_floor() -> Queried {
             .max_descriptor_set_update_after_bind_storage_images(3 * 65_536)
             .max_per_stage_descriptor_update_after_bind_samplers(3 * 8000)
             .max_descriptor_set_update_after_bind_samplers(3 * 8000)
-            .max_per_stage_update_after_bind_resources(6 * 65_536 + 8)
-            .max_update_after_bind_descriptors_in_all_pools(6 * 65_536 + 3 * 8000),
+            .max_per_stage_update_after_bind_resources(6 * 65_536 + 9)
+            .max_update_after_bind_descriptors_in_all_pools(6 * 65_536 + 3 * 8000 + 1),
         features,
         extensions: (DEVICE_EXTENSIONS.iter().chain(LINE_EXTENSIONS))
             .map(|&name| name.to_owned())
@@ -367,11 +360,15 @@ fn the_translator_sees_only_what_device_creation_enables() {
     let mut device = at_the_floor();
     device.features.core.geometry_shader = vk::TRUE;
     device.features.vulkan13.robust_image_access = vk::TRUE;
+    device
+        .extensions
+        .push(ash::ext::robustness2::NAME.to_owned());
+    device.features.robustness2.null_descriptor = vk::TRUE;
     device.features.robustness2.robust_buffer_access2 = vk::TRUE;
     let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
     assert_eq!(
         capabilities.features.robustness2.robust_image_access2,
-        vk::TRUE
+        vk::FALSE
     );
     assert_eq!(
         capabilities.features.robustness2.robust_buffer_access2,
@@ -379,14 +376,14 @@ fn the_translator_sees_only_what_device_creation_enables() {
     );
     let enables = shader_enables(&capabilities);
     assert!(enables.features.contains(&VkFeature::RobustImageAccess));
-    assert!(enables.features.contains(&VkFeature::RobustImageAccess2));
+    assert!(!enables.features.contains(&VkFeature::RobustImageAccess2));
     assert!(enables.features.contains(&VkFeature::IndependentBlend));
     assert!(enables
         .features
         .contains(&VkFeature::FragmentStoresAndAtomics));
     assert!(enables.features.contains(&VkFeature::TessellationShader));
     assert!(enables.features.contains(&VkFeature::DualSrcBlend));
-    assert!(enables
+    assert!(!enables
         .features
         .contains(&VkFeature::VertexPipelineStoresAndAtomics));
     assert!(enables.features.contains(&VkFeature::Multiview));
@@ -455,6 +452,11 @@ fn a_device_at_the_floor_is_above_it() {
         .chain(MIN_LOD_CLAMPS)
         .chain(FILL_MODES)
         .chain(ALPHA_TO_ONE)
+        .chain(CLIP_DISTANCES)
+        .chain(TESS_POINT_SIZES)
+        .chain(MULTI_VIEWPORTS)
+        .chain(VIEWPORT_INDEX)
+        .chain(VERTEX_STORES)
         .chain(QUAD_CONTROL)
         .chain(PIXEL_INTERLOCK)
         .chain(BARYCENTRICS)
@@ -463,14 +465,12 @@ fn a_device_at_the_floor_is_above_it() {
     }
     assert_eq!(enabled.core.geometry_shader, vk::FALSE);
     assert_eq!(enabled.vulkan11.storage_input_output16, vk::FALSE);
-    assert_eq!(enabled.vulkan12.shader_output_viewport_index, vk::TRUE);
     assert_eq!(enabled.vulkan12.shader_output_layer, vk::TRUE);
     assert_eq!(enabled.vulkan13.robust_image_access, vk::TRUE);
     assert_eq!(enabled.core.independent_blend, vk::TRUE);
     assert_eq!(enabled.core.fragment_stores_and_atomics, vk::TRUE);
     assert_eq!(enabled.core.tessellation_shader, vk::TRUE);
     assert_eq!(enabled.core.dual_src_blend, vk::TRUE);
-    assert_eq!(enabled.core.vertex_pipeline_stores_and_atomics, vk::TRUE);
     assert_eq!(enabled.core.occlusion_query_precise, vk::TRUE);
     assert_eq!(enabled.vulkan11.multiview, vk::TRUE);
     assert_eq!(enabled.vulkan11.shader_draw_parameters, vk::TRUE);
@@ -537,15 +537,59 @@ fn a_device_without_the_one_form_features_large_points_or_bresenham_lines_is_abo
     }
 }
 
+/// A device as ARM's Mali-G78 is: at the floor but for `shaderOutputLayer` and compute
+/// workgroups of 512 threads.
+fn under_the_floor_as_a_g78() -> Queried {
+    let mut device = at_the_floor();
+    device.features.vulkan12.shader_output_layer = vk::FALSE;
+    device.limits.max_compute_work_group_invocations = 512;
+    device.limits.max_compute_work_group_size = [512, 512, 512];
+    device
+}
+
+/// The floor refuses a device as the G78 is for its workgroups alone: `shaderOutputLayer` is one
+/// of [`ONE_FORM`]'s, enabled where reported. The small floor takes it.
+#[test]
+fn the_small_floor_takes_a_device_without_the_layer_output_and_with_workgroups_of_512() {
+    let device = under_the_floor_as_a_g78();
+    let below = crate::floor::decide_under(&device, false).expect_err("under the floor");
+    let named: Vec<String> = below.missing.iter().map(|m| format!("{m:?}")).collect();
+    assert_eq!(named.len(), 3, "{named:?}");
+    assert!(
+        named.iter().all(|m| m.contains("maxComputeWorkGroup")),
+        "{named:?}"
+    );
+    let capabilities =
+        crate::floor::decide_under(&device, true).unwrap_or_else(|below| panic!("{below}"));
+    // Left off, not asked of the device: the translator refuses what would write `Layer`.
+    assert_eq!(
+        capabilities.features.vulkan12.shader_output_layer,
+        vk::FALSE
+    );
+}
+
+#[test]
+fn the_small_floor_enables_the_layer_output_where_reported_and_is_the_floor_otherwise() {
+    let capabilities =
+        crate::floor::decide_under(&at_the_floor(), true).unwrap_or_else(|below| panic!("{below}"));
+    assert_eq!(capabilities.features.vulkan12.shader_output_layer, vk::TRUE);
+    // Workgroups under 512 are under it too, and so is everything else the floor asks for.
+    let mut device = under_the_floor_as_a_g78();
+    device.limits.max_compute_work_group_invocations = 511;
+    assert!(crate::floor::decide_under(&device, true).is_err());
+    let mut device = under_the_floor_as_a_g78();
+    device.features.core.shader_int64 = vk::FALSE;
+    assert!(crate::floor::decide_under(&device, true).is_err());
+}
+
 #[test]
 fn each_missing_feature_is_named() {
     const V11: &str = "VkPhysicalDeviceVulkan11Features";
     const V12: &str = "VkPhysicalDeviceVulkan12Features";
     const V13: &str = "VkPhysicalDeviceVulkan13Features";
     const CORE: &str = "VkPhysicalDeviceFeatures";
-    const ROBUSTNESS2: &str = "VkPhysicalDeviceRobustness2FeaturesEXT";
     type Clear = fn(&mut Features);
-    let cases: [(Clear, Missing); 56] = [
+    let cases: [(Clear, Missing); 51] = [
         (
             |f| f.vulkan12.buffer_device_address = vk::FALSE,
             feature(V12, "bufferDeviceAddress"),
@@ -655,10 +699,6 @@ fn each_missing_feature_is_named() {
             feature(V11, "storageBuffer16BitAccess"),
         ),
         (
-            |f| f.vulkan12.storage_buffer8_bit_access = vk::FALSE,
-            feature(V12, "storageBuffer8BitAccess"),
-        ),
-        (
             |f| f.vulkan12.scalar_block_layout = vk::FALSE,
             feature(V12, "scalarBlockLayout"),
         ),
@@ -707,10 +747,6 @@ fn each_missing_feature_is_named() {
             feature(CORE, "sampleRateShading"),
         ),
         (
-            |f| f.core.vertex_pipeline_stores_and_atomics = vk::FALSE,
-            feature(CORE, "vertexPipelineStoresAndAtomics"),
-        ),
-        (
             |f| f.core.occlusion_query_precise = vk::FALSE,
             feature(CORE, "occlusionQueryPrecise"),
         ),
@@ -745,14 +781,6 @@ fn each_missing_feature_is_named() {
         (
             |f| f.vulkan13.dynamic_rendering = vk::FALSE,
             feature(V13, "dynamicRendering"),
-        ),
-        (
-            |f| f.robustness2.null_descriptor = vk::FALSE,
-            feature(ROBUSTNESS2, "nullDescriptor"),
-        ),
-        (
-            |f| f.robustness2.robust_image_access2 = vk::FALSE,
-            feature(ROBUSTNESS2, "robustImageAccess2"),
         ),
         (
             |f| f.core.sampler_anisotropy = vk::FALSE,
@@ -790,10 +818,6 @@ fn each_missing_feature_is_named() {
             |f| f.core.depth_clamp = vk::FALSE,
             feature(CORE, "depthClamp"),
         ),
-        (
-            |f| f.core.shader_clip_distance = vk::FALSE,
-            feature(CORE, "shaderClipDistance"),
-        ),
     ];
     assert_eq!(
         cases.len(),
@@ -805,6 +829,73 @@ fn each_missing_feature_is_named() {
         clear(&mut device.features);
         assert_eq!(only_missing(&device), expected);
     }
+}
+
+/// A Mali-G720- or Immortalis-G925-shaped device (lacking `logicOp` and `dualSrcBlend`) is above
+/// the floor, with both left off: the translator refuses only the pipelines that need them.
+#[test]
+fn a_device_without_logic_operations_or_dual_source_blends_is_above_the_floor() {
+    use metal2vulkan::device::VkFeature;
+    let mut device = at_the_floor();
+    device.features.core.logic_op = vk::FALSE;
+    device.features.core.dual_src_blend = vk::FALSE;
+    let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+    assert_eq!(capabilities.features.core.logic_op, vk::FALSE);
+    assert_eq!(capabilities.features.core.dual_src_blend, vk::FALSE);
+    let enabled = crate::floor::shader_enables(&capabilities);
+    assert!(!enabled.features.contains(&VkFeature::LogicOp));
+    assert!(!enabled.features.contains(&VkFeature::DualSrcBlend));
+    // Reported, each is enabled.
+    let capabilities = decide(&at_the_floor()).unwrap_or_else(|below| panic!("{below}"));
+    assert_eq!(capabilities.features.core.logic_op, vk::TRUE);
+    assert_eq!(capabilities.features.core.dual_src_blend, vk::TRUE);
+    let enabled = crate::floor::shader_enables(&capabilities);
+    assert!(enabled.features.contains(&VkFeature::LogicOp));
+    assert!(enabled.features.contains(&VkFeature::DualSrcBlend));
+}
+
+/// An Adreno 6xx-shaped device under Turnip (lacking `storageBuffer8BitAccess`) is above the
+/// floor, with the feature left off so the translator lowers 8-bit buffer accesses to 32-bit
+/// word operations; reported, it is enabled and forwarded to the translator.
+#[test]
+fn a_device_without_storage_buffer_8bit_access_is_above_the_floor() {
+    use metal2vulkan::device::VkFeature;
+    let device = at_the_floor();
+    let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+    assert_eq!(
+        capabilities.features.vulkan12.storage_buffer8_bit_access,
+        vk::FALSE
+    );
+    let enabled = crate::floor::shader_enables(&capabilities);
+    assert!(!enabled
+        .features
+        .contains(&VkFeature::StorageBuffer8BitAccess));
+    // Reported, it is enabled.
+    let mut with_8bit = at_the_floor();
+    with_8bit.features.vulkan12.storage_buffer8_bit_access = vk::TRUE;
+    let capabilities = decide(&with_8bit).unwrap_or_else(|below| panic!("{below}"));
+    assert_eq!(
+        capabilities.features.vulkan12.storage_buffer8_bit_access,
+        vk::TRUE
+    );
+    let enabled = crate::floor::shader_enables(&capabilities);
+    assert!(enabled
+        .features
+        .contains(&VkFeature::StorageBuffer8BitAccess));
+}
+
+#[test]
+fn native_nulls_need_no_occupancy_descriptor() {
+    let mut device = at_the_floor();
+    device
+        .extensions
+        .push(ash::ext::robustness2::NAME.to_owned());
+    device.features.robustness2.null_descriptor = vk::TRUE;
+    device.vulkan12.max_per_stage_update_after_bind_resources = 393_224;
+    device
+        .vulkan12
+        .max_update_after_bind_descriptors_in_all_pools = 417_216;
+    decide(&device).expect("the native layout fits exactly");
 }
 
 #[test]
@@ -862,14 +953,14 @@ fn each_low_limit_is_named() {
             4000,
         ),
         (
-            |d| d.vulkan12.max_per_stage_update_after_bind_resources = 6 * 65_536 + 7,
+            |d| d.vulkan12.max_per_stage_update_after_bind_resources = 6 * 65_536 + 8,
             "maxPerStageUpdateAfterBindResources",
-            6 * 65_536 + 8,
+            6 * 65_536 + 9,
         ),
         (
-            |d| d.vulkan12.max_update_after_bind_descriptors_in_all_pools = 6 * 65_536 + 23_999,
+            |d| d.vulkan12.max_update_after_bind_descriptors_in_all_pools = 6 * 65_536 + 24_000,
             "maxUpdateAfterBindDescriptorsInAllPools",
-            6 * 65_536 + 24_000,
+            6 * 65_536 + 24_001,
         ),
         (
             |d| d.limits.max_compute_work_group_invocations = 1023,
@@ -1353,6 +1444,7 @@ fn a_vulkan_1_2_device_is_named_by_everything_it_lacks_never_by_its_version() {
     device.version = vk::make_api_version(0, 1, 2, 198);
     device.features.vulkan13.dynamic_rendering = vk::FALSE;
     device.features.core.independent_blend = vk::FALSE;
+    // Without VK_EXT_robustness2, which the floor no longer asks for (OPTIONAL_EXTENSIONS).
     device
         .extensions
         .retain(|name| name.as_c_str() != ash::ext::robustness2::NAME);
@@ -1362,7 +1454,6 @@ fn a_vulkan_1_2_device_is_named_by_everything_it_lacks_never_by_its_version() {
     assert_eq!(
         below.missing,
         [
-            Missing::Extension(ash::ext::robustness2::NAME),
             feature("VkPhysicalDeviceFeatures", "independentBlend"),
             feature("VkPhysicalDeviceVulkan13Features", "dynamicRendering"),
         ]
@@ -1414,7 +1505,6 @@ fn every_missing_item_is_named_at_once() {
     assert_eq!(
         below.missing,
         [
-            Missing::Extension(ash::ext::robustness2::NAME),
             feature("VkPhysicalDeviceFeatures", "shaderInt64"),
             feature("VkPhysicalDeviceVulkan13Features", "dynamicRendering"),
             Missing::Limit {
@@ -1436,7 +1526,7 @@ fn every_missing_item_is_named_at_once() {
     assert_eq!(
         below.to_string(),
         "the device is below the runtime's floor: it lacks \
-         VK_EXT_robustness2; VkPhysicalDeviceFeatures.shaderInt64; VkPhysicalDeviceVulkan13Features.dynamicRendering; \
+         VkPhysicalDeviceFeatures.shaderInt64; VkPhysicalDeviceVulkan13Features.dynamicRendering; \
          maxColorAttachments 4, below 8; a queue family with graphics and compute; a memory \
          type with VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | \
          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT for buffers (the device offers buffers: type 0 \
@@ -1709,6 +1799,26 @@ fn the_fill_mode_feature_is_enabled_where_reported() {
     assert!(shader_enables(&capabilities)
         .features
         .contains(&VkFeature::FillModeNonSolid));
+}
+
+/// A device without `shaderOutputViewportIndex` is above the floor, and neither it nor the
+/// translator's description is given the feature: with `multiViewport` the translator refuses a
+/// vertex function's `[[viewport_array_index]]` there (`Feature::ShaderOutputViewportIndex`), and
+/// without it the function stores no index.
+#[test]
+fn a_device_without_the_viewport_index_output_meets_the_floor() {
+    use crate::floor::shader_enables;
+    use metal2vulkan::device::VkFeature;
+    let mut device = at_the_floor();
+    device.features.vulkan12.shader_output_viewport_index = vk::FALSE;
+    let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+    assert_eq!(
+        capabilities.features.vulkan12.shader_output_viewport_index,
+        vk::FALSE
+    );
+    assert!(!shader_enables(&capabilities)
+        .features
+        .contains(&VkFeature::ShaderOutputViewportIndex));
 }
 
 /// A device without `alphaToOne` is above the floor, and neither it nor the translator's
@@ -2253,7 +2363,7 @@ fn a_set_layout_the_device_does_not_support_is_named() {
 #[test]
 fn the_optional_features_decide_the_capabilities() {
     type Set = fn(&mut Features);
-    let cases: [(Set, &str); 8] = [
+    let cases: [(Set, &str); 11] = [
         (|f| f.vulkan12.shader_float16 = vk::TRUE, "float16"),
         (
             |f| f.core.shader_storage_image_read_without_format = vk::TRUE,
@@ -2283,6 +2393,18 @@ fn the_optional_features_decide_the_capabilities() {
             |f| f.maintenance8.maintenance8 = vk::TRUE,
             "texel_offset_operand",
         ),
+        (
+            |f| f.robustness2.robust_image_access2 = vk::TRUE,
+            "robust_image_access2",
+        ),
+        (
+            |f| f.robustness2.null_descriptor = vk::TRUE,
+            "null_descriptor",
+        ),
+        (
+            |f| f.vulkan12.storage_buffer8_bit_access = vk::TRUE,
+            "storage_buffer8_bit_access",
+        ),
     ];
     assert_eq!(
         cases.len(),
@@ -2308,6 +2430,15 @@ fn the_optional_features_decide_the_capabilities() {
                 capabilities.subgroup_uniform_control_flow,
             ),
             ("texel_offset_operand", capabilities.texel_offset_operand),
+            ("robust_image_access2", capabilities.robust_image_access2),
+            (
+                "null_descriptor",
+                capabilities.features.robustness2.null_descriptor == vk::TRUE,
+            ),
+            (
+                "storage_buffer8_bit_access",
+                capabilities.features.vulkan12.storage_buffer8_bit_access == vk::TRUE,
+            ),
         ];
         for (name, value) in answers {
             assert_eq!(
@@ -2518,6 +2649,26 @@ fn the_readme_states_the_floor() {
             CACHE_CONTROL,
         ),
         (
+            ["Clip-distance feature", "Structure", "Used for"],
+            CLIP_DISTANCES,
+        ),
+        (
+            ["Tessellation-point-size feature", "Structure", "Used for"],
+            TESS_POINT_SIZES,
+        ),
+        (
+            ["Multi-viewport feature", "Structure", "Used for"],
+            MULTI_VIEWPORTS,
+        ),
+        (
+            ["Viewport-index feature", "Structure", "Used for"],
+            VIEWPORT_INDEX,
+        ),
+        (
+            ["Vertex-store feature", "Structure", "Used for"],
+            VERTEX_STORES,
+        ),
+        (
             ["Quad-control feature", "Structure", "Used for"],
             QUAD_CONTROL,
         ),
@@ -2548,6 +2699,14 @@ fn the_readme_states_the_floor() {
         (
             ["Extended-dynamic-state feature", "Structure", "Used for"],
             EXTENDED_DYNAMIC_STATE,
+        ),
+        (
+            ["Logic-operation feature", "Structure", "Used for"],
+            LOGIC_OPS,
+        ),
+        (
+            ["Dual-source feature", "Structure", "Used for"],
+            DUAL_SOURCE_BLENDS,
         ),
         (
             ["Mesh-stage feature", "Structure", "Used for"],
@@ -2695,8 +2854,11 @@ fn the_floor_profile_states_exactly_the_floor() {
 /// The committed `runtime-typical` profile (`metal2vulkan-validation/profiles/runtime-typical.json`,
 /// the floor's device with the features every Vulkan 1.3 venue reports, which the translator's and
 /// validation's tests of those forms load) states `runtime-floor`'s floor block unchanged, and in its
-/// `m2v_runtime_typical` block exactly [`LINE_EXTENSIONS`] and the features of [`ONE_FORM`],
-/// [`LARGE_POINTS`] and [`BRESENHAM_LINES`]. `scripts/regen-device-profiles` writes both.
+/// `m2v_runtime_typical` block exactly [`LINE_EXTENSIONS`], `VK_KHR_swapchain` and
+/// `VK_EXT_robustness2`, and the features of [`ONE_FORM`], [`LARGE_POINTS`], [`BRESENHAM_LINES`],
+/// [`MAINTENANCE4`], [`CACHE_CONTROL`], the tables of one form iDroid's series made
+/// ([`LOGIC_OPS`] to [`VERTEX_STORES`]) and the three of [`OPTIONAL`] that left the floor
+/// (robustness2's two and `storageBuffer8BitAccess`). `scripts/regen-device-profiles` writes both.
 #[test]
 fn the_typical_profile_states_the_floor_and_its_one_form_features() {
     let read = |stem: &str| -> serde_json::Value {
@@ -2720,7 +2882,7 @@ fn the_typical_profile_states_the_floor_and_its_one_form_features() {
         .cloned()
         .collect();
     let code: BTreeSet<String> = (LINE_EXTENSIONS.iter())
-        .chain([&ash::khr::swapchain::NAME])
+        .chain([&ash::khr::swapchain::NAME, &ash::ext::robustness2::NAME])
         .map(|name| name.to_string_lossy().into_owned())
         .collect();
     assert_eq!(stated, code, "the typical profile's extensions");
@@ -2735,11 +2897,20 @@ fn the_typical_profile_states_the_floor_and_its_one_form_features() {
             stated.insert((structure.clone(), member.clone()));
         }
     }
+    let left_the_floor = ["robust_image_access2", "null_descriptor", "storage_buffer8_bit_access"];
     let code: BTreeSet<(String, String)> = (ONE_FORM.iter())
         .chain(LARGE_POINTS)
         .chain(BRESENHAM_LINES)
         .chain(MAINTENANCE4)
         .chain(CACHE_CONTROL)
+        .chain(LOGIC_OPS)
+        .chain(DUAL_SOURCE_BLENDS)
+        .chain(TESS_POINT_SIZES)
+        .chain(MULTI_VIEWPORTS)
+        .chain(VIEWPORT_INDEX)
+        .chain(CLIP_DISTANCES)
+        .chain(VERTEX_STORES)
+        .chain(OPTIONAL.iter().filter(|f| left_the_floor.contains(&f.member)))
         .map(|feature| (feature.structure.to_string(), vulkan_name(feature.member)))
         .collect();
     assert_eq!(stated, code, "the typical profile's features");
@@ -3157,7 +3328,19 @@ fn raster_order_requires_colour_access_and_the_render_pass_path() {
     // The feedback layout and dynamic state alone still leave the render pass in use.
     device.features.local_read.dynamic_rendering_local_read = vk::FALSE;
     check(&device, true);
+    // Bare feedback-loop dynamic rendering (without coherent tile images) still yields to ordered
+    // input attachments.
     device.features.local_read.dynamic_rendering_local_read = vk::TRUE;
+    check(&device, true);
+    // Coherent accelerated shader_tile_image takes dynamic rendering and turns raster_order off.
+    device
+        .extensions
+        .push(ash::ext::shader_tile_image::NAME.to_owned());
+    device
+        .features
+        .tile_image
+        .shader_tile_image_color_read_access = vk::TRUE;
+    device.tile_image.shader_tile_image_coherent_read_accelerated = vk::TRUE;
     check(&device, false);
 }
 
@@ -3238,4 +3421,268 @@ fn unified_layouts_require_the_extension_and_its_feature() {
     let unreported = decide(&device).unwrap_or_else(|below| panic!("{below}"));
     assert!(!unreported.unified_layouts);
     assert!(!unreported.extensions.contains(&extension));
+}
+
+/// Each of the optional stage and viewport features (`CLIP_DISTANCES`, `TESS_POINT_SIZES`,
+/// `MULTI_VIEWPORTS`, `VIEWPORT_INDEX`, `VERTEX_STORES`) is omitted at the floor and enabled (and
+/// forwarded to the translator) when the device reports it.
+#[test]
+fn the_optional_stage_and_viewport_features_are_enabled_where_reported() {
+    use crate::floor::shader_enables;
+    use metal2vulkan::device::VkFeature;
+
+    type Set = fn(&mut Features);
+    let cases: [(Set, &[crate::floor::Feature], VkFeature); 5] = [
+        (
+            |f| f.core.shader_clip_distance = vk::TRUE,
+            CLIP_DISTANCES,
+            VkFeature::ShaderClipDistance,
+        ),
+        (
+            |f| f.core.shader_tessellation_and_geometry_point_size = vk::TRUE,
+            TESS_POINT_SIZES,
+            VkFeature::ShaderTessellationAndGeometryPointSize,
+        ),
+        (
+            |f| f.core.multi_viewport = vk::TRUE,
+            MULTI_VIEWPORTS,
+            VkFeature::MultiViewport,
+        ),
+        (
+            |f| f.vulkan12.shader_output_viewport_index = vk::TRUE,
+            VIEWPORT_INDEX,
+            VkFeature::ShaderOutputViewportIndex,
+        ),
+        (
+            |f| f.core.vertex_pipeline_stores_and_atomics = vk::TRUE,
+            VERTEX_STORES,
+            VkFeature::VertexPipelineStoresAndAtomics,
+        ),
+    ];
+    for (set, table, vk_feature) in cases {
+        let bare = decide(&at_the_floor()).unwrap_or_else(|below| panic!("{below}"));
+        assert!(!holds(&bare.features, &table[0]));
+        assert!(!shader_enables(&bare).features.contains(&vk_feature));
+
+        let mut device = at_the_floor();
+        set(&mut device.features);
+        let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+        assert!(holds(&capabilities.features, &table[0]));
+        assert!(shader_enables(&capabilities).features.contains(&vk_feature));
+    }
+}
+
+/// A Mali-G715-shaped device (lacking `robustImageAccess2`, `shaderClipDistance`,
+/// `shaderTessellationAndGeometryPointSize`, `multiViewport`, and `vertexPipelineStoresAndAtomics`,
+/// while reporting `nullDescriptor` and `VK_EXT_rasterization_order_attachment_access`) is above
+/// the floor with in-place rasterization-order reads enabled and hardware `robustImageAccess2` off.
+#[test]
+fn a_mali_g715_shaped_device_is_above_the_floor() {
+    let mut device = at_the_floor();
+    device
+        .extensions
+        .push(ash::ext::robustness2::NAME.to_owned());
+    device.features.robustness2.null_descriptor = vk::TRUE;
+    device
+        .extensions
+        .push(ash::ext::rasterization_order_attachment_access::NAME.to_owned());
+    device
+        .features
+        .raster_order
+        .rasterization_order_color_attachment_access = vk::TRUE;
+    let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+    assert!(!capabilities.robust_image_access2);
+    assert!(!capabilities.feedback_loop);
+    assert!(capabilities.raster_order);
+    assert_eq!(capabilities.features.core.shader_clip_distance, vk::FALSE);
+    assert_eq!(
+        capabilities
+            .features
+            .core
+            .shader_tessellation_and_geometry_point_size,
+        vk::FALSE
+    );
+    assert_eq!(capabilities.features.core.multi_viewport, vk::FALSE);
+    assert_eq!(
+        capabilities
+            .features
+            .core
+            .vertex_pipeline_stores_and_atomics,
+        vk::FALSE
+    );
+    assert_eq!(capabilities.features.robustness2.null_descriptor, vk::TRUE);
+}
+
+#[test]
+fn fetch_elements_follows_available_descriptor_headroom() {
+    use crate::floor::{FETCH_ELEMENTS, SAMPLER_DESCRIPTORS, TEXTURES};
+    use metal2vulkan::device::KERNEL_BUFFER_BINDINGS;
+
+    let with_limits = |sampled: u32, extra: u32, occ: u32| {
+        let mut d = at_the_floor();
+        let (v, arrays) = (&mut d.vulkan12, sampled + 3 * TEXTURES + occ);
+        v.max_per_stage_descriptor_update_after_bind_sampled_images = sampled;
+        v.max_descriptor_set_update_after_bind_sampled_images = sampled;
+        v.max_per_stage_update_after_bind_resources = arrays + extra;
+        v.max_update_after_bind_descriptors_in_all_pools = arrays + SAMPLER_DESCRIPTORS;
+        d
+    };
+    let check = |d: &Queried| {
+        let c = decide(d).expect("fits floor");
+        (c.second_planes, c.fetch_elements)
+    };
+    let colors = at_the_floor().limits.max_color_attachments;
+    assert_eq!(check(&at_the_floor()), (false, 0));
+    assert_eq!(check(&with_limits(4 * TEXTURES, colors, 1)), (true, 0));
+
+    let drop_each: [fn(&mut vk::PhysicalDeviceVulkan12Properties); 4] = [
+        |v| v.max_per_stage_descriptor_update_after_bind_sampled_images -= 1,
+        |v| v.max_descriptor_set_update_after_bind_sampled_images -= 1,
+        |v| v.max_per_stage_update_after_bind_resources -= 1,
+        |v| v.max_update_after_bind_descriptors_in_all_pools -= 1,
+    ];
+    for (tp, sampled) in [(false, 3 * TEXTURES), (true, 4 * TEXTURES)] {
+        let fetched = sampled + FETCH_ELEMENTS;
+        let fit = with_limits(fetched, colors, 1);
+        assert_eq!(check(&fit), (tp, FETCH_ELEMENTS));
+        for drop_one in drop_each {
+            let mut tight = with_limits(fetched, colors, 1);
+            drop_one(&mut tight.vulkan12);
+            assert_eq!(check(&tight), (tp, 0));
+        }
+    }
+
+    let bufs = 2 * KERNEL_BUFFER_BINDINGS;
+    let mut native = with_limits(3 * TEXTURES + FETCH_ELEMENTS, bufs, 0);
+    use ash::ext::{pipeline_robustness as pr, robustness2 as r2};
+    native
+        .extensions
+        .extend([r2::NAME, pr::NAME].map(ToOwned::to_owned));
+    native.features.robustness2.null_descriptor = vk::TRUE;
+    native.features.pipeline_robustness.pipeline_robustness = vk::TRUE;
+    let check_c = |d: &Queried| {
+        let c = decide(d).expect("fits floor");
+        (c.constant_views, c.fetch_elements)
+    };
+    assert_eq!(check_c(&native), (true, FETCH_ELEMENTS));
+    native.vulkan12.max_per_stage_update_after_bind_resources -= 1;
+    assert_eq!(check_c(&native), (true, 0));
+}
+
+/// A driver reporting both `ATTACHMENT_READ_EXTENSIONS` and
+/// `VK_EXT_rasterization_order_attachment_access` without coherent `VK_EXT_shader_tile_image`
+/// (such as Mesa Turnip on Adreno 6xx/7xx) selects ordered subpass input attachments
+/// (`Capabilities::render_pass_inputs()`) while keeping `feedback_loop` enabled as a fallback for
+/// passes whose planes exceed `IN_PLACE_COLORS` or cannot take input usage. Coherent tile-image
+/// reads and feedback-loop-only drivers keep dynamic rendering (`!render_pass_inputs()`).
+#[test]
+fn ordered_input_attachments_preferred_over_bare_feedback_loop() {
+    use metal2vulkan::device::{VkExtension, VkFeature};
+    // Baseline device without feedback loop uses render pass inputs.
+    let no_loop = decide(&at_the_floor()).unwrap_or_else(|below| panic!("{below}"));
+    assert!(!no_loop.feedback_loop);
+    assert!(no_loop.render_pass_inputs());
+
+    // Feedback loop without raster_order takes dynamic rendering alone.
+    let mut device = at_the_floor();
+    device
+        .extensions
+        .extend((ATTACHMENT_READ_EXTENSIONS.iter()).map(|&name| name.to_owned()));
+    for feature in ATTACHMENT_READS {
+        *(feature.field)(&mut device.features) = vk::TRUE;
+    }
+    let loop_only = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+    assert!(loop_only.feedback_loop);
+    assert!(!loop_only.raster_order);
+    assert!(!loop_only.render_pass_inputs());
+
+    // Feedback loop + raster_order without coherent shader_tile_image: keeps feedback_loop
+    // enabled as a fallback while selecting ordered render-pass inputs.
+    device
+        .extensions
+        .push(ash::ext::rasterization_order_attachment_access::NAME.to_owned());
+    device
+        .features
+        .raster_order
+        .rasterization_order_color_attachment_access = vk::TRUE;
+
+    let caps = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+    assert!(caps.feedback_loop);
+    assert!(caps.raster_order);
+    assert!(!caps.tile_image_color_read);
+    assert!(caps.render_pass_inputs());
+    assert_eq!(
+        caps.features.feedback_loop.attachment_feedback_loop_layout,
+        vk::TRUE
+    );
+    assert_eq!(
+        caps.features
+            .feedback_loop_dynamic
+            .attachment_feedback_loop_dynamic_state,
+        vk::TRUE
+    );
+    assert_eq!(
+        caps.features.local_read.dynamic_rendering_local_read,
+        vk::TRUE
+    );
+    assert_eq!(
+        caps.features
+            .raster_order
+            .rasterization_order_color_attachment_access,
+        vk::TRUE
+    );
+    for ext in ATTACHMENT_READ_EXTENSIONS {
+        assert!(caps.extensions.contains(ext));
+    }
+    assert!(caps
+        .extensions
+        .contains(&ash::ext::rasterization_order_attachment_access::NAME));
+    let enables = crate::floor::shader_enables(&caps);
+    assert!(enables
+        .features
+        .contains(&VkFeature::AttachmentFeedbackLoopLayout));
+    assert!(enables
+        .extensions
+        .contains(&VkExtension::ExtAttachmentFeedbackLoopLayout));
+    assert!(enables
+        .features
+        .contains(&VkFeature::DynamicRenderingLocalRead));
+    assert!(enables
+        .extensions
+        .contains(&VkExtension::KhrDynamicRenderingLocalRead));
+    assert!(enables
+        .features
+        .contains(&VkFeature::RasterizationOrderColorAttachmentAccess));
+    assert!(enables
+        .extensions
+        .contains(&VkExtension::ExtRasterizationOrderAttachmentAccess));
+
+    // Unaccelerated shader_tile_image still prefers ordered input attachments with loop fallback.
+    device
+        .extensions
+        .push(ash::ext::shader_tile_image::NAME.to_owned());
+    device
+        .features
+        .tile_image
+        .shader_tile_image_color_read_access = vk::TRUE;
+    device.tile_image.shader_tile_image_coherent_read_accelerated = vk::FALSE;
+    let unaccel = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+    assert!(unaccel.feedback_loop);
+    assert!(unaccel.raster_order);
+    assert!(!unaccel.tile_image_color_read);
+    assert!(unaccel.render_pass_inputs());
+
+    // Coherent accelerated shader_tile_image takes dynamic rendering with tile-image reads.
+    device.tile_image.shader_tile_image_coherent_read_accelerated = vk::TRUE;
+    let tiled = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+    assert!(tiled.feedback_loop);
+    assert!(tiled.tile_image_color_read);
+    assert!(!tiled.raster_order);
+    assert!(!tiled.render_pass_inputs());
+    for ext in ATTACHMENT_READ_EXTENSIONS {
+        assert!(tiled.extensions.contains(ext));
+    }
+    assert!(tiled
+        .extensions
+        .contains(&ash::ext::shader_tile_image::NAME));
 }

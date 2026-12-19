@@ -30,6 +30,8 @@ pub(crate) struct Recorder {
     pool: vk::CommandPool,
     buffers: Vec<vk::CommandBuffer>,
     used: usize,
+    secondary: Vec<vk::CommandBuffer>,
+    secondary_used: usize,
     pub(crate) hazards: Hazards,
 }
 
@@ -39,23 +41,52 @@ impl Recorder {
     /// (section 6.4) states no state for a command buffer whose `vkBeginCommandBuffer` failed, so
     /// it is not begun again before that reset.
     pub(crate) fn next(&mut self, device: &ash::Device) -> Result<vk::CommandBuffer, Error> {
-        if self.used == self.buffers.len() {
+        let begin = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        self.start(device, vk::CommandBufferLevel::PRIMARY, &begin)
+    }
+
+    /// A drawing subpass, allocated and reset with its primary.
+    pub(crate) fn secondary(
+        &mut self,
+        device: &ash::Device,
+        inheritance: &vk::CommandBufferInheritanceInfo<'_>,
+    ) -> Result<vk::CommandBuffer, Error> {
+        let begin = vk::CommandBufferBeginInfo::default()
+            .flags(
+                vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT
+                    | vk::CommandBufferUsageFlags::RENDER_PASS_CONTINUE,
+            )
+            .inheritance_info(inheritance);
+        self.start(device, vk::CommandBufferLevel::SECONDARY, &begin)
+    }
+
+    fn start(
+        &mut self,
+        device: &ash::Device,
+        level: vk::CommandBufferLevel,
+        begin: &vk::CommandBufferBeginInfo<'_>,
+    ) -> Result<vk::CommandBuffer, Error> {
+        let (buffers, used) = if level == vk::CommandBufferLevel::PRIMARY {
+            (&mut self.buffers, &mut self.used)
+        } else {
+            (&mut self.secondary, &mut self.secondary_used)
+        };
+        if *used == buffers.len() {
             let info = vk::CommandBufferAllocateInfo::default()
                 .command_pool(self.pool)
-                .level(vk::CommandBufferLevel::PRIMARY)
+                .level(level)
                 .command_buffer_count(1);
             // SAFETY: the pool is this recorder's, used by one thread at a time.
             let buffer = unsafe { device.allocate_command_buffers(&info) }
                 .map_err(Error::vulkan("vkAllocateCommandBuffers"))?[0];
-            self.buffers.push(buffer);
+            buffers.push(buffer);
         }
-        let buffer = self.buffers[self.used];
-        self.used += 1;
-        let begin = vk::CommandBufferBeginInfo::default()
-            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-        // SAFETY: the buffer is in its initial state: allocated now or reset with its pool, and
-        // never begun since.
-        unsafe { device.begin_command_buffer(buffer, &begin) }
+        let buffer = buffers[*used];
+        // A failed begin must not reuse an invalid buffer before the pool is reset.
+        *used += 1;
+        // SAFETY: the buffer is in its initial state: allocated now or reset with its pool.
+        unsafe { device.begin_command_buffer(buffer, begin) }
             .map_err(Error::vulkan("vkBeginCommandBuffer"))?;
         Ok(buffer)
     }
@@ -139,8 +170,20 @@ pub(crate) enum Reach {
     /// passes, order themselves against every command before and after them with barriers of
     /// their own, a pass's after it owed where it moves no attachment and recorded as
     /// [`Reach::Commands`] whatever reach pays it (`Building::owe_pass`), so it orders the
-    /// segment's commands as [`Reach::Commands`] would.
+    /// segment's commands as [`Reach::Commands`] would; or, where textures alone were written, as
+    /// [`Reach::Compute`] or [`Reach::Fragments`], after which those that reach a stage it leaves
+    /// out record one that reaches it.
     Dispatches { indirect: bool },
+    /// The dispatches after it after every command before it, seeing the writes of each, their
+    /// indirect argument reads too where `indirect`: a dispatch's after a render pass, where
+    /// textures alone were written since the last barrier that reached every command
+    /// (`crate::unseen`). Later commands of another kind record a barrier of their own.
+    Compute { indirect: bool },
+    /// The fragment shaders and the attachments of the render passes after it after every command
+    /// before it, seeing the writes of each: a render pass's first, where textures alone were
+    /// written since the last barrier that reached every command (`crate::unseen`). The pass's
+    /// vertex stages do not wait for it.
+    Fragments,
     /// Every later command, in this submission and every later one on the queue.
     Commands,
     /// Every later command, and the host once it has waited for the work.
@@ -151,9 +194,15 @@ impl Reach {
     /// Whether the barrier orders indirect argument reads after the writes before it.
     pub(crate) fn reaches_indirect(self) -> bool {
         match self {
-            Reach::Dispatches { indirect } => indirect,
+            Reach::Dispatches { indirect } | Reach::Compute { indirect } => indirect,
+            Reach::Fragments => false,
             Reach::Commands | Reach::Host => true,
         }
+    }
+
+    /// Whether the barrier reaches every later command.
+    pub(crate) fn reaches_all(self) -> bool {
+        matches!(self, Reach::Commands | Reach::Host)
     }
 }
 
@@ -185,6 +234,40 @@ pub(crate) fn memory_barrier(reach: Reach) -> vk::MemoryBarrier2<'static> {
             vk::AccessFlags2::SHADER_READ
                 | vk::AccessFlags2::SHADER_WRITE
                 | vk::AccessFlags2::INDIRECT_COMMAND_READ,
+        ),
+        Reach::Compute { indirect } => {
+            let (stages, accesses) = (
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+            );
+            let (stages, accesses) = match indirect {
+                false => (stages, accesses),
+                true => (
+                    stages | vk::PipelineStageFlags2::DRAW_INDIRECT,
+                    accesses | vk::AccessFlags2::INDIRECT_COMMAND_READ,
+                ),
+            };
+            (
+                vk::PipelineStageFlags2::ALL_COMMANDS,
+                vk::AccessFlags2::MEMORY_WRITE,
+                stages,
+                accesses,
+            )
+        }
+        Reach::Fragments => (
+            vk::PipelineStageFlags2::ALL_COMMANDS,
+            vk::AccessFlags2::MEMORY_WRITE,
+            vk::PipelineStageFlags2::FRAGMENT_SHADER
+                | vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS
+                | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS
+                | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+            vk::AccessFlags2::SHADER_READ
+                | vk::AccessFlags2::SHADER_WRITE
+                | vk::AccessFlags2::INPUT_ATTACHMENT_READ
+                | vk::AccessFlags2::COLOR_ATTACHMENT_READ
+                | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE
+                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
+                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE,
         ),
         Reach::Commands => (
             vk::PipelineStageFlags2::ALL_COMMANDS,
@@ -308,6 +391,8 @@ impl Recorders {
             pool,
             buffers: Vec::new(),
             used: 0,
+            secondary: Vec::new(),
+            secondary_used: 0,
             hazards: Hazards::default(),
         })
     }
@@ -336,6 +421,7 @@ impl Recorders {
         // the pool to be destroyed.
         let reset = unsafe { core.device.reset_command_pool(recorder.pool, flags) };
         recorder.used = 0;
+        recorder.secondary_used = 0;
         match warm {
             true => recorder.hazards.clear(),
             false => recorder.hazards = Hazards::default(),

@@ -961,6 +961,9 @@ fn bound(path: &[String]) -> Option<Bound> {
         ["filter_minmax_single_component_formats"
         | "rgba4_opaque_black_swizzled"
         | "khr_format_feature_flags2"] => Bound::Implies,
+        // The consumer's choice to take raster order groups unordered (the runtime's small floor),
+        // not a fact of the device: not compared.
+        ["unordered_raster_order_groups"] => Bound::Execution,
         _ => return None,
     })
 }

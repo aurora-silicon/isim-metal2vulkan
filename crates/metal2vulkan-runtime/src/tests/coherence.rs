@@ -41,7 +41,9 @@
 //! - a Shared buffer a kernel reaches only through an address, declared with `use_resource`:
 //!   flushed before the submission, and settled at the completion where the declaration writes;
 //! - a Shared heap's block, whose buffer a kernel reaches only through an address, declared with
-//!   `use_heap`: flushed whole before the submission and settled whole at the completion;
+//!   `use_heap`: flushed whole before the submission, and settled whole at the completion only
+//!   where a kernel may write through an address; declared to a command buffer whose commands
+//!   reach no memory through an address, the block takes no call;
 //! - a Shared block whose buffer a kernel reaches only through an address, declared with
 //!   `CommandBuffer::declare_read_block`: flushed whole before the submission, and none of it
 //!   settled;
@@ -808,10 +810,10 @@ mod on_device {
     /// Under the view: a buffer in a Shared heap's block that `ab_address` reaches only through
     /// an address the host wrote into the constant buffer at buffer 0, the block declared with
     /// `use_heap`. The dispatch's submission flushes the whole block with the two bound buffers;
-    /// its completion flushes and invalidates the whole block and the bound buffer the kernel
-    /// writes. The kernel reads the words the host wrote in the heap.
+    /// its completion flushes and invalidates the bound buffer the kernel writes alone, as the
+    /// kernel writes through no address. The kernel reads the words the host wrote in the heap.
     #[test]
-    fn every_device_opened_under_the_view_flushes_and_settles_a_shared_heap_named_by_use_heap() {
+    fn every_device_opened_under_the_view_flushes_a_shared_heap_named_by_use_heap() {
         let _recording = Recording::start();
         let Some(library) = library("ab_pointers") else {
             return;
@@ -846,11 +848,132 @@ mod on_device {
             );
             assert_eq!(
                 made,
-                one_submission(both + whole, into + whole),
+                one_submission(both + whole, into),
                 "{name}: the submission flushes the heap's block with the bound buffers; the \
-                 completion settles the block and the buffer the kernel writes"
+                 completion settles the buffer the kernel writes"
             );
             assert_eq!(bytes_of(&out), host, "{name}: the words read");
+        });
+    }
+
+    /// Under the view, declaring a heap with `use_heap` and filling a Shared buffer elsewhere
+    /// takes no call for the heap. A fill inside the heap names only the buffer's own bytes.
+    #[test]
+    fn every_device_opened_under_the_view_leaves_a_declared_heap_no_command_reaches_by_address() {
+        let _recording = Recording::start();
+        const LEN: u64 = 1000;
+        each_device_under_the_view(Label::CoherenceIdleHeap, |name, _, device, _| {
+            let atom = atom(name, &device);
+            let counters = Seen {
+                name,
+                device: &device,
+            };
+            let queue = device.new_command_queue(4).expect("a queue");
+            let block = (device.take_block(MemoryClass::Shared, 1)).expect("a block");
+            let buffer = (device.new_buffer(block.id, 256, LEN, None)).expect("a buffer");
+            let heap = (device.take_block(MemoryClass::Shared, 1)).expect("a heap's block");
+            let inside = (device.new_buffer(heap.id, 4096, LEN, None)).expect("a buffer");
+            let filled = |target: &Buffer, value: u8| {
+                let before = counters.metrics();
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                let mut fill = command_buffer.blit_command_encoder().expect("an encoder");
+                (fill.fill_buffer(target, 0..LEN, value))
+                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+                fill.end_encoding();
+                let mut declare = (command_buffer.compute_command_encoder(DispatchType::Serial))
+                    .expect("an encoder");
+                (declare.use_heap(heap.id)).unwrap_or_else(|error| panic!("{name}: {error}"));
+                declare.end_encoding();
+                run(name, &command_buffer);
+                let made = calls(&before, &counters.metrics());
+                assert_eq!(
+                    bytes_of(target),
+                    vec![value; LEN as usize],
+                    "{name}: the fill"
+                );
+                made
+            };
+            // The first fills take the first uses; the others are counted.
+            filled(&buffer, 1);
+            filled(&inside, 2);
+            let own = atoms(block.offset + 256, LEN, atom);
+            assert_eq!(
+                filled(&buffer, 3),
+                one_submission(own, own),
+                "{name}: elsewhere"
+            );
+            let own = atoms(heap.offset + 4096, LEN, atom);
+            assert_eq!(
+                filled(&inside, 4),
+                one_submission(own, own),
+                "{name}: in the heap"
+            );
+        });
+    }
+
+    /// Under the view: a buffer in a Shared heap's block that `store_through` writes only through
+    /// an address the host wrote into the constant buffer at buffer 0, the block declared with
+    /// `use_heap`: the submission flushes the whole block with the bound buffer, and the
+    /// completion settles the whole block, so the host reads the words the kernel wrote.
+    #[test]
+    fn every_device_opened_under_the_view_settles_a_heap_a_kernel_writes_through_an_address() {
+        let _recording = Recording::start();
+        let text = crate::tests::exported_overs::on_device::STORE_THROUGH;
+        let library = match metal2vulkan_devtools::llvm_assemble_text(text) {
+            Ok(bitcode) => Library::from_air(&bitcode).expect("the library"),
+            Err(AssembleError::Missing(why)) => {
+                eprintln!("SKIPPED: {why}");
+                return;
+            }
+            Err(error) => panic!("store_through: {error:?}"),
+        };
+        each_device_under_the_view(Label::CoherenceHeapWritten, |name, _, device, _| {
+            let atom = atom(name, &device);
+            let counters = Seen {
+                name,
+                device: &device,
+            };
+            let function = library.function("store_through").expect("the kernel");
+            let descriptor = ComputePipelineDescriptor::new(StageSource::Function(
+                FunctionDescriptor::new(function),
+            ));
+            let state = (device
+                .new_compute_pipeline_state(&descriptor, crate::tests::no_constexpr_samplers))
+            .unwrap_or_else(|error| panic!("{name}: store_through: {error}"));
+            let queue = device.new_command_queue(4).expect("a queue");
+            let bound = (device.take_block(MemoryClass::Shared, 1)).expect("a block");
+            let held = (device.new_buffer(bound.id, 0, 8, Some(0))).expect("a buffer");
+            let heap = (device.take_block(MemoryClass::Shared, 1)).expect("a heap's block");
+            let inside = (device.new_buffer(heap.id, 4096, WORDS, None)).expect("a buffer");
+            write(&held, &inside.gpu_address().to_le_bytes());
+            let dispatch = || {
+                write(&inside, &pattern(WORDS, 7));
+                let before = counters.metrics();
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                let mut encoder = (command_buffer.compute_command_encoder(DispatchType::Serial))
+                    .expect("an encoder");
+                encoder.set_compute_pipeline_state(&state).expect("a state");
+                encoder.set_buffer(Some(&held), 0, 0).expect("held");
+                (encoder.use_heap(heap.id)).unwrap_or_else(|error| panic!("{name}: {error}"));
+                (encoder.dispatch_threadgroups([2, 1, 1], [THREADS / 2, 1, 1]))
+                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+                encoder.end_encoding();
+                run(name, &command_buffer);
+                calls(&before, &counters.metrics())
+            };
+            // The first dispatch takes the first uses; the second is counted.
+            dispatch();
+            let made = dispatch();
+            let whole = atoms(heap.offset, heap.len, atom);
+            let own = atoms(bound.offset, 8, atom);
+            assert_eq!(
+                made,
+                one_submission(own + whole, whole),
+                "{name}: the submission flushes the heap's block with the bound buffer, and the \
+                 completion settles the block"
+            );
+            let words: Vec<u8> = (0..THREADS).flat_map(u32::to_le_bytes).collect();
+            assert_eq!(bytes_of(&inside), words, "{name}: the words written");
         });
     }
 
@@ -1222,29 +1345,31 @@ mod on_device {
             let (release, released) = releasing();
             // SAFETY: the memory is the test's, allocated until it frees it after the import's
             // release, or at once where the import is refused.
-            let (import, _) = match unsafe { device.import_host_memory(pointer, imported, release) }
-            {
-                Ok(import) => import,
-                Err(error @ Error::Limit(Limit::ImportType { .. })) => {
-                    free(mapping);
-                    println!("coherence_upload: {name}: an import under the view: {error}");
-                    return;
-                }
-                Err(error) => panic!("{name}: an import: {error}"),
-            };
+            let (import, memory_type) =
+                match unsafe { device.import_host_memory(pointer, imported, release) } {
+                    Ok(import) => import,
+                    Err(error @ Error::Limit(Limit::ImportType { .. })) => {
+                        free(mapping);
+                        println!("coherence_upload: {name}: an import under the view: {error}");
+                        return;
+                    }
+                    Err(error) => panic!("{name}: an import: {error}"),
+                };
             let source = (device.new_buffer(import.id, AT, SOURCE, None)).expect("a buffer");
             upload(&source, &pattern(SOURCE, 3));
             let host = pattern(SOURCE, 4);
             let made = upload(&source, &host);
+            let import_coherent = (device.core().imports.coherent & (1 << memory_type)) != 0;
+            let expected_flushed = if import_coherent { into } else { from + into };
             println!(
-                "coherence_upload: {name}: from an imported source {made:?}; the texture's \
-                 buffer {into} bytes"
+                "coherence_upload: {name}: from an imported source (type {memory_type}, coherent \
+                 {import_coherent}) {made:?}; the texture's buffer {into} bytes"
             );
             assert_eq!(
                 made,
-                one_submission(into, into),
-                "{name}: an imported source takes no call; the texture's buffer is flushed and \
-                 settled"
+                one_submission(expected_flushed, into),
+                "{name}: a coherent imported source takes no flush; a non-coherent one flushes its \
+                 bytes along with the texture's buffer"
             );
             assert!(
                 bytes_of(&buffer) == expected(&host),
@@ -1923,6 +2048,90 @@ mod on_device {
             assert!(
                 dispatched(&write_kernel).1,
                 "{name}: dispatches that write the textures an argument buffer holds"
+            );
+        });
+    }
+
+    /// Under the view: a two-plane `RGB84202P` texture over a Shared buffer whose second (chroma)
+    /// plane sits at a separate offset past the first plane (`Buffer::new_ycbcr_texture`). When
+    /// only the second plane changes between two submissions sampling the parent texture, each
+    /// submission flushes the whole buffer (covering both planes, not only the first plane's
+    /// bytes) and the sampled colour reflects the updated chroma plane.
+    #[test]
+    fn every_device_opened_under_the_view_flushes_both_planes_of_a_two_plane_texture_over_a_shared_buffer(
+    ) {
+        use crate::tests::chroma_pairs::on_device::{
+            library as swizzled, point, run as sample_run, state,
+        };
+        use crate::SamplerDescriptor;
+        use metal2vulkan::metal::format::{YCbCrMatrix, YCbCrRange};
+        let _recording = Recording::start();
+        let Some(library) = swizzled() else {
+            return;
+        };
+        each_device_under_the_view(Label::CoherenceTwoPlane, |name, _, device, _| {
+            if !device.core().translator.profile().second_planes() {
+                println!("coherence_two_plane: {name}: no second-plane array; skipped");
+                return;
+            }
+            let atom = atom(name, &device);
+            let counters = Seen {
+                name,
+                device: &device,
+            };
+            let _textures = (device.grant_indices(IndexClass::Texture, 1, 2))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let _samplers = (device.grant_indices(IndexClass::Sampler, 1, 1))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let nearest = (device.new_sampler_state(&SamplerDescriptor::new(), 1))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let sample = state(&device, &library, "fpv_swz_sample");
+            let (width, height) = (64u32, 16u32);
+            let luma_pitch = 64u64;
+            let chroma_offset = 1024u64;
+            let chroma_pitch = 64u64;
+            let len = 2048u64;
+            let block = (device.take_block(MemoryClass::Shared, len)).expect("a Shared block");
+            let buffer = (device.new_buffer(block.id, 0, len, None)).expect("a buffer");
+            let mut d =
+                TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGB84202P, width, height);
+            d.usage = TextureUsage::SHADER_READ;
+            let planes = [(0, luma_pitch), (chroma_offset, chroma_pitch)];
+            let conversion = (YCbCrRange::Full, YCbCrMatrix::Bt601);
+            let texture = (buffer.new_ycbcr_texture(&d, Some(1), planes, conversion))
+                .unwrap_or_else(|error| panic!("{name}: two-plane texture: {error}"));
+            let expected_flush = atoms(block.offset, len, atom);
+            let sample_point = [point(0.5 / width as f32, 0.5 / height as f32)];
+
+            // Round 1: initial luma + chroma.
+            let mut host = vec![0u8; len as usize];
+            host[..1024].fill(128);
+            for pair in host[1024..1536].chunks_exact_mut(2) {
+                pair[0] = 40;
+                pair[1] = 220;
+            }
+            write(&buffer, &host);
+            let first = sample_run(name, &device, (&sample, &texture, &nearest), &sample_point)[0];
+
+            // Round 2: mutate ONLY the second (chroma) plane and re-sample.
+            for pair in host[1024..1536].chunks_exact_mut(2) {
+                pair[0] = 220;
+                pair[1] = 40;
+            }
+            write(&buffer, &host);
+            let before = counters.metrics();
+            let second = sample_run(name, &device, (&sample, &texture, &nearest), &sample_point)[0];
+            let made = calls(&before, &counters.metrics());
+            assert!(
+                made[5] >= expected_flush,
+                "{name}: two-plane submission flushed {} reach bytes, expected at least whole \
+                 buffer {expected_flush}",
+                made[5]
+            );
+            assert!(
+                (first[0] - second[0]).abs() > 0.4 && (first[2] - second[2]).abs() > 0.4,
+                "{name}: updating only the second plane changed sampled chroma: {first:?} -> \
+                 {second:?}"
             );
         });
     }

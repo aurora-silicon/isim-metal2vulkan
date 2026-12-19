@@ -26,16 +26,19 @@
 //!    is what makes those the same bytes for every draw. Items 3, 4 and 6 read the stride the binding
 //!    carries and not the layout's, so such a binding meets their limits as a stride of 0 does --
 //!    including the portability subset's, which a stride of 0 fails, so the constant step is
-//!    refused there;
+//!    pulled there;
 //! 3. **alignment**: Metal lets a stride and an attribute offset be any byte multiple on Apple5 and
 //!    later, while Vulkan's fixed-function attribute address must be a multiple of the format's
 //!    component size (of the whole format for a packed one). A fixed-function attribute whose
-//!    offset or static binding stride is not such a multiple is refused, and so is one whose static
-//!    stride breaks the portability subset's rule (a multiple of
+//!    offset or static binding stride is not such a multiple is **pulled** (item 4), and so is one
+//!    whose static stride breaks the portability subset's rule (a multiple of
 //!    `minVertexInputBindingStrideAlignment` and at least as large), or that ends past its static
 //!    stride where the subset withholds `vertexAttributeAccessBeyondStride`;
 //! 4. a fixed-function attribute whose offset or binding stride exceeds
-//!    `maxVertexInputAttributeOffset` / `maxVertexInputBindingStride` is refused, naming the limit;
+//!    `maxVertexInputAttributeOffset` / `maxVertexInputBindingStride` is **pulled** (read through
+//!    the buffer's device address, as item 7 does), as is an item 3 case. The pulled form needs
+//!    only device addresses and 64-bit integers, which every device has (`identity_domains`), so
+//!    these no longer refuse;
 //! 5. fixed-function attributes past `maxVertexInputAttributes`, or their layouts past
 //!    `maxVertexInputBindings`, are refused, naming the limit. Locations are dense in attribute
 //!    order, so an attribute's index itself is never a limit;
@@ -53,8 +56,8 @@
 //!    input would fetch at the stream position, where the function reads the vertex its index
 //!    names, and a command binds its vertex buffers by address alone.
 //!
-//! Items 2 to 6 pull nothing: item 2's cases are `metal::vertex::attribute_fetch`'s refusals, and
-//! items 3 to 6 refuse as `Feature::VertexInputLayout`. What item 7 pulls is read through
+//! Items 2, 5 and 6 pull nothing: item 2's cases are `metal::vertex::attribute_fetch`'s refusals,
+//! and items 5 and 6 refuse as `Feature::VertexInputLayout`. What items 3, 4 and 7 pull is read through
 //! the source buffer's device address, as every slot is read, at the layout's pushed stride
 //! (`PushField::VertexBufferStride`).
 //!
@@ -234,12 +237,14 @@ fn resolve<'a>(
                 )
             })
         });
-        if let Some(limit) = limit {
-            return Err(Unsupported::needs(Feature::VertexInputLayout, limit).into());
-        }
-        if unaligned {
-            return Err(Unsupported::not_implemented(Feature::VertexInputLayout).into());
-        }
+        // What fixed function cannot take (a limit or the alignment) is pulled from the buffer's
+        // device address instead (item 3): the device always has addresses and 64-bit integers
+        // (`identity_domains`), so the pulled form needs nothing more.
+        let fetch = if limit.is_some() || unaligned {
+            AttributeFetch::Pulled
+        } else {
+            fetch
+        };
         out.insert(
             a,
             Resolved {

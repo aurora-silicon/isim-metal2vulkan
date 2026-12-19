@@ -326,6 +326,10 @@ mod on_device {
         ok(encoder.set_render_pipeline_state(state));
         ok(encoder.set_vertex_buffer(Some(&positions), 0, 0));
         ok(encoder.set_vertex_buffer(Some(&indices), 0, 1));
+        if !device.core().multi_viewport {
+            encoder.end_encoding();
+            return 0;
+        }
         ok(encoder.set_viewports(&[columns(0, half), columns(half, half)]));
         let vertices = 3 * PER_PRIMITIVE.len() as u32;
         ok(encoder.draw_primitives(PrimitiveType::Triangle, 0, vertices, 1, 0));
@@ -382,7 +386,7 @@ mod on_device {
         let mut warned = 0;
         on_each_device(Label::Layered, &instance, |name, _, device| {
             let core = device.core();
-            if !core.feedback_loop {
+            if core.render_pass_inputs {
                 warned += (PASSES.iter()).filter(|pass| pass.length <= 1).count();
             }
             let enabled = &core.translator.profile().enabled().features;

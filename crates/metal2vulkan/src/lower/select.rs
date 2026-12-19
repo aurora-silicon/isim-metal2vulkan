@@ -1183,7 +1183,7 @@ fn select_entry(
     let bytes = table.saturating_add(n.saturating_mul(8));
     m.charge(bytes)?;
     // The pointer phis' incoming values, once per phi, before any use reads them.
-    let phis = match access::phis::plan(&cx, m) {
+    let phis = match access::phis::plan(&mut cx, m) {
         Ok(p) => p,
         Err(err) => {
             m.release(bytes);

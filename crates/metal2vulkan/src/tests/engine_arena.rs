@@ -878,14 +878,25 @@ exit:
     }
 }
 
-/// A `select` between two threadgroup globals' addresses selects their arena offsets.
+/// Both forms of a join must preserve the second global's nonzero offset.
 #[test]
-fn a_select_of_threadgroup_globals_selects_their_offsets() {
+fn threadgroup_global_joins_preserve_their_offsets() {
     let globals = "@g1 = internal addrspace(3) global [16 x i32] undef, align 4\n\
                    @g2 = internal addrspace(3) global [16 x i32] undef, align 4";
-    let body = r#"  %odd = trunc i32 %t to i1
-  %s1 = select i1 %odd, ptr addrspace(3) @g1, ptr addrspace(3) @g2
-  %s2 = select i1 %odd, ptr addrspace(3) @g2, ptr addrspace(3) @g1
+    let select = "  %s1 = select i1 %odd, ptr addrspace(3) @g1, ptr addrspace(3) @g2
+  %s2 = select i1 %odd, ptr addrspace(3) @g2, ptr addrspace(3) @g1";
+    let phi = "  br i1 %odd, label %left, label %right
+left:
+  br label %join
+right:
+  br label %join
+join:
+  %s1 = phi ptr addrspace(3) [ @g1, %left ], [ @g2, %right ]
+  %s2 = phi ptr addrspace(3) [ @g2, %left ], [ @g1, %right ]";
+    for (name, join) in [("tg_select", select), ("tg_phi", phi)] {
+        let body = format!(
+            "  %odd = trunc i32 %t to i1
+{join}
   %q1 = getelementptr inbounds [16 x i32], ptr addrspace(3) %s1, i32 0, i32 %t
   %a = add i32 %t, 100
   store i32 %a, ptr addrspace(3) %q1, align 4
@@ -895,25 +906,27 @@ fn a_select_of_threadgroup_globals_selects_their_offsets() {
   %r1 = getelementptr inbounds [16 x i32], ptr addrspace(3) @g1, i32 0, i32 %t
   %v0 = load i32, ptr addrspace(3) %r1, align 4
   %r2 = getelementptr inbounds [16 x i32], ptr addrspace(3) @g2, i32 0, i32 %t
-  %v1 = load i32, ptr addrspace(3) %r2, align 4"#;
-    let Some(bc) = assemble("tg_select", &two_word_kernel("tg_select", globals, body)) else {
-        return;
-    };
-    for stem in PROFILES {
-        let prof = p(stem);
-        l3(&bc, "tg_select", &prof, stem);
-        let (plan, m) = typed_module(&bc, "tg_select", &prof).expect("module");
-        let res = resources(&plan, 0, 32, 16, &[]);
-        let want: Vec<u32> = (0..16u32)
-            .flat_map(|t| {
-                if t % 2 == 1 {
-                    [t + 100, t + 200]
-                } else {
-                    [t + 200, t + 100]
-                }
-            })
-            .collect();
-        assert_eq!(run_both(&m, &res).expect("run"), want, "{stem}");
+  %v1 = load i32, ptr addrspace(3) %r2, align 4"
+        );
+        let Some(bc) = assemble(name, &two_word_kernel(name, globals, &body)) else {
+            return;
+        };
+        for stem in PROFILES {
+            let prof = p(stem);
+            l3(&bc, name, &prof, stem);
+            let (plan, m) = typed_module(&bc, name, &prof).expect("module");
+            let res = resources(&plan, 0, 32, 16, &[]);
+            let want: Vec<u32> = (0..16u32)
+                .flat_map(|t| {
+                    if t % 2 == 1 {
+                        [t + 100, t + 200]
+                    } else {
+                        [t + 200, t + 100]
+                    }
+                })
+                .collect();
+            assert_eq!(run_both(&m, &res).expect("run"), want, "{stem}");
+        }
     }
 }
 

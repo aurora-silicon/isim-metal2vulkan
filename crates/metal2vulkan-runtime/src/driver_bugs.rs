@@ -94,6 +94,67 @@ const ROWS: &[Row] = rows! {
         versions: 0..,
         repro: "crates/metal2vulkan-devtools/examples/linear_pitch_repro/main.rs",
     },
+    // ARM Mali proprietary driver (tested on Immortalis-G925 / XRing O1, driverVersion
+    // 0x0c401000, Android 17): single-sample 2D colour OPTIMAL images with AFBC enabled produce
+    // persistent 16x16 black tiles on translucent/composited windows. Probing EXTENDED_USAGE |
+    // MUTABLE_FORMAT | STORAGE via ImageQuery for formats with optimal STORAGE_IMAGE support keeps
+    // them uncompressed and eliminates the tiles.
+    DriverBug {
+        bug: DriverBug::OptimalColorAfbc,
+        driver: vk::DriverId::ARM_PROPRIETARY,
+        versions: 0x0c40_1000..0x0c40_1001,
+        repro: "https://github.com/tiann/iDroid/pull/2258",
+        dies: "mali_optimal_color_afbc_bug_range",
+    },
+    // ARM Mali proprietary driver (tested on Immortalis-G925 / XRing O1, driverVersion
+    // 0x0c401000, Android 17): skipping cache maintenance on runtime-allocated Shared MTLHeaps
+    // declared via use_heap produces flashing black tiles during rapid System Settings scrolling.
+    // Keep full cache maintenance for non-import Shared heaps on this driver version alone while
+    // leaving direct host imports and all other non-coherent devices unchanged.
+    DriverBug {
+        bug: DriverBug::DeclaredSharedHeapCoherence,
+        driver: vk::DriverId::ARM_PROPRIETARY,
+        versions: 0x0c40_1000..0x0c40_1001,
+        repro: "https://github.com/tiann/iDroid/pull/2258",
+        dies: "mali_declared_shared_heap_coherence_bug_range",
+    },
+    // Qualcomm's proprietary driver (Adreno 830, driverVersion 0x80320040, Vulkan 1.3.284): a
+    // single-sample pass with a colour it loads and reads as its own input attachment in one
+    // subpass is split by FlexRender between system memory and the tile at low coverage, and
+    // shows uninitialised tile memory (macOS WindowServer's partial updates, the Lock Screen's
+    // clock). iDroid measured it and keyed the workaround on the driver's ID; the range is open
+    // (no fixed driver is known) and no minimal repro exists yet. There a pass reading its own
+    // colour in place runs as two subpasses from its first such read (`Core::adreno_two_subpasses`).
+    DriverBug {
+        bug: DriverBug::OwnInputsOneSubpass,
+        driver: vk::DriverId::QUALCOMM_PROPRIETARY,
+        versions: 0..,
+        repro: "https://github.com/tiann/iDroid/blob/main/gpu/patches/metal2vulkan/Own-inputs-use-two-subpasses-for-single-colour-passe.patch",
+    },
+    // Qualcomm's proprietary driver (Adreno 830, driverVersion 0x80320040): commands read an
+    // update-after-bind descriptor set as it was when the command buffer bound it. Under iOS's
+    // Control Center a draw recorded after its texture's element was written sampled the image of
+    // a texture released since. The range is open and no minimal repro exists yet. There a command
+    // buffer binds sets 1 and 2 again after one of their elements was written
+    // (`Core::rebinds_arrays`).
+    DriverBug {
+        bug: DriverBug::UpdateAfterBindReadAtBind,
+        driver: vk::DriverId::QUALCOMM_PROPRIETARY,
+        versions: 0..,
+        repro: "https://github.com/tiann/iDroid/blob/main/gpu/patches/metal2vulkan/runtime-bind-the-arrays-again-after-a-write-on-Qualc.patch",
+    },
+    // Qualcomm's proprietary driver (Adreno 830): compute writes through PhysicalStorageBuffer
+    // race a later vertex shader's PhysicalStorageBuffer reads across vkCmdPipelineBarrier2,
+    // separate submissions and timeline semaphores (PencilKit's paint_kernel then paint_vertex:
+    // strokes dropped, triangles partly drawn). The range is open and no minimal repro exists yet.
+    // There the queue drains after a segment of compute buffer writes
+    // (`Core::adreno_drain_compute_bda`).
+    DriverBug {
+        bug: DriverBug::ComputeAddressWritesUnseen,
+        driver: vk::DriverId::QUALCOMM_PROPRIETARY,
+        versions: 0..,
+        repro: "https://github.com/tiann/iDroid/blob/main/gpu/patches/metal2vulkan/Adreno-drain-queue-after-compute-buffer-writes-so-BD.patch",
+    },
 };
 
 /// The bugs of the rows that apply to a driver of ID `driver` at version `version`, in the table's

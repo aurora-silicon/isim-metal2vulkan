@@ -681,6 +681,7 @@ fn the_inputs_encoding_is_the_earlier_derived_debug() {
                 .replace(", two_plane_slots: {}", "")
                 .replace(", two_plane_handles: false", "")
                 .replace(", input_attachments: {}", "")
+                .replace(", kept_colors: {}", "")
                 .replace(", tile_image_attachments: false", "")
                 .replace(", texture_rows: false", ""),
             "{derived}"
@@ -2450,7 +2451,7 @@ fn linked_functions_decode_once_per_module_and_defer_their_errors() {
 /// a device without the subset neither lists nor needs them. Where the subset withholds one, the
 /// requirements never name it (the blend under an empty mask is dropped, a per-bind stride left
 /// to the binder), so they stay within the profile, and a static stride's attribute past its
-/// stride is refused (`VertexInputLayout`). The pipelines compile under the identity domains, the
+/// stride is pulled. The pipelines compile under the identity domains, the
 /// runtime's, the only ones where an attribute is fetched in fixed function.
 #[test]
 fn a_render_pipeline_requires_the_portability_features_it_uses() {
@@ -2525,10 +2526,8 @@ fn a_render_pipeline_requires_the_portability_features_it_uses() {
     assert!(features.contains(&beyond) && fixed(&vi));
     let (features, vi) = compile(&lavapipe, &d).expect("lavapipe");
     assert!(!features.contains(&beyond) && fixed(&vi));
-    assert!(matches!(
-        compile(&without(beyond), &d),
-        Err(Error::Unsupported(u)) if u.feature == Feature::VertexInputLayout
-    ));
+    let (features, vi) = compile(&without(beyond), &d).expect("withheld");
+    assert!(!features.contains(&beyond) && !fixed(&vi));
 
     // A per-bind stride is the bind's: the pipeline relies on the feature where the device has
     // it, and where the subset withholds it the binder pulls a stride below the attribute's end,
@@ -3175,7 +3174,13 @@ fn a_pipeline_for_indirect_command_buffers_pulls_its_stage_in() {
         .function("icb_render_stride_template")
         .expect("vertex");
     for stem in ["moltenvk-m3", "runtime-floor"] {
+        use crate::device::requirements::VkFeature;
         let dev = device(stem);
+        let stores = dev
+            .profile()
+            .enabled()
+            .features
+            .contains(&VkFeature::VertexPipelineStoresAndAtomics);
         for (stride, pulled) in [
             (Some(8), VertexStride::Static(8)),
             (None, VertexStride::PerBind),
@@ -3194,9 +3199,20 @@ fn a_pipeline_for_indirect_command_buffers_pulls_its_stage_in() {
                 VertexAttributeDescriptor::new(metal::VertexFormat::UInt, 0, 1),
             );
             d.vertex_descriptor = Some(v);
-            let p = dev
-                .compile_render_pipeline(&d, &Budget::standard())
-                .unwrap_or_else(|e| panic!("{stem}, stride {stride:?}: {e}"));
+            let p = match dev.compile_render_pipeline(&d, &Budget::standard()) {
+                Ok(p) => p,
+                Err(Error::Unsupported(u)) if !stores => {
+                    // The vertex function stores into its `out`, so a device without
+                    // `vertexPipelineStoresAndAtomics` refuses it (optional on the floor).
+                    assert_eq!(
+                        u.feature,
+                        Feature::StageStoresAndAtomics,
+                        "{stem}, stride {stride:?}"
+                    );
+                    continue;
+                }
+                Err(error) => panic!("{stem}, stride {stride:?}: {error}"),
+            };
             let input = &p.vertex_input;
             assert!(input.bindings.is_empty(), "{stem}, stride {stride:?}");
             assert!(input.attributes.is_empty(), "{stem}, stride {stride:?}");

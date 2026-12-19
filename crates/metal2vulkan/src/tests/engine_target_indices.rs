@@ -62,6 +62,7 @@ fn device(stem: &str, withheld: &[F]) -> Device {
     Device::from_queries(desc).expect("device")
 }
 
+
 /// A render pipeline of `vertex` and `fragment` from `bc`, drawing into one color of `format`.
 fn render(
     bc: &[u8],

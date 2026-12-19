@@ -21,6 +21,31 @@ mod on_device {
     };
     use metal2vulkan_devtools::engine_dir;
 
+    /// Whether `device` takes `rt6_select`: a device with `multiViewport` but without
+    /// `shaderOutputViewportIndex` (`crate::floor::VIEWPORT_INDEX`), as PowerVR's C-Series, has
+    /// the state refused, naming the feature, and the test ends there.
+    fn selects(name: &str, device: &crate::Device, d: &RenderPipelineDescriptor) -> bool {
+        let index = (device.core().translator.profile().enabled().features)
+            .contains(&metal2vulkan::device::VkFeature::ShaderOutputViewportIndex);
+        if index || !device.core().multi_viewport {
+            return true;
+        }
+        match device.new_render_pipeline_state(d, crate::tests::no_constexpr_samplers) {
+            Err(Error::Translation {
+                error: metal2vulkan::error::Error::Unsupported(u),
+                ..
+            }) if matches!(&u.needs, metal2vulkan::error::Needs::AnyOf(alternatives)
+                if alternatives.iter().flatten().any(|c| matches!(c,
+                    metal2vulkan::error::Capability::Feature(
+                        metal2vulkan::device::VkFeature::ShaderOutputViewportIndex)))) =>
+            {
+                println!("{name}: multiViewport without shaderOutputViewportIndex; refused");
+                false
+            }
+            other => panic!("{name}: {:?}", other.map(|_| ())),
+        }
+    }
+
     /// The viewport over columns `[x, x + width)` of the target, every row, depth `[0, 1]`.
     fn columns(x: u32, width: u32) -> Viewport {
         Viewport {
@@ -47,6 +72,9 @@ mod on_device {
         d.fragment = Some(function("rt6_viewport_read"));
         d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
         each_device(Label::Viewports, |name, _, device| {
+            if !selects(name, &device, &d) {
+                return;
+            }
             let state = state(name, &device, &d);
             let color = target(
                 &device,
@@ -78,9 +106,6 @@ mod on_device {
                 "17 viewports",
             );
             refused(encoder.set_scissor_rects(&[]), "no scissor rectangle");
-            draw(encoder.set_render_pipeline_state(&state));
-            draw(encoder.set_vertex_bytes(&floats(&[0.5, 0.0]), 0));
-            draw(encoder.set_viewports(&[columns(0, half), columns(half, half)]));
             let whole = ScissorRect {
                 x: 0,
                 y: 0,
@@ -91,6 +116,22 @@ mod on_device {
                 height: u64::from(half),
                 ..whole
             };
+            if !device.core().multi_viewport {
+                refused(
+                    encoder.set_viewports(&[columns(0, half), columns(half, half)]),
+                    "2 viewports without multiViewport",
+                );
+                refused(
+                    encoder.set_scissor_rects(&[whole, top]),
+                    "2 scissor rectangles without multiViewport",
+                );
+                encoder.end_encoding();
+                println!("{name}: >1 viewport/scissor refused without multiViewport");
+                return;
+            }
+            draw(encoder.set_render_pipeline_state(&state));
+            draw(encoder.set_vertex_bytes(&floats(&[0.5, 0.0]), 0));
+            draw(encoder.set_viewports(&[columns(0, half), columns(half, half)]));
             draw(encoder.set_scissor_rects(&[whole, top]));
             draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 3, 0));
             encoder.end_encoding();
@@ -137,6 +178,9 @@ mod on_device {
         d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
         d.depth_format = Some(PixelFormat::Depth32Float);
         each_device(Label::ViewportDepths, |name, _, device| {
+            if !selects(name, &device, &d) {
+                return;
+            }
             let state = state(name, &device, &d);
             let color = target(
                 &device,
@@ -168,6 +212,25 @@ mod on_device {
             };
             draw(encoder.set_render_pipeline_state(&state));
             draw(encoder.set_vertex_bytes(&floats(&[0.5, 0.0]), 0));
+            if !device.core().multi_viewport {
+                if !device.core().shader_clip_distance {
+                    draw(encoder.set_viewport(past(columns(0, SIDE))));
+                    match encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0) {
+                        Err(Error::Unsupported(Gap::Draw {
+                            kind: DrawKind::Viewport,
+                        })) => {}
+                        other => panic!(
+                            "{name}: past-[0,1] viewport without shaderClipDistance: {other:?}"
+                        ),
+                    }
+                    assert_eq!(
+                        counters.metrics().depth_range_twins - before.depth_range_twins,
+                        0
+                    );
+                }
+                encoder.end_encoding();
+                return;
+            }
             draw(encoder.set_viewports(&[columns(0, half), past(columns(half, half))]));
             match encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 3, 0) {
                 Err(Error::Unsupported(Gap::Draw {
@@ -178,6 +241,18 @@ mod on_device {
                 }
             }
             draw(encoder.set_viewports(&[past(columns(0, half)), past(columns(half, half))]));
+            if !device.core().shader_clip_distance {
+                match encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 3, 0) {
+                    Err(Error::Unsupported(Gap::Draw {
+                        kind: DrawKind::Viewport,
+                    })) => {}
+                    other => {
+                        panic!("{name}: depth-range fold without shaderClipDistance: {other:?}")
+                    }
+                }
+                encoder.end_encoding();
+                return;
+            }
             draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 3, 0));
             encoder.end_encoding();
             run(name, &command_buffer);

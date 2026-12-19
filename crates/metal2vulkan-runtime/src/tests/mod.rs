@@ -4,6 +4,7 @@ mod aliased_encoders;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod allocation_retries;
 mod alpha_test;
+mod announced_overs;
 mod argument_sampling;
 mod argument_tier;
 mod arrays;
@@ -258,6 +259,8 @@ mod upload;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod validation;
 mod vertex_attachment_reads;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod vertex_waits;
 mod vertex_strides;
 mod view;
 mod view_loop_reads;

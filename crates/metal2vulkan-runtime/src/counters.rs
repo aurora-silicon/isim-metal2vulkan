@@ -448,6 +448,8 @@ pub(crate) enum Metric {
     SampleInterpolatingStates,
     /// [`Metrics::rendering_interrupts`].
     RenderingInterrupts,
+    /// [`Metrics::fetch_restarts_skipped`].
+    FetchRestartsSkipped,
     /// [`Metrics::mesh_threadgroups_past_device`].
     MeshThreadgroupsPastDevice,
     /// [`Metrics::mesh_draws_launched`].
@@ -608,6 +610,7 @@ const METRIC_ORDER: [Metric; METRICS] = [
     Metric::SampleCopies,
     Metric::SampleInterpolatingStates,
     Metric::RenderingInterrupts,
+    Metric::FetchRestartsSkipped,
     Metric::MeshThreadgroupsPastDevice,
     Metric::MeshDrawsLaunched,
     Metric::MeshObjectGridsWhole,
@@ -1343,6 +1346,7 @@ struct Atomics {
     sample_copies: AtomicU64,
     sample_interpolating_states: AtomicU64,
     rendering_interrupts: AtomicU64,
+    fetch_restarts_skipped: AtomicU64,
     mesh_threadgroups_past_device: AtomicU64,
     mesh_draws_launched: AtomicU64,
     mesh_object_grids_whole: AtomicU64,
@@ -1647,6 +1651,7 @@ impl Counters {
             Metric::SampleCopies => &a.sample_copies,
             Metric::SampleInterpolatingStates => &a.sample_interpolating_states,
             Metric::RenderingInterrupts => &a.rendering_interrupts,
+            Metric::FetchRestartsSkipped => &a.fetch_restarts_skipped,
             Metric::MeshThreadgroupsPastDevice => &a.mesh_threadgroups_past_device,
             Metric::MeshDrawsLaunched => &a.mesh_draws_launched,
             Metric::MeshObjectGridsWhole => &a.mesh_object_grids_whole,
@@ -3205,6 +3210,7 @@ impl Counters {
             sample_copies: a.sample_copies.load(Relaxed),
             sample_interpolating_states: a.sample_interpolating_states.load(Relaxed),
             rendering_interrupts: a.rendering_interrupts.load(Relaxed),
+            fetch_restarts_skipped: a.fetch_restarts_skipped.load(Relaxed),
             mesh_threadgroups_past_device: a.mesh_threadgroups_past_device.load(Relaxed),
             mesh_draws_launched: a.mesh_draws_launched.load(Relaxed),
             mesh_object_grids_whole: a.mesh_object_grids_whole.load(Relaxed),
@@ -3621,9 +3627,10 @@ pub struct Metrics {
     /// attachments back to their home layouts. A pass that moves none home owes its barrier: the
     /// next command's own barrier pays it, counted in that command's cause, or the segment's end.
     pub pass_home_barriers: u64,
-    /// Of [`barriers`](Self::barriers), those of blit commands: the two around each copy, fill,
-    /// synchronize copy and indirect command buffer reset, one between two slabs of a copy
-    /// between textures, and a mipmap chain's, one a level.
+    /// Of [`barriers`](Self::barriers), those of blit commands: the two around each copy,
+    /// synchronize copy and indirect command buffer reset, the two around a run of fills of one
+    /// buffer that no alias or texture copy interrupts (further fills of the run record none), one
+    /// between two slabs of a copy between textures, and a mipmap chain's, one a level.
     pub blit_barriers: u64,
     /// Of [`barriers`](Self::barriers), those a dispatch records before it: at a hazard with an
     /// earlier dispatch of its encoder, or paying one an earlier command owed (an encoder that
@@ -5135,6 +5142,11 @@ pub struct Metrics {
     /// moves of attachments to the feedback layout or of heap textures, and an execution's count
     /// kernel. No Metal counterpart: a Metal render encoder is one pass.
     pub rendering_interrupts: u64,
+    /// Restarts skipped before a split framebuffer fetch: an earlier split in the same
+    /// rendering ordered the load, the previous split fetched every required colour and
+    /// no intervening ordinary draw could have written a pixel the fetch reads
+    /// (`crate::render_encoder`). No Metal counterpart.
+    pub fetch_restarts_skipped: u64,
     /// Mesh draws refused because an object or mesh threadgroup was within Metal's maximum for its
     /// stage and past the state's on this device, which the stage's Vulkan limits hold
     /// ([`Limit::MeshThreadgroupThreads`](crate::Limit::MeshThreadgroupThreads)): draws the guest

@@ -609,21 +609,35 @@ impl Query<'_> {
         };
         tiling_verdict(at, offered, features)?;
         let alone = linear_alone(offered, own);
+        let rendered = offered.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT) && !alone;
+        let want_inputs = plan.inputs && rendered;
+        if plan.looped && want_inputs {
+            let both = offered
+                | vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT
+                | vk::ImageUsageFlags::INPUT_ATTACHMENT;
+            let keeps = |features| tiling_verdict(at, both, features).is_ok();
+            if self.external(plan.format, both, &list).is_some_and(keeps) {
+                return Ok(PlaneImage {
+                    usage: both,
+                    list,
+                    linear: alone,
+                });
+            }
+        }
+        let inputs = offered | vk::ImageUsageFlags::INPUT_ATTACHMENT;
+        let keeps = |features| tiling_verdict(at, inputs, features).is_ok();
+        if want_inputs && self.external(plan.format, inputs, &list).is_some_and(keeps) {
+            return Ok(PlaneImage {
+                usage: inputs,
+                list,
+                linear: alone,
+            });
+        }
         let looped = offered | vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
         let keeps = |features| tiling_verdict(at, looped, features).is_ok();
         if plan.looped && self.external(plan.format, looped, &list).is_some_and(keeps) {
             return Ok(PlaneImage {
                 usage: looped,
-                list,
-                linear: alone,
-            });
-        }
-        let inputs = offered | vk::ImageUsageFlags::INPUT_ATTACHMENT;
-        let rendered = offered.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT) && !alone;
-        let keeps = |features| tiling_verdict(at, inputs, features).is_ok();
-        if plan.inputs && rendered && self.external(plan.format, inputs, &list).is_some_and(keeps) {
-            return Ok(PlaneImage {
-                usage: inputs,
                 list,
                 linear: alone,
             });

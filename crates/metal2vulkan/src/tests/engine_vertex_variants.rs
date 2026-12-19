@@ -27,8 +27,8 @@
 //!   vertex-rate binding of stride 0 (`metal::vertex::attribute_fetch`,
 //!   `link::vertex::binding_stride`), which is `VertexAttribute` and `VertexBinding` state and
 //!   names no instruction, so a constant-step sweep of the integer formats costs exactly what the
-//!   per-vertex sweep costs. The portability subset's stride rule refuses that binding
-//!   (`Feature::VertexInputLayout`) on `moltenvk-m3`.
+//!   per-vertex sweep costs. The portability subset's stride rule pulls that binding's
+//!   attributes on `moltenvk-m3`.
 //!
 //! Counts, not times: a count is the same on a loaded host as on a quiet one. No GPU is used, and
 //! `llvm-as` assembles the fixture, so a missing tool skips visibly.
@@ -399,8 +399,8 @@ fn a_pipeline_notes_what_the_device_converts_from_one_translation() {
 
 /// `integer-vertex-attributes`' own sweep on its venue: sixteen unnormalized 8- and 16-bit integer
 /// formats, two entry points and two step functions. All sixteen formats of a per-vertex creation
-/// share one module an entry, and the constant step's binding, of stride 0, is refused by the
-/// portability subset's stride rule. On a native driver the whole sweep is two modules
+/// share one module an entry, and the constant step's binding, of stride 0, is pulled (the
+/// portability subset's stride rule). On a native driver the whole sweep is two modules
 /// (`the_integer_attribute_sweep_compiles_two_modules_where_the_constant_step_is_fixed_function`).
 #[test]
 fn the_integer_attribute_sweep_compiles_one_module_an_entry_on_a_portability_device() {
@@ -435,9 +435,9 @@ fn the_integer_attribute_sweep_compiles_one_module_an_entry_on_a_portability_dev
                     Ok(proj) if step == VertexStepFunction::PerVertex => {
                         fixed.insert(words(&bc, &p, entry, &proj));
                     }
-                    Err(Error::Unsupported(u))
+                    Ok(proj)
                         if step == VertexStepFunction::Constant
-                            && u.feature == Feature::VertexInputLayout =>
+                            && matches!(proj.attributes[&0], VertexFetch::Pulled { .. }) =>
                     {
                         refused += 1
                     }

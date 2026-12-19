@@ -2491,6 +2491,81 @@ pub(crate) mod on_device {
         });
     }
 
+    /// A command buffer its queue holds in a group behind as many busy submissions as it keeps in
+    /// flight is scheduled, and not submitted: another queue's command buffer committed after it
+    /// may still reach the device's `VkQueue` first (the README's "Queues, command buffers and
+    /// events"). Its submitted handler runs only once it is submitted, after its scheduled
+    /// handler, here as the busy work lets the group go; on an idle queue, at once, before it
+    /// completes; and for a command buffer with nothing for the GPU, at its scheduling.
+    #[test]
+    fn every_device_runs_a_submitted_handler_once_the_command_buffer_is_submitted() {
+        each_device(Label::CommandSubmittedHandler, |name, _, device| {
+            use std::sync::atomic::AtomicBool;
+            let mut arena = Arena::new(&device);
+            let written = arena.buffer();
+            let (held_queue, idle_queue) = (queue(&device), queue(&device));
+            // Notes its scheduled and its submitted handlers' runs, the order they ran in too.
+            let noted = |command_buffer: &CommandBuffer| {
+                let (scheduled, submitted) = (
+                    Arc::new(AtomicBool::new(false)),
+                    Arc::new(AtomicBool::new(false)),
+                );
+                let (s, t) = (Arc::clone(&scheduled), Arc::clone(&submitted));
+                (command_buffer.add_scheduled_handler(move |_| s.store(true, Ordering::SeqCst)))
+                    .expect("a scheduled handler");
+                let after = Arc::clone(&scheduled);
+                (command_buffer.add_submitted_handler(move |_| {
+                    t.store(after.load(Ordering::SeqCst), Ordering::SeqCst)
+                }))
+                .expect("a submitted handler");
+                (scheduled, submitted)
+            };
+            behind_busy(name, &device, &held_queue, |busy, _, _| {
+                let held = held_queue.command_buffer().expect("a command buffer");
+                fill(&held, &written, 0x5a5a_5a5a);
+                let (scheduled, submitted) = noted(&held);
+                held.commit().expect("a commit");
+                within(name, || scheduled.load(Ordering::SeqCst));
+                let work = &device.core().work;
+                assert_eq!(
+                    work.in_flight(held.queue()),
+                    (IN_FLIGHT, true),
+                    "{name}: the busy work in flight, the command buffer held in a group"
+                );
+                thread::sleep(Duration::from_millis(50));
+                assert!(
+                    !submitted.load(Ordering::SeqCst),
+                    "{name}: no submitted handler while the command buffer is held"
+                );
+                busy.open();
+                finished(name, &held);
+                assert!(
+                    submitted.load(Ordering::SeqCst),
+                    "{name}: the submitted handler ran, after the scheduled one"
+                );
+            });
+            let idle = idle_queue.command_buffer().expect("a command buffer");
+            fill(&idle, &written, 0x5a5a_5a5a);
+            let (_, idle_submitted) = noted(&idle);
+            idle.commit().expect("a commit");
+            finished(name, &idle);
+            let empty = idle_queue.command_buffer().expect("a command buffer");
+            let (_, empty_submitted) = noted(&empty);
+            empty.commit().expect("a commit");
+            finished(name, &empty);
+            assert_eq!(
+                (
+                    idle_submitted.load(Ordering::SeqCst),
+                    empty_submitted.load(Ordering::SeqCst)
+                ),
+                (true, true),
+                "{name}: the submitted handlers of one on an idle queue and of one with nothing \
+                 for the GPU, each after its scheduled handler"
+            );
+            drop((written, arena, held_queue, idle_queue, device));
+        });
+    }
+
     /// What [`wait_split`] saw: whether the copy completed within ten seconds, and the bytes of
     /// the copy and of the buffer it copied, each as runs of one value, `(value, count)`.
     type WaitSplit = (bool, Vec<(u8, usize)>, Vec<(u8, usize)>);
@@ -4049,8 +4124,22 @@ pub(crate) mod on_device {
                     "{name}"
                 );
             }
-            enqueued.commit().expect("a commit");
-            finished(name, &enqueued);
+            // An abandoned buffer retires without being scheduled. Both waits must still end.
+            thread::scope(|scope| {
+                let scheduled = scope.spawn(|| enqueued.wait_until_scheduled());
+                let completed = scope.spawn(|| enqueued.wait_until_completed());
+                within(name, || enqueued.waiters() == 2);
+                enqueued.commit().expect("a commit");
+                within(name, || scheduled.is_finished() && completed.is_finished());
+                scheduled
+                    .join()
+                    .expect("scheduled waiter")
+                    .expect("scheduled");
+                completed
+                    .join()
+                    .expect("completion waiter")
+                    .expect("completed");
+            });
             assert_eq!(enqueued.error(), Some(CommandBufferError::NotRun), "{name}");
             let mut lines = log.lines();
             lines.sort();
@@ -6105,9 +6194,8 @@ pub(crate) mod on_device {
         });
     }
 
-    /// A thread that waits for a command buffer not yet enqueued or committed wakes as its status
-    /// changes: its enqueue and commit find the waiter and wake it, and the wait returns once the
-    /// command buffer completed, its write done.
+    /// Both kinds of wait can begin before enqueue and commit. Each returns once its own
+    /// condition holds, and the write is visible after completion.
     #[test]
     fn every_device_wakes_a_wait_begun_before_the_commit() {
         each_device(Label::CommandWaitBeforeCommit, |name, _, device| {
@@ -6116,10 +6204,33 @@ pub(crate) mod on_device {
             let queue = queue(&device);
             let command_buffer = queue.command_buffer().expect("a command buffer");
             fill(&command_buffer, &written, 7);
+            let park = Arc::new(std::sync::Barrier::new(2));
+            let parked = Arc::clone(&park);
+            command_buffer
+                .add_completed_handler(move |_| {
+                    parked.wait();
+                    parked.wait();
+                })
+                .expect("a handler");
             thread::scope(|scope| {
                 let waiter = scope.spawn(|| command_buffer.wait_until_completed());
-                within(name, || command_buffer.waiters() == 1);
+                let scheduled = scope.spawn(|| command_buffer.wait_until_scheduled());
+                within(name, || command_buffer.waiters() == 2);
+                command_buffer.enqueue().expect("enqueue");
                 command_buffer.commit().expect("a commit");
+                park.wait();
+                let mut release = Release::of(&park);
+                within(name, || scheduled.is_finished());
+                assert_eq!(
+                    command_buffer.waiters(),
+                    1,
+                    "{name}: completion still waits"
+                );
+                release.now();
+                scheduled
+                    .join()
+                    .expect("scheduled waiter")
+                    .expect("scheduled");
                 (waiter.join().expect("the waiter")).expect("the wait");
             });
             assert_eq!(

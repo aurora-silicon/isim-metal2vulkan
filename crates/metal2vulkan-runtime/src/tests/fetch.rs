@@ -19,13 +19,15 @@ pub(crate) mod on_device {
     use crate::tests::labels::Label;
     use crate::texture::TextureObject;
     use crate::{
-        BufferLayout, ClearColor, CommandQueue, Device, DeviceOptions, DrawKind, Error,
-        ExportHandle, FunctionDescriptor, Gap, IndexClass, Instance, Library, LoadAction,
-        MemoryClass, PixelFormat, PlaneSpec, PrimitiveType, Region, RenderPassDescriptor,
-        RenderPipelineDescriptor, StageSource, SurfaceForm, SurfaceSpec, Texture,
-        TextureDescriptor, TexturePlace, TextureType, TextureUsage,
+        Buffer, BufferLayout, ClearColor, ColorAttachmentDescriptor, CommandQueue, Device,
+        DeviceOptions, DrawKind, Error, ExportHandle, FunctionDescriptor, Gap, IndexBuffer,
+        IndexClass, IndexType, Instance, Library, LoadAction, MemoryClass, PixelFormat, PlaneSpec,
+        PrimitiveType, Region, RenderPassDescriptor, RenderPipelineDescriptor, StageSource, StorageMode,
+        SurfaceForm, SurfaceSpec, Texture, TextureDescriptor, TexturePlace, TextureType,
+        TextureUsage, VisibilityResultMode,
     };
-    use metal2vulkan_devtools::engine_dir;
+    use metal2vulkan::metal::{BlendFactor, ColorWriteMask};
+    use metal2vulkan_devtools::{engine_dir, llvm_assemble_text, AssembleError};
 
     /// The draw counts of the passes, each over a target of its own.
     const DRAWS: [u32; 2] = [1, 4];
@@ -77,7 +79,7 @@ pub(crate) mod on_device {
         /// Through the attachment feedback loop.
         Loop,
         /// In place, through the attachment's input attachment.
-        InPlace,
+        InPlace { ordered: bool },
         /// In place, through coherent `VK_EXT_shader_tile_image` reads.
         TileImage,
         /// Through a copy into the image's shadow.
@@ -88,7 +90,8 @@ pub(crate) mod on_device {
         fn name(self) -> &'static str {
             match self {
                 Form::Loop => "the feedback loop",
-                Form::InPlace => "the input attachment, in place",
+                Form::InPlace { ordered: true } => "the ordered input attachment, in place",
+                Form::InPlace { ordered: false } => "the input attachment, in place",
                 Form::TileImage => "shader tile image, in place",
                 Form::Copy => "copies into the shadow",
             }
@@ -99,19 +102,30 @@ pub(crate) mod on_device {
     /// device without the loop, the input attachment usage, where the read may go in place
     /// (`inputs`).
     fn form(device: &Device, looped: bool, inputs: bool) -> Form {
-        match (device.core().tile_image_color_read, looped, inputs) {
-            (true, _, true) => Form::TileImage,
-            (_, true, _) => Form::Loop,
-            (_, false, true) => Form::InPlace,
-            (_, false, false) => Form::Copy,
+        match (
+            device.core().tile_image_color_read,
+            device.core().render_pass_inputs,
+            looped,
+            inputs,
+        ) {
+            (true, _, _, true) => Form::TileImage,
+            (_, true, _, true) => Form::InPlace {
+                ordered: device.core().raster_order,
+            },
+            (_, _, true, _) => Form::Loop,
+            (_, _, false, true) => Form::InPlace {
+                ordered: device.core().raster_order,
+            },
+            (_, _, false, false) => Form::Copy,
         }
     }
 
     /// Whether a fetch of `color` on `device` reads in place where the function's read may:
     /// through coherent tile-image reads on a feedback-loop device, or through input attachments
-    /// on a device without the feedback loop.
+    /// on a device using render-pass inputs.
     fn inputs(device: &Device, color: &Texture) -> bool {
-        device.core().tile_image_color_read || (!device.core().feedback_loop && color.takes_input())
+        device.core().tile_image_color_read
+            || (device.core().render_pass_inputs && color.takes_input())
     }
 
     /// A pass over `color`, cleared to `clear`, of `draws` draws of the triangle over the whole
@@ -137,10 +151,28 @@ pub(crate) mod on_device {
         draws: u32,
         instances: u32,
     ) -> (Result<(), Error>, Counted) {
+        pass_with_triangles(
+            (name, device, queue),
+            state,
+            (color, [slice, layers]),
+            clear,
+            draws,
+            (1, instances, None),
+        )
+    }
+
+    fn pass_with_triangles(
+        (name, device, queue): (&str, &Device, &CommandQueue),
+        state: &crate::RenderPipelineState,
+        (color, [slice, layers]): (&Texture, [u32; 2]),
+        clear: ClearColor,
+        draws: u32,
+        (triangles, instances, visibility): (u32, u32, Option<&Buffer>),
+    ) -> (Result<(), Error>, Counted) {
         let mut buffers = Buffers::new(device);
         let whole = [-1.0, -1.0, 3.0, -1.0, -1.0, 3.0];
-        let positions = buffers.of(device, &floats(&whole));
-        let colors = buffers.of(device, &floats(&[0.0; 12]));
+        let positions = buffers.of(device, &floats(&whole.repeat(triangles as usize)));
+        let colors = buffers.of(device, &floats(&vec![0.0; 12 * triangles as usize]));
         let upload = queue.command_buffer().expect("a command buffer");
         (upload.record_for_test(&[], |_, _| {})).expect("a command buffer's commands");
         run(name, &upload);
@@ -154,6 +186,7 @@ pub(crate) mod on_device {
         c.load_action = LoadAction::Clear;
         c.clear_color = clear;
         d.render_target_array_length = layers;
+        d.visibility_result_buffer = visibility.cloned();
         let command_buffer = queue.command_buffer().expect("a command buffer");
         let mut encoder = (command_buffer.render_command_encoder(&d))
             .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -161,9 +194,12 @@ pub(crate) mod on_device {
         set(encoder.set_vertex_buffer(Some(&positions), 0, 0));
         set(encoder.set_vertex_buffer(Some(&colors), 0, 1));
         set(encoder.set_render_pipeline_state(state));
+        if visibility.is_some() {
+            set(encoder.set_visibility_result_mode(VisibilityResultMode::Counting, 0));
+        }
         let mut drew = Ok(());
         for _ in 0..draws {
-            drew = encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, instances, 0);
+            drew = encoder.draw_primitives(PrimitiveType::Triangle, 0, 3 * triangles, instances, 0);
             if drew.is_err() {
                 break;
             }
@@ -209,8 +245,8 @@ pub(crate) mod on_device {
                 },
                 u64::from(draws),
             ),
-            // One in-pass barrier before each fetching draw after the first; every draw in place.
-            Form::InPlace => (
+            // Without rasterization order every draw pays a barrier.
+            Form::InPlace { ordered: false } => (
                 Counted {
                     barriers: later,
                     in_place_reads: later,
@@ -219,8 +255,9 @@ pub(crate) mod on_device {
                 },
                 0,
             ),
-            // Coherent tile-image reads need no barriers; every draw in place.
-            Form::TileImage => (
+            // An ordered input attachment pays only for the load. A coherent tile-image
+            // read needs no barrier. Neither adds a barrier beyond the first draw.
+            Form::InPlace { ordered: true } | Form::TileImage => (
                 Counted {
                     in_place_reads: later,
                     ..none
@@ -294,6 +331,981 @@ pub(crate) mod on_device {
         }
     }
 
+    /// An ordinary draw in one scissor must not force a full restart in another. Neither
+    /// a second ordinary draw nor a disjoint fetch can erase the first draw's hazard.
+    #[test]
+    fn split_fetch_checks_all_intervening_scissors() {
+        use crate::ScissorRect;
+        let format = PixelFormat::RGBA32Uint;
+        let (Some(fetch), Some(seed)) = (
+            fetching("exf_fetch_count", "exf_fetch_count", format),
+            fetching("mli_memoryless_step", "mli_count_seed", format),
+        ) else {
+            return;
+        };
+        each_device(Label::FetchScissors, |name, _, device| {
+            if !device.core().render_pass_inputs || device.core().raster_order {
+                return;
+            }
+            device.grant_indices(IndexClass::Texture, 4096, 1).unwrap();
+            let color = readable(&device, format, 1, 4096);
+            if !color.takes_input() {
+                return;
+            }
+            let fetch = state(name, &device, &fetch);
+            let seed = state(name, &device, &seed);
+            let mut buffers = Buffers::new(&device);
+            let whole = [-1.0, -1.0, 3.0, -1.0, -1.0, 3.0];
+            let xyz = buffers.of(&device, &floats(&whole.repeat(2)));
+            let colors = buffers.of(&device, &floats(&[0.0; 24]));
+            let indices = buffers.of(&device, &[0, 0, 1, 0, 2, 0, 0, 0, 1, 0, 2, 0]);
+            let queue = device.new_command_queue(4).unwrap();
+            let mut pass = RenderPassDescriptor::default();
+            let target = &mut pass.color_attachments[0];
+            target.texture = Some(color.clone());
+            target.load_action = LoadAction::Clear;
+            target.clear_color = ClearColor {
+                red: 0.0,
+                green: 0.0,
+                blue: 0.0,
+                alpha: 0.0,
+            };
+            let counters = device.counters();
+            // Finish with either another split or a single triangle recorded whole.
+            for (indexed, last) in [(false, 6), (true, 6), (false, 3), (true, 3)] {
+                let before = counters.metrics();
+                let command = queue.command_buffer().unwrap();
+                let mut encoder = command.render_command_encoder(&pass).unwrap();
+                encoder.set_vertex_buffer(Some(&xyz), 0, 0).unwrap();
+                encoder.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
+                // The first split orders the load. Columns 6–7 are clear of both writes,
+                // but column 1 overlaps the first even after the second split.
+                for (pipeline, x, width, n) in [
+                    (&fetch, 0, 8, 6),
+                    (&seed, 0, 2, 3),
+                    (&seed, 4, 2, 3),
+                    (&fetch, 6, 2, 6),
+                    (&fetch, 1, 2, last),
+                ] {
+                    encoder.set_scissor_rect(ScissorRect {
+                        x,
+                        y: 0,
+                        width,
+                        height: u64::from(SIDE),
+                    });
+                    encoder.set_render_pipeline_state(pipeline).unwrap();
+                    if indexed {
+                        let index = IndexBuffer {
+                            buffer: &indices,
+                            offset: 0,
+                            index_type: IndexType::UInt16,
+                        };
+                        encoder
+                            .draw_indexed_primitives(PrimitiveType::Triangle, n, index, 1, 0, 0)
+                            .unwrap();
+                    } else {
+                        encoder
+                            .draw_primitives(PrimitiveType::Triangle, 0, n, 1, 0)
+                            .unwrap();
+                    }
+                }
+                encoder.end_encoding();
+                run(name, &command);
+                let after = counters.metrics();
+                assert_eq!(
+                    after.fetch_restarts_skipped - before.fetch_restarts_skipped,
+                    1
+                );
+                assert_eq!(after.rendering_interrupts - before.rendering_interrupts, 2);
+                // One triangle maps n to 3n + 1 in each lane, two to 9n + 4.
+                let (one, four) = if last == 6 { (13, 40) } else { (4, 13) };
+                let row: Vec<_> = [1u32, one, four, 4, 1, 1, 40, 40]
+                    .into_iter()
+                    .flat_map(|n| (1..=4).flat_map(move |k| (n * k).to_le_bytes()))
+                    .collect();
+                assert_eq!(
+                    read(&color, 16),
+                    row.repeat(SIDE as usize),
+                    "{name}: indexed={indexed}, last={last}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn overlapping_fetches_in_one_draw_see_both_writes_in_place() {
+        let Some(d) = fetching(
+            "exf_fetch_count",
+            "exf_fetch_count",
+            PixelFormat::RGBA32Uint,
+        ) else {
+            return;
+        };
+        each_device(Label::FetchOverlapping, |name, _, device| {
+            if device.core().feedback_loop || device.core().raster_order {
+                return;
+            }
+            device
+                .grant_indices(IndexClass::Texture, 4096, 1)
+                .expect("a texture index");
+            let color = readable(&device, PixelFormat::RGBA32Uint, 1, 4096);
+            if !color.takes_input() {
+                return;
+            }
+            let state = state(name, &device, &d);
+            let queue = device.new_command_queue(4).expect("a queue");
+            let clear = ClearColor {
+                red: 0.0,
+                green: 0.0,
+                blue: 0.0,
+                alpha: 1.0,
+            };
+            let (drew, counted) = pass_with_triangles(
+                (name, &device, &queue),
+                &state,
+                (&color, [0, 0]),
+                clear,
+                1,
+                (2, 1, None),
+            );
+            drew.expect("one draw with two fully overlapping triangles");
+            assert_eq!(
+                counted.in_place_reads, 2,
+                "{name}: one input read per triangle"
+            );
+            assert_eq!(counted.copies, 0, "{name}: no shadow copies");
+            let texel: Vec<u8> = [4u32, 8, 12, 25]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            assert_eq!(
+                read(&color, 16),
+                texel.repeat((SIDE * SIDE) as usize),
+                "{name}"
+            );
+
+            // A second split draw in the same rendering still orders every triangle,
+            // but no longer needs to store and reload the attachment between draws.
+            let counters = device.counters();
+            let before = counters.metrics().fetch_restarts_skipped;
+            let (drew, pair) = pass_with_triangles(
+                (name, &device, &queue),
+                &state,
+                (&color, [0, 0]),
+                clear,
+                2,
+                (2, 1, None),
+            );
+            drew.expect("two split draws");
+            assert_eq!(pair.in_place_reads, 4, "{name}: four triangles");
+            assert_eq!(pair.copies, 0, "{name}: no shadow copies");
+            assert_eq!(
+                pair.interrupts, counted.interrupts,
+                "{name}: no new restart"
+            );
+            assert_eq!(
+                counters.metrics().fetch_restarts_skipped - before,
+                1,
+                "{name}: only the second draw can skip its restart"
+            );
+            let texel: Vec<u8> = [40u32, 80, 120, 241]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            assert_eq!(
+                read(&color, 16),
+                texel.repeat((SIDE * SIDE) as usize),
+                "{name}: both draws see every earlier write"
+            );
+
+            let mut buffers = Buffers::new(&device);
+            let visibility = buffers.of(&device, &[0; 8]);
+            let (drew, counted) = pass_with_triangles(
+                (name, &device, &queue),
+                &state,
+                (&color, [0, 0]),
+                clear,
+                1,
+                (2, 1, Some(&visibility)),
+            );
+            drew.expect("the first draw of a visibility segment");
+            assert_eq!(
+                counted.in_place_reads, 1,
+                "{name}: leave the query's first draw intact"
+            );
+            let contents = visibility.contents().expect("shared visibility result");
+            // SAFETY: the buffer holds eight bytes and the render commands finished in `run`.
+            let samples = unsafe { contents.as_ptr().cast::<u64>().read_unaligned() };
+            assert_eq!(u64::from_le(samples), u64::from(2 * SIDE * SIDE), "{name}");
+        });
+    }
+
+    /// Two instances of one fetching draw over the same pixels, as Core Animation fills a path's
+    /// coverage: without rasterization order each instance is a draw of its own, so the second
+    /// reads what the first wrote, and with two triangles an instance, each of those too. The
+    /// pass's second such draw follows the first one's last instance with no restart
+    /// (`Metrics::fetch_restarts_skipped`).
+    #[test]
+    fn overlapping_instances_of_one_fetch_draw_see_both_writes_in_place() {
+        let Some(d) = fetching(
+            "exf_fetch_count",
+            "exf_fetch_count",
+            PixelFormat::RGBA32Uint,
+        ) else {
+            return;
+        };
+        each_device(Label::FetchOverlappingInstances, |name, _, device| {
+            if device.core().feedback_loop || device.core().raster_order {
+                return;
+            }
+            device
+                .grant_indices(IndexClass::Texture, 4096, 1)
+                .expect("a texture index");
+            let color = readable(&device, PixelFormat::RGBA32Uint, 1, 4096);
+            if !color.takes_input() {
+                return;
+            }
+            let state = state(name, &device, &d);
+            let queue = device.new_command_queue(4).expect("a queue");
+            let clear = ClearColor {
+                red: 0.0,
+                green: 0.0,
+                blue: 0.0,
+                alpha: 1.0,
+            };
+            for (draws, triangles) in [(1, 1), (1, 2), (2, 1)] {
+                let what = format!("{name}: {draws} draws of 2 instances of {triangles} triangles");
+                let before = device.counters().metrics().fetch_restarts_skipped;
+                let (drew, counted) = pass_with_triangles(
+                    (name, &device, &queue),
+                    &state,
+                    (&color, [0, 0]),
+                    clear,
+                    draws,
+                    (triangles, 2, None),
+                );
+                drew.unwrap_or_else(|error| panic!("{what}: {error}"));
+                let skipped = device.counters().metrics().fetch_restarts_skipped - before;
+                let fetches = 2 * draws * triangles;
+                assert_eq!(counted.in_place_reads, u64::from(fetches), "{what}: reads");
+                assert_eq!(counted.copies, 0, "{what}: no shadow copies");
+                assert_eq!(skipped, u64::from(draws - 1), "{what}: restarts left out");
+                assert_eq!(read(&color, 16), counted_texels(fetches), "{what}");
+            }
+        });
+    }
+
+    /// A four-vertex strip over the whole target, `strip_vertex`, whose fragments write its
+    /// `[[instance_id]]`: `strip_fragment` adds it to three times the attachment it fetches,
+    /// `strip_plain` writes it alone. `None` where nothing here assembles it.
+    fn strips() -> Option<Library> {
+        let bitcode = match llvm_assemble_text(
+            r#"target datalayout = "e-p:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-v128:128:128"
+target triple = "air64_v28-apple-macosx26.0.0"
+
+define <{ <4 x float>, i32 }> @strip_vertex(i32 %id, i32 %instance) memory(none) {
+  %right = and i32 %id, 1
+  %left = icmp eq i32 %right, 0
+  %x = select i1 %left, float -1.000000e+00, float 1.000000e+00
+  %low = icmp ult i32 %id, 2
+  %y = select i1 %low, float -1.000000e+00, float 1.000000e+00
+  %across = insertelement <4 x float> <float poison, float poison, float 0.000000e+00, float 1.000000e+00>, float %x, i64 0
+  %position = insertelement <4 x float> %across, float %y, i64 1
+  %a = insertvalue <{ <4 x float>, i32 }> poison, <4 x float> %position, 0
+  %b = insertvalue <{ <4 x float>, i32 }> %a, i32 %instance, 1
+  ret <{ <4 x float>, i32 }> %b
+}
+
+define <4 x i32> @strip_fragment(<4 x i32> %count, i32 %instance) memory(none) {
+  %three = mul <4 x i32> %count, splat (i32 3)
+  %one = insertelement <4 x i32> poison, i32 %instance, i64 0
+  %all = shufflevector <4 x i32> %one, <4 x i32> poison, <4 x i32> zeroinitializer
+  %sum = add <4 x i32> %three, %all
+  ret <4 x i32> %sum
+}
+
+define <4 x i32> @strip_plain(i32 %instance) memory(none) {
+  %one = insertelement <4 x i32> poison, i32 %instance, i64 0
+  %all = shufflevector <4 x i32> %one, <4 x i32> poison, <4 x i32> zeroinitializer
+  ret <4 x i32> %all
+}
+
+define <4 x i32> @save_other(<4 x i32> %color) memory(none) {
+  %saved = add <4 x i32> %color, splat (i32 5)
+  ret <4 x i32> %saved
+}
+
+define <4 x i32> @add_both(<4 x i32> %color, <4 x i32> %saved) memory(none) {
+  %sum = add <4 x i32> %color, %saved
+  ret <4 x i32> %sum
+}
+
+!air.vertex = !{!0}
+!air.fragment = !{!7, !16, !19, !23}
+!air.version = !{!12}
+!air.language_version = !{!13}
+!air.compile_options = !{!14}
+!0 = !{ptr @strip_vertex, !1, !4}
+!1 = !{!2, !3}
+!2 = !{!"air.position", !"air.arg_type_name", !"float4", !"air.arg_name", !"position"}
+!3 = !{!"air.vertex_output", !"generated(8instancej)", !"air.arg_type_name", !"uint", !"air.arg_name", !"instance"}
+!4 = !{!5, !6}
+!5 = !{i32 0, !"air.vertex_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"id"}
+!6 = !{i32 1, !"air.instance_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"instance"}
+!7 = !{ptr @strip_fragment, !8, !9}
+!8 = !{!15}
+!9 = !{!10, !11}
+!10 = !{i32 0, !"air.render_target", i32 0, !"air.arg_type_name", !"uint4", !"air.arg_name", !"count"}
+!11 = !{i32 1, !"air.fragment_input", !"generated(8instancej)", !"air.flat", !"air.arg_type_name", !"uint", !"air.arg_name", !"instance"}
+!12 = !{i32 2, i32 8, i32 0}
+!13 = !{!"Metal", i32 4, i32 0, i32 0}
+!14 = !{!"air.compile.framebuffer_fetch_enable"}
+!15 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"uint4"}
+!16 = !{ptr @strip_plain, !8, !17}
+!17 = !{!18}
+!18 = !{i32 0, !"air.fragment_input", !"generated(8instancej)", !"air.flat", !"air.arg_type_name", !"uint", !"air.arg_name", !"instance"}
+!19 = !{ptr @save_other, !20, !22}
+!20 = !{!21}
+!21 = !{!"air.render_target", i32 1, i32 0, !"air.arg_type_name", !"uint4"}
+!22 = !{!10}
+!23 = !{ptr @add_both, !8, !24}
+!24 = !{!10, !25}
+!25 = !{i32 1, !"air.render_target", i32 1, !"air.arg_type_name", !"uint4", !"air.arg_name", !"saved"}"#,
+        ) {
+            Ok(bitcode) => bitcode,
+            Err(AssembleError::Missing(why)) => {
+                eprintln!("SKIPPED: {why}");
+                return None;
+            }
+            Err(error) => panic!("the strip's functions: {error:?}"),
+        };
+        Some(Library::from_air(&bitcode).expect("the strip's library"))
+    }
+
+    /// A four-vertex strip over the whole target, `instances` of it from a base instance other
+    /// than 0, as Core Animation draws a path's coverage, whose fragments write
+    /// `count * 3 + [[instance_id]]`: every texel holds that of each instance in Metal's order
+    /// only where both triangles use their instance's own `[[instance_id]]` and follow the
+    /// preceding instance. The second draw, indexed, needs no restart after the first.
+    #[test]
+    fn instances_of_a_fetching_strip_draw_in_order_under_their_own_ids() {
+        let Some(library) = strips() else { return };
+        let function = |name| {
+            StageSource::Function(FunctionDescriptor::new(
+                library.function(name).expect("the function"),
+            ))
+        };
+        let format = PixelFormat::RGBA32Uint;
+        let mut desc = RenderPipelineDescriptor::new(function("strip_vertex"));
+        desc.fragment = Some(function("strip_fragment"));
+        desc.color_attachments[0] = Some(ColorAttachmentDescriptor::new(format));
+        each_device(Label::FetchInstancedStrip, |name, _, device| {
+            if device.core().feedback_loop || device.core().raster_order {
+                return;
+            }
+            device
+                .grant_indices(IndexClass::Texture, 4096, 1)
+                .expect("a texture index");
+            let color = readable(&device, format, 1, 4096);
+            if !color.takes_input() {
+                return;
+            }
+            let state = state(name, &device, &desc);
+            let mut buffers = Buffers::new(&device);
+            let strip = buffers.of(&device, &[0u16, 1, 2, 3].map(u16::to_le_bytes).concat());
+            let indices = IndexBuffer {
+                buffer: &strip,
+                offset: 0,
+                index_type: IndexType::UInt16,
+            };
+            let queue = device.new_command_queue(4).expect("a queue");
+            let command = queue.command_buffer().expect("a command buffer");
+            let mut pass = RenderPassDescriptor::default();
+            let target = &mut pass.color_attachments[0];
+            target.texture = Some(color.clone());
+            target.load_action = LoadAction::Clear;
+            target.clear_color = ClearColor {
+                red: 0.0,
+                green: 0.0,
+                blue: 0.0,
+                alpha: 1.0,
+            };
+            let before = device.counters().metrics();
+            let mut encoder = command
+                .render_command_encoder(&pass)
+                .expect("a render encoder");
+            encoder
+                .set_render_pipeline_state(&state)
+                .expect("the pipeline state");
+            encoder
+                .draw_primitives(PrimitiveType::TriangleStrip, 0, 4, 2, 3)
+                .expect("instances 3 and 4");
+            encoder
+                .draw_indexed_primitives(PrimitiveType::TriangleStrip, 4, indices, 3, 0, 5)
+                .expect("instances 5 to 7");
+            encoder.end_encoding();
+            run(name, &command);
+            let after = device.counters().metrics();
+            assert_eq!(
+                after.attachment_in_place_reads - before.attachment_in_place_reads,
+                5 * 2,
+                "{name}: one input read per triangle of each instance"
+            );
+            assert_eq!(
+                after.rendering_interrupts - before.rendering_interrupts,
+                1,
+                "{name}: only the first split restarts"
+            );
+            assert_eq!(
+                after.fetch_restarts_skipped - before.fetch_restarts_skipped,
+                1,
+                "{name}: the second draw needs no restart"
+            );
+            let texel: Vec<u8> = [0u32, 0, 0, 1]
+                .into_iter()
+                .map(|count| (3..8).fold(count, |count, instance| count * 3 + instance))
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            assert_eq!(
+                read(&color, 16),
+                texel.repeat((SIDE * SIDE) as usize),
+                "{name}"
+            );
+        });
+    }
+
+    /// Scale the first triangle of the strip to cover the entire target without
+    /// splitting the draw into two pieces.
+    fn first_triangle_viewport() -> crate::Viewport {
+        let side = f64::from(SIDE);
+        crate::Viewport {
+            origin_x: 0.0,
+            origin_y: -side,
+            width: 2.0 * side,
+            height: 2.0 * side,
+            znear: 0.0,
+            zfar: 1.0,
+        }
+    }
+
+    /// Single-triangle strips, which are recorded whole, as Core Animation blits a path's
+    /// coverage where its clip leaves one: after an ordinary draw over the same pixels one
+    /// restarts the rendering, as a split draw does, and reads what that draw wrote. One after
+    /// another fetching draw, or first in its pass, restarts nothing, and a draw of no vertices or
+    /// no instances neither restarts nor comes between two that fetch.
+    #[test]
+    fn a_fetch_draw_recorded_whole_restarts_after_an_ordinary_draw_alone() {
+        let Some(library) = strips() else { return };
+        let function = |name| {
+            StageSource::Function(FunctionDescriptor::new(
+                library.function(name).expect("the function"),
+            ))
+        };
+        let format = PixelFormat::RGBA32Uint;
+        let [plain, fetch] = ["strip_plain", "strip_fragment"].map(|fragment| {
+            let mut desc = RenderPipelineDescriptor::new(function("strip_vertex"));
+            desc.fragment = Some(function(fragment));
+            desc.color_attachments[0] = Some(ColorAttachmentDescriptor::new(format));
+            desc
+        });
+        each_device(Label::FetchWholeStrip, |name, _, device| {
+            if device.core().feedback_loop || device.core().raster_order {
+                return;
+            }
+            device
+                .grant_indices(IndexClass::Texture, 4096, 1)
+                .expect("a texture index");
+            let color = readable(&device, format, 1, 4096);
+            if !color.takes_input() {
+                return;
+            }
+            let [plain, fetch] = [&plain, &fetch].map(|desc| state(name, &device, desc));
+            let queue = device.new_command_queue(4).expect("a queue");
+            // Each pass's draws, whether each fetches, its vertices and instances and its base
+            // instance, and the pass's restarts.
+            let (one, no_vertices, no_instances) = ([3, 1], [0, 1], [3, 0]);
+            for (draws, restarts) in [
+                (&[(true, one, 5), (true, one, 6)][..], 0),
+                (&[(false, one, 3), (true, one, 5), (true, one, 6)], 1),
+                (
+                    &[
+                        (true, one, 4),
+                        (false, one, 3),
+                        (true, one, 5),
+                        (true, one, 6),
+                    ],
+                    1,
+                ),
+                (
+                    &[
+                        (true, one, 4),
+                        (false, one, 3),
+                        (true, no_vertices, 5),
+                        (true, no_instances, 6),
+                    ],
+                    0,
+                ),
+                (
+                    &[
+                        (true, one, 4),
+                        (false, no_vertices, 3),
+                        (false, no_instances, 3),
+                        (true, one, 5),
+                    ],
+                    0,
+                ),
+            ] {
+                let what = format!("{name}: {draws:?}");
+                let command = queue.command_buffer().expect("a command buffer");
+                let mut pass = RenderPassDescriptor::default();
+                let target = &mut pass.color_attachments[0];
+                target.texture = Some(color.clone());
+                target.load_action = LoadAction::Clear;
+                target.clear_color = ClearColor {
+                    red: 0.0,
+                    green: 0.0,
+                    blue: 0.0,
+                    alpha: 1.0,
+                };
+                let before = device.counters().metrics();
+                let mut encoder = command
+                    .render_command_encoder(&pass)
+                    .expect("a render encoder");
+                encoder.set_viewport(first_triangle_viewport()).unwrap();
+                for &(fetches, [vertices, instances], base) in draws {
+                    encoder
+                        .set_render_pipeline_state(if fetches { &fetch } else { &plain })
+                        .expect("the pipeline state");
+                    encoder
+                        .draw_primitives(PrimitiveType::TriangleStrip, 0, vertices, instances, base)
+                        .unwrap_or_else(|error| panic!("{what}: instance {base}: {error}"));
+                }
+                encoder.end_encoding();
+                run(name, &command);
+                let after = device.counters().metrics();
+                let drawn = || draws.iter().filter(|(_, counts, _)| !counts.contains(&0));
+                assert_eq!(
+                    after.attachment_in_place_reads - before.attachment_in_place_reads,
+                    drawn().filter(|(fetches, ..)| *fetches).count() as u64,
+                    "{what}: one input read per fetching draw"
+                );
+                assert_eq!(
+                    after.rendering_interrupts - before.rendering_interrupts,
+                    restarts,
+                    "{what}: restarts"
+                );
+                let texel: Vec<u8> = [0u32, 0, 0, 1]
+                    .into_iter()
+                    .map(|clear| {
+                        drawn().fold(
+                            clear,
+                            |count, &(fetches, _, base)| {
+                                if fetches { count * 3 + base } else { base }
+                            },
+                        )
+                    })
+                    .flat_map(u32::to_le_bytes)
+                    .collect();
+                assert_eq!(
+                    read(&color, 16),
+                    texel.repeat((SIDE * SIDE) as usize),
+                    "{what}"
+                );
+            }
+        });
+    }
+
+    /// A draw fetching color 0 is followed by a draw fetching both colors. The first
+    /// read of color 1 must see its last write or, if masked off, its clear. Repeating
+    /// that draw or returning to just color 0 needs no further restart.
+    #[test]
+    fn a_fetch_of_another_color_sees_its_last_write_or_clear() {
+        let Some(library) = strips() else { return };
+        let function = |name| {
+            StageSource::Function(FunctionDescriptor::new(
+                library.function(name).expect("the function"),
+            ))
+        };
+        let format = PixelFormat::RGBA32Uint;
+        let pipeline = |fragment, output| {
+            let mut desc = RenderPipelineDescriptor::new(function("strip_vertex"));
+            desc.fragment = Some(function(fragment));
+            for (slot, attachment) in desc.color_attachments[..2].iter_mut().enumerate() {
+                let mut color = ColorAttachmentDescriptor::new(format);
+                if slot != output {
+                    color.write_mask = ColorWriteMask::NONE;
+                }
+                *attachment = Some(color);
+            }
+            desc
+        };
+        let descriptors = [
+            pipeline("save_other", 1),
+            pipeline("strip_fragment", 0),
+            pipeline("add_both", 0),
+            pipeline("strip_plain", 0),
+        ];
+        each_device(Label::FetchOtherColor, |name, _, device| {
+            if device.core().feedback_loop || device.core().raster_order {
+                return;
+            }
+            device
+                .grant_indices(IndexClass::Texture, 4096, 2)
+                .expect("two attachment indices");
+            let colors = [4096, 4097].map(|slot| readable(&device, format, 1, slot));
+            if !colors.iter().all(|color| color.takes_input()) {
+                return;
+            }
+            let [save, triple, add, plain] =
+                descriptors.each_ref().map(|d| state(name, &device, d));
+            let queue = device.new_command_queue(4).expect("a queue");
+            let mut pass = RenderPassDescriptor::default();
+            for (slot, texture) in colors.iter().enumerate() {
+                let color = &mut pass.color_attachments[slot];
+                color.texture = Some(texture.clone());
+                color.load_action = LoadAction::Clear;
+                color.clear_color = ClearColor {
+                    red: 1.0,
+                    green: 2.0,
+                    blue: 3.0,
+                    alpha: 4.0,
+                };
+            }
+            // Also put ordinary writes in the left two columns. The first add on the
+            // right still needs a restart for color 1. The second does not.
+            for (vertices, write, left) in [
+                (4, true, 0),
+                (4, false, 0),
+                (3, true, 0),
+                (3, false, 0),
+                (4, true, 2),
+            ] {
+                let what = format!("{name}: {vertices} vertices, write {write}, left {left}");
+                let before = device.counters().metrics();
+                let command = queue.command_buffer().expect("a command buffer");
+                let mut encoder = command.render_command_encoder(&pass).expect("an encoder");
+                if vertices == 3 {
+                    encoder.set_viewport(first_triangle_viewport()).unwrap();
+                }
+                let side = u64::from(SIDE);
+                let mut draw = |pipeline, x, width| {
+                    encoder.set_scissor_rect(crate::ScissorRect {
+                        x,
+                        y: 0,
+                        width,
+                        height: side,
+                    });
+                    encoder
+                        .set_render_pipeline_state(pipeline)
+                        .expect("the pipeline state");
+                    encoder
+                        .draw_primitives(PrimitiveType::TriangleStrip, 0, vertices, 1, 0)
+                        .unwrap_or_else(|e| panic!("{what}: {e}"));
+                };
+                draw(if write { &save } else { &triple }, 0, side);
+                for _ in 0..2 {
+                    if left != 0 {
+                        draw(&plain, 0, left);
+                    }
+                    draw(&add, left, side - left);
+                }
+                draw(&triple, left, side - left);
+                encoder.end_encoding();
+                run(name, &command);
+                let after = device.counters().metrics();
+                let texel: Vec<_> = [1u32, 2, 3, 4]
+                    .into_iter()
+                    .map(|initial| {
+                        let saved = if write { initial + 5 } else { initial };
+                        let base = if write { initial } else { initial * 3 };
+                        3 * (base + 2 * saved)
+                    })
+                    .flat_map(u32::to_le_bytes)
+                    .collect();
+                let mut row = texel.repeat(SIDE as usize);
+                row[..left as usize * 16].fill(0);
+                assert_eq!(read(&colors[0], 16), row.repeat(SIDE as usize), "{what}");
+                // The first split also restarts to order the load.
+                assert_eq!(
+                    after.rendering_interrupts - before.rendering_interrupts,
+                    u64::from(vertices == 4) + 1,
+                    "{what}: restarts"
+                );
+            }
+        });
+    }
+
+    /// Color 0 reads in place and color 4 reads through a shadow. The first draw populates the
+    /// shadow, then writes over the same pixels before the split draw restarts the render pass.
+    #[test]
+    fn splitting_a_fetch_draw_keeps_earlier_writes_visible_to_its_shadow() {
+        let Some(vertex) = examples() else { return };
+        let bitcode = match llvm_assemble_text(
+            r#"target datalayout = "e-p:64:64-i1:8:8-i8:8-i16:16-i32:32-i64:64-v128:128:128"
+target triple = "air64_v28-apple-macosx26.0.0"
+
+define <{ <4 x i32>, <4 x i32> }> @fetch_mixed(<4 x i32> %in_place, <4 x i32> %shadow) memory(none) {
+  %first = add <4 x i32> %in_place, splat (i32 1)
+  %last = add <4 x i32> %shadow, splat (i32 1)
+  %a = insertvalue <{ <4 x i32>, <4 x i32> }> poison, <4 x i32> %first, 0
+  %b = insertvalue <{ <4 x i32>, <4 x i32> }> %a, <4 x i32> %last, 1
+  ret <{ <4 x i32>, <4 x i32> }> %b
+}
+
+!air.fragment = !{!0}
+!air.version = !{!7}
+!air.language_version = !{!8}
+!air.compile_options = !{!9}
+!0 = !{ptr @fetch_mixed, !1, !4}
+!1 = !{!2, !3}
+!2 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"uint4"}
+!3 = !{!"air.render_target", i32 4, i32 0, !"air.arg_type_name", !"uint4"}
+!4 = !{!5, !6}
+!5 = !{i32 0, !"air.render_target", i32 0, !"air.arg_type_name", !"uint4", !"air.arg_name", !"in_place"}
+!6 = !{i32 1, !"air.render_target", i32 4, !"air.arg_type_name", !"uint4", !"air.arg_name", !"shadow"}
+!7 = !{i32 2, i32 8, i32 0}
+!8 = !{!"Metal", i32 4, i32 0, i32 0}
+!9 = !{!"air.compile.framebuffer_fetch_enable"}"#,
+        ) {
+            Ok(bitcode) => bitcode,
+            Err(AssembleError::Missing(why)) => {
+                eprintln!("SKIPPED: {why}");
+                return;
+            }
+            Err(error) => panic!("mixed fetch shader: {error:?}"),
+        };
+        let fragment = Library::from_air(&bitcode).expect("the mixed fetch library");
+        let format = PixelFormat::RGBA32Uint;
+        let mut desc = descriptor(&vertex, "colored_fragment", format);
+        desc.fragment = Some(StageSource::Function(FunctionDescriptor::new(
+            fragment
+                .function("fetch_mixed")
+                .expect("the mixed fetch function"),
+        )));
+        desc.color_attachments[4] = Some(ColorAttachmentDescriptor::new(format));
+        each_device(Label::FetchMixed, |name, _, device| {
+            if device.core().feedback_loop || device.core().raster_order {
+                return;
+            }
+            device
+                .grant_indices(IndexClass::Texture, 4096, 2)
+                .expect("attachment indices");
+            let targets = [4096, 4097].map(|slot| readable(&device, format, 1, slot));
+            if !targets[0].takes_input() {
+                return;
+            }
+            let state = state(name, &device, &desc);
+            let mut buffers = Buffers::new(&device);
+            let whole = [-1.0, -1.0, 3.0, -1.0, -1.0, 3.0];
+            let xyz = buffers.of(&device, &floats(&whole.repeat(2)));
+            let colors = buffers.of(&device, &floats(&[0.0; 24]));
+            let queue = device.new_command_queue(4).expect("a queue");
+            let command = queue.command_buffer().expect("a command buffer");
+            let mut pass = RenderPassDescriptor::default();
+            for (slot, target) in [0, 4].into_iter().zip(&targets) {
+                let color = &mut pass.color_attachments[slot];
+                color.texture = Some(target.clone());
+                color.load_action = LoadAction::Clear;
+                color.clear_color = ClearColor {
+                    red: 0.0,
+                    green: 0.0,
+                    blue: 0.0,
+                    alpha: 1.0,
+                };
+            }
+            let mut encoder = command
+                .render_command_encoder(&pass)
+                .expect("a render encoder");
+            encoder
+                .set_vertex_buffer(Some(&xyz), 0, 0)
+                .expect("positions");
+            encoder
+                .set_vertex_buffer(Some(&colors), 0, 1)
+                .expect("colors");
+            encoder
+                .set_render_pipeline_state(&state)
+                .expect("the pipeline state");
+            encoder
+                .draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
+                .expect("seed the shadow");
+            encoder
+                .draw_primitives(PrimitiveType::Triangle, 0, 6, 1, 0)
+                .expect("split the fetch");
+            encoder.end_encoding();
+            run(name, &command);
+            let pixel: Vec<_> = [3u32, 3, 3, 4]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            for (slot, target) in [0, 4].into_iter().zip(&targets) {
+                assert_eq!(
+                    read(target, 16),
+                    pixel.repeat((SIDE * SIDE) as usize),
+                    "{name}: color {slot}"
+                );
+            }
+        });
+    }
+
+    /// A draw that reads color 0 and returns color 1 alone, as a layer's backdrop is saved, reads
+    /// what the slow draw before it rendered at every pixel, and leaves color 0 as it is,
+    /// whatever mask and blend its pipeline states for the output it has not. On ARM's driver for
+    /// Mali an input attachment's read is ordered after the writes of the attachments its draw
+    /// writes too and of no other (`LoweringInputs::kept_colors`).
+    #[test]
+    fn a_draw_that_saves_the_color_below_it_reads_the_draws_before_it() {
+        const WIDE: u32 = 512;
+        let Some(vertex) = examples() else { return };
+        let bitcode = match llvm_assemble_text(r#"target datalayout = "e-p:64:64-i1:8:8-i8:8-i16:16-i32:32-i64:64-v128:128:128"
+target triple = "air64_v28-apple-macosx26.0.0"
+
+define <{ <4 x float> }> @save(<4 x float> %below) memory(none) {
+  %a = insertvalue <{ <4 x float> }> poison, <4 x float> %below, 0
+  ret <{ <4 x float> }> %a
+}
+
+define <4 x float> @slow(<4 x float> %at) memory(none) {
+entry:
+  %x = extractelement <4 x float> %at, i64 0
+  %y = extractelement <4 x float> %at, i64 1
+  %column = fptoui float %x to i32
+  %row = fptoui float %y to i32
+  %high = shl i32 %row, 16
+  %seed = or i32 %high, %column
+  br label %body
+
+body:
+  %i = phi i32 [ 0, %entry ], [ %next, %body ]
+  %word = phi i32 [ %seed, %entry ], [ %stepped, %body ]
+  %scaled = mul i32 %word, 1664525
+  %stepped = add i32 %scaled, 1013904223
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, 4000
+  br i1 %more, label %body, label %done
+
+done:
+  %code = lshr i32 %stepped, 24
+  %shade = uitofp i32 %code to float
+  %unit = fdiv float %shade, 2.550000e+02
+  %r = insertelement <4 x float> <float 0.0, float 0x3FD99999A0000000, float 0x3FE99999A0000000, float 0x3FC99999A0000000>, float %unit, i64 0
+  ret <4 x float> %r
+}
+
+!air.fragment = !{!0, !8}
+!air.version = !{!5}
+!air.language_version = !{!6}
+!air.compile_options = !{!7}
+!0 = !{ptr @save, !1, !3}
+!1 = !{!2}
+!2 = !{!"air.render_target", i32 1, i32 0, !"air.arg_type_name", !"float4"}
+!3 = !{!4}
+!4 = !{i32 0, !"air.render_target", i32 0, !"air.arg_type_name", !"float4", !"air.arg_name", !"below"}
+!5 = !{i32 2, i32 8, i32 0}
+!6 = !{!"Metal", i32 4, i32 0, i32 0}
+!7 = !{!"air.compile.framebuffer_fetch_enable"}
+!8 = !{ptr @slow, !9, !11}
+!9 = !{!10}
+!10 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
+!11 = !{!12}
+!12 = !{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"at"}"#) {
+            Ok(bitcode) => bitcode,
+            Err(AssembleError::Missing(why)) => {
+                eprintln!("SKIPPED: {why}");
+                return;
+            }
+            Err(error) => panic!("the saving shader: {error:?}"),
+        };
+        let saving = Library::from_air(&bitcode).expect("the saving library");
+        let format = PixelFormat::BGRA8Unorm;
+        let function = |name| {
+            StageSource::Function(FunctionDescriptor::new(
+                saving.function(name).expect("the function"),
+            ))
+        };
+        let mut unwritten = ColorAttachmentDescriptor::new(format);
+        unwritten.write_mask = ColorWriteMask::NONE;
+        let mut drawing = descriptor(&vertex, "colored_fragment", format);
+        drawing.fragment = Some(function("slow"));
+        drawing.color_attachments[1] = Some(unwritten);
+        unwritten.blending_enabled = true;
+        unwritten.destination_rgb_blend_factor = BlendFactor::One;
+        let mut save = descriptor(&vertex, "colored_fragment", format);
+        save.fragment = Some(function("save"));
+        save.color_attachments[0] = Some(unwritten);
+        save.color_attachments[1] = Some(ColorAttachmentDescriptor::new(format));
+        each_device(Label::FetchSavedColor, |name, _, device| {
+            (device.grant_indices(IndexClass::Texture, 4096, 2)).expect("attachment indices");
+            let targets = [4096, 4097].map(|index| {
+                let mut d = TextureDescriptor::new(TextureType::Type2D, format, WIDE, WIDE);
+                d.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
+                d.storage_mode = StorageMode::Shared;
+                (device.new_texture(&d, Some(index))).unwrap_or_else(|e| panic!("{name}: {e}"))
+            });
+            let (drawing, save) = (state(name, &device, &drawing), state(name, &device, &save));
+            let mut buffers = Buffers::new(&device);
+            let whole = [-1.0, -1.0, 3.0, -1.0, -1.0, 3.0];
+            let xyz = buffers.of(&device, &floats(&whole));
+            let shades = buffers.of(&device, &floats(&[0.0; 12]));
+            let queue = device.new_command_queue(4).expect("a queue");
+            // What `slow` returns at each pixel, in the format's order: its blue, green and alpha
+            // are 204, 102 and 51 of 255, its red a code of the pixel's own.
+            let (scale, step) = (0..4000).fold((1u32, 0u32), |(scale, step), _| {
+                let next = |word: u32| word.wrapping_mul(1_664_525);
+                (next(scale), next(step).wrapping_add(1_013_904_223))
+            });
+            let want: Vec<[u8; 4]> = (0..WIDE * WIDE)
+                .map(|at| {
+                    let seed = (at / WIDE) << 16 | (at % WIDE);
+                    let word = seed.wrapping_mul(scale).wrapping_add(step);
+                    [204, 102, (word >> 24) as u8, 51]
+                })
+                .collect();
+            for round in 0..8 {
+                let command = queue.command_buffer().expect("a command buffer");
+                let mut pass = RenderPassDescriptor::default();
+                for (slot, target) in targets.iter().enumerate() {
+                    let color = &mut pass.color_attachments[slot];
+                    color.texture = Some(target.clone());
+                    color.load_action = LoadAction::Clear;
+                    color.clear_color = ClearColor {
+                        red: 0.0,
+                        green: 0.0,
+                        blue: 0.0,
+                        alpha: 0.0,
+                    };
+                }
+                let mut encoder = (command.render_command_encoder(&pass)).expect("an encoder");
+                encoder.set_vertex_buffer(Some(&xyz), 0, 0).expect("positions");
+                encoder.set_vertex_buffer(Some(&shades), 0, 1).expect("colors");
+                for state in [&drawing, &save] {
+                    encoder.set_render_pipeline_state(state).expect("the pipeline state");
+                    (encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0))
+                        .unwrap_or_else(|e| panic!("{name}: {e}"));
+                }
+                encoder.end_encoding();
+                run(name, &command);
+                let texels = |texture: &Texture| {
+                    let row = WIDE as usize * 4;
+                    let mut bytes = vec![0; row * WIDE as usize];
+                    let region = Region {
+                        origin: [0; 3],
+                        size: [WIDE, WIDE, 1],
+                    };
+                    let layer = (row * WIDE as usize) as u64;
+                    (texture.get_bytes(&mut bytes, row as u64, layer, region, 0, 0))
+                        .expect("the texels");
+                    bytes
+                };
+                let [drawn, saved] = [&targets[0], &targets[1]].map(texels);
+                let other = |texels: &[u8]| {
+                    (texels.chunks(4).zip(&want)).filter(|(got, want)| got != want).count()
+                };
+                let wrong = [other(&drawn), other(&saved)];
+                assert_eq!(wrong, [0; 2], "{name}: round {round}: texels drawn, then saved, wrong");
+            }
+        });
+    }
+
     /// `exf_fetch_count` reads its `RGBA32Uint` attachment and writes `count * 3 + (1, 2, 3, 4)`:
     /// after N draws over a target cleared to `(0, 0, 0, 1)` every texel holds
     /// `c * 3^N + (k + 1)(3^N - 1) / 2` in channel `k`, exact only where each draw read what the
@@ -345,6 +1357,9 @@ pub(crate) mod on_device {
             }
             let draws = DRAWS[1];
             let form = form(&device, looped, reads);
+            if matches!(form, Form::InPlace { .. }) {
+                assert_eq!(counts[0].in_pass_barriers, 1, "{name}: load to first read");
+            }
             let (want, loop_reads) = more(form, draws, 16);
             assert_eq!(
                 less(counts[1], counts[0]),

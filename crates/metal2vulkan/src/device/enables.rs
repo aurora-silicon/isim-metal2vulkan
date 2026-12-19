@@ -406,11 +406,8 @@ fn facts(ext: VkExtension) -> ExtensionFacts {
         E::ExtShaderImageAtomicInt64 => fact(false, None, &[]),
         // Described, never enabled: the core reads none of its properties.
         E::ExtSampleLocations => fact(false, None, &[]),
-        // Described, never enabled by the core: a framebuffer fetch lowers alike with or without
-        // it (`lower::fragment::fetch`), so the core reads none of its features. A consumer may
-        // enable it for its own subpass and pipeline flags, which order an input attachment read
-        // within a draw (the runtime does, on a device without the attachment feedback loop).
-        E::ExtRasterizationOrderAttachmentAccess => fact(false, None, &[]),
+        // Ordered input reads implement additive blending on unblendable R32 attachments.
+        E::ExtRasterizationOrderAttachmentAccess => fact(true, None, &[]),
         E::KhrDynamicRendering => fact(false, Some(3), &[]),
         // Object and mesh functions. `VK_KHR_spirv_1_4` is core at the 1.2 floor.
         E::ExtMeshShader => fact(true, None, &[]),
@@ -575,7 +572,13 @@ fn closed(
     let mut out = EnableSet::new();
     for f in features {
         let x = f.exposure();
-        if !x.exposed(api, &usable) {
+        if !x.exposed(api, &usable)
+            || matches!(
+                f,
+                VkFeature::RasterizationOrderDepthAttachmentAccess
+                    | VkFeature::RasterizationOrderStencilAttachmentAccess
+            )
+        {
             continue;
         }
         let exposing = x.extensions_at(api).iter().find(|e| usable.contains(e));

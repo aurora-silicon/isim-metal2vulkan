@@ -265,6 +265,8 @@ struct Record {
     /// Every colour attachment of a rendering recorded whose view and image were made while
     /// recording, in the order recorded.
     rendered: Vec<Rendered>,
+    /// Each render pass begin and its actual render area, in recording order.
+    areas: HashMap<vk::Device, Vec<(vk::RenderPass, vk::Rect2D)>>,
     /// Each render pass object made while recording: each attachment's layout as a pass begins
     /// it, where its begin names it, and whether its subpass renders it as a colour attachment.
     render_passes: HashMap<(vk::Device, vk::RenderPass), Begins>,
@@ -1588,6 +1590,11 @@ unsafe extern "system" fn cmd_begin_render_pass2(
     let (device, driver) = driver_of(command_buffer);
     // SAFETY: the caller's begin info.
     let info = unsafe { &*begin };
+    record()
+        .areas
+        .entry(device)
+        .or_default()
+        .push((info.render_pass, info.render_area));
     let (laid, views) = {
         let record = record();
         (
@@ -1867,17 +1874,13 @@ mod on_device {
     /// in its cause: textures' moves home in an upload, a replace and a read of a texture's image
     /// through the staging region (each a barrier away from home and one back) and each upload's
     /// end, all upload barriers; a command buffer's blit between two textures, two blit barriers;
-    /// a pass that renders a texture whose home is the shader-read layout, its start and its move
-    /// home; and the segment's end. Counted against the barrier commands the device's table saw.
-    /// Under unified image layouts the texture is at home in the general layout, which the pass
-    /// renders it in: it moves nothing, so its end records no barrier, owing the segment's end
-    /// the order (`floor::Capabilities::unified_layouts`).
+    /// a clear-only pass, its start and a move home if the target renders away from home;
+    /// and the segment's end. Counted against the barrier commands the device's table saw.
     #[test]
     fn every_barrier_rt_records_is_counted() {
         let _recording = Recording::start();
         each_device(Label::BarrierCount, |name, _, device| {
             let handle = device.core().device.handle();
-            let unified = device.core().unified_layouts;
             let causes = |m: &crate::Metrics| {
                 [
                     m.pass_start_barriers,
@@ -1932,10 +1935,11 @@ mod on_device {
             assert_eq!(read, written, "{name}: the bytes through the copy");
             let after = (device.counters().metrics(), barriers(handle));
             let recorded = after.1 - before.1;
-            // At least: a move home, two for the replace, an upload's end, two for the blit, two
-            // for the pass (its start alone under unified image layouts), the segment's end, two
-            // for the read and its upload's end.
-            let least = if unified { 11 } else { 12 };
+            // A move home, two for the replace, an upload's end, two for the blit, the
+            // pass start, its optional move home, the segment's end, two for the read
+            // and its upload's end.
+            let pass_home = u64::from(!target.renders_at_home());
+            let least = 11 + pass_home;
             assert!(
                 recorded >= least,
                 "{name}: {recorded} barrier commands recorded"
@@ -1956,7 +1960,6 @@ mod on_device {
             );
             let uploads = grown[5];
             assert!(uploads >= 6, "{name}: {uploads} upload barriers");
-            let pass_home = u64::from(!unified);
             assert_eq!(
                 grown,
                 [1, pass_home, 2, 0, 1, uploads, 0],
@@ -2177,10 +2180,9 @@ mod on_device {
             assert_eq!(clears, 0, "{name}: no texture zeroed");
             // At least the replace's upload's end and the read's.
             assert!(submit >= 2, "{name}: {submit} submit barriers");
-            // At least two for the replace, two for the blit, two for the pass (its start alone
-            // under unified image layouts, where the target moves nothing), the segment's end and
-            // two for the read.
-            let least = if device.core().unified_layouts { 8 } else { 9 };
+            // Two for the replace, two for the blit, the pass start, its optional move
+            // home, the segment's end and two for the read.
+            let least = 8 + u64::from(!target.renders_at_home());
             assert!(
                 all - submit >= least,
                 "{name}: {} barriers at the calls",
@@ -2445,6 +2447,377 @@ mod on_device {
             );
             drop((after, command_buffer, queue, texture, source));
             (device.release_block(block)).unwrap_or_else(|error| panic!("{name}: {error}"));
+        });
+    }
+
+    #[test]
+    fn align_render_area_expands_to_granularity_and_clamps() {
+        let rect = |x, y, width, height| vk::Rect2D {
+            offset: vk::Offset2D { x, y },
+            extent: vk::Extent2D { width, height },
+        };
+        let flat = |r: vk::Rect2D| {
+            [
+                r.offset.x,
+                r.offset.y,
+                r.extent.width as i32,
+                r.extent.height as i32,
+            ]
+        };
+        // A narrowed area has at least 64x32 alignment, even when the driver reports 1x1.
+        assert_eq!(
+            flat(crate::pass::align_render_area(
+                rect(36, 40, 20, 24),
+                vk::Extent2D {
+                    width: 1,
+                    height: 1,
+                },
+                [128, 128],
+            )),
+            [0, 32, 64, 32],
+        );
+        // The 64x32 minimum composes with the reported granularity and clamps at the image edge.
+        assert_eq!(
+            flat(crate::pass::align_render_area(
+                rect(1155, 1050, 94, 25),
+                vk::Extent2D {
+                    width: 64,
+                    height: 16,
+                },
+                [2340, 1080],
+            )),
+            [1152, 1024, 128, 56],
+        );
+        // FD710's reported GMEM granularity (16x4) still uses the 64x32 tile minimum.
+        assert_eq!(
+            flat(crate::pass::align_render_area(
+                rect(1155, 1050, 94, 25),
+                vk::Extent2D {
+                    width: 16,
+                    height: 4,
+                },
+                [2340, 1080],
+            )),
+            [1152, 1024, 128, 56],
+        );
+    }
+
+    /// `Pass::check` narrows `render_area` on Load+Store color with Clear+DontCare combined
+    /// depth/stencil (even though Vulkan stores DontCare for resume safety), and keeps full reach
+    /// whenever depth, stencil, or color clears with Store.
+    #[test]
+    fn render_area_hint_narrows_clear_dontcare_depth_stencil_and_guards_store() {
+        const W: u32 = 128;
+        const H: u32 = 128;
+        each_device(Label::RenderAreaHintDepthStencil, |name, _, device| {
+            (device.grant_indices(crate::IndexClass::Texture, 4096, 1))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let mut color_desc =
+                TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, W, H);
+            color_desc.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
+            color_desc.storage_mode = StorageMode::Private;
+            let color = device
+                .new_texture(&color_desc, Some(4096))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let mut ds_desc = TextureDescriptor::new(
+                TextureType::Type2D,
+                PixelFormat::Depth32FloatStencil8,
+                W,
+                H,
+            );
+            ds_desc.usage = TextureUsage::RENDER_TARGET;
+            ds_desc.storage_mode = StorageMode::Private;
+            let ds = device
+                .new_texture(&ds_desc, None)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+
+            let check_area = |color_load, depth_store, stencil_store| {
+                let mut desc = RenderPassDescriptor::default();
+                desc.color_attachments[0].texture = Some(color.clone());
+                desc.color_attachments[0].load_action = color_load;
+                desc.color_attachments[0].store_action = StoreAction::Store;
+                desc.depth_attachment.texture = Some(ds.clone());
+                desc.depth_attachment.load_action = LoadAction::Clear;
+                desc.depth_attachment.store_action = depth_store;
+                desc.stencil_attachment.texture = Some(ds.clone());
+                desc.stencil_attachment.load_action = LoadAction::Clear;
+                desc.stencil_attachment.store_action = stencil_store;
+                desc.render_area_hint = Some([36, 40, 20, 24]);
+                let pass = crate::pass::Pass::check(device.core(), &desc)
+                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+                let r = pass.render_area;
+                [
+                    r.offset.x,
+                    r.offset.y,
+                    r.extent.width as i32,
+                    r.extent.height as i32,
+                ]
+            };
+
+            // Load+Store color + Clear+DontCare depth & stencil narrows to hint.
+            assert_eq!(
+                check_area(
+                    LoadAction::Load,
+                    StoreAction::DontCare,
+                    StoreAction::DontCare
+                ),
+                [36, 40, 20, 24],
+                "{name}: Clear+DontCare combined depth+stencil must qualify for narrowing"
+            );
+            // Clear+Store depth keeps full reach.
+            assert_eq!(
+                check_area(LoadAction::Load, StoreAction::Store, StoreAction::DontCare),
+                [0, 0, W as i32, H as i32],
+                "{name}: Clear+Store depth must keep full reach"
+            );
+            // Clear+Store stencil keeps full reach.
+            assert_eq!(
+                check_area(LoadAction::Load, StoreAction::DontCare, StoreAction::Store),
+                [0, 0, W as i32, H as i32],
+                "{name}: Clear+Store stencil must keep full reach"
+            );
+            // Clear+Store color keeps full reach even when depth & stencil are DontCare.
+            assert_eq!(
+                check_area(
+                    LoadAction::Clear,
+                    StoreAction::DontCare,
+                    StoreAction::DontCare
+                ),
+                [0, 0, W as i32, H as i32],
+                "{name}: Clear+Store color must keep full reach"
+            );
+        });
+    }
+
+    /// The discard variant can skip scratch outside the scissor. A visible clear, a
+    /// late store decision or an interruption must leave the original area in place.
+    #[test]
+    fn render_area_hint_tracks_the_final_memoryless_discard() {
+        use crate::tests::draw::on_device::{descriptor, examples, floats, run, state, Buffers};
+        use crate::{ColorAttachmentDescriptor, PrimitiveType, ScissorRect};
+        let Some(library) = examples() else {
+            return;
+        };
+        let format = PixelFormat::RGBA8Unorm;
+        let mut pipeline = descriptor(&library, "colored_fragment", format);
+        pipeline.color_attachments[1] = Some(ColorAttachmentDescriptor::new(format));
+        let _recording = Recording::start();
+        each_device(Label::RenderAreaScratch, |name, _, device| {
+            if !device.core().render_pass_inputs {
+                return;
+            }
+            let handle = device.core().device.handle();
+            let queue = device.new_command_queue(4).unwrap();
+            let draw = state(name, &device, &pipeline);
+            let mut buffers = Buffers::new(&device);
+            let positions = buffers.of(&device, &floats(&[-1.0, -1.0, 3.0, -1.0, -1.0, 3.0]));
+            let colors = buffers.of(&device, &floats(&[1.0, 0.0, 0.0, 1.0].repeat(3)));
+            let mut td = TextureDescriptor::new(TextureType::Type2D, format, 256, 128);
+            td.usage = TextureUsage::RENDER_TARGET;
+            td.storage_mode = StorageMode::Shared;
+            let output = device.new_texture_for_views(&td).unwrap();
+            td.storage_mode = StorageMode::Memoryless;
+            let scratch = device.new_texture_for_views(&td).unwrap();
+            let mut desc = RenderPassDescriptor::default();
+            desc.color_attachments[0].texture = Some(output.clone());
+            desc.color_attachments[0].clear_color = ClearColor::new(0.0, 1.0, 0.0, 1.0);
+            desc.color_attachments[1].texture = Some(scratch);
+            desc.color_attachments[1].store_action = StoreAction::DontCare;
+            desc.render_area_hint = Some([77, 43, 19, 12]);
+            let whole = Region {
+                origin: [0; 3],
+                size: [256, 128, 1],
+            };
+            let blue = [0, 0, 255, 255].repeat(256 * 128);
+            let mut texels = vec![0; blue.len()];
+            for (load, late, interrupt) in [
+                (LoadAction::Load, false, false),
+                (LoadAction::Clear, false, false),
+                (LoadAction::Load, true, false),
+                (LoadAction::Load, false, true),
+            ] {
+                output
+                    .replace_region(whole, 0, 0, HostBytes::from(&blue[..]), 1024, 0)
+                    .unwrap();
+                desc.color_attachments[0].load_action = load;
+                super::record().areas.entry(handle).or_default().clear();
+                let cb = queue.command_buffer().unwrap();
+                let mut enc = cb.render_command_encoder(&desc).unwrap();
+                enc.set_vertex_buffer(Some(&positions), 0, 0).unwrap();
+                enc.set_vertex_buffer(Some(&colors), 0, 1).unwrap();
+                enc.set_render_pipeline_state(&draw).unwrap();
+                enc.set_scissor_rect(ScissorRect {
+                    x: 77,
+                    y: 43,
+                    width: 19,
+                    height: 12,
+                });
+                enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
+                    .unwrap();
+                assert!(enc.stores_deferred(), "{name}: expected a deferred draw");
+                if late {
+                    enc.set_color_store_action(StoreAction::DontCare, 1)
+                        .unwrap();
+                }
+                if interrupt {
+                    enc.interrupt_for_test().unwrap();
+                }
+                enc.end_encoding();
+                let areas = super::record().areas[&handle].clone();
+                assert!(!areas.is_empty(), "{name}");
+                for (object, area) in areas {
+                    let mut expected = vk::Rect2D::default().extent(vk::Extent2D {
+                        width: 256,
+                        height: 128,
+                    });
+                    if !late && !interrupt && load == LoadAction::Load {
+                        // SAFETY: the unsubmitted command buffer keeps the pass alive.
+                        let grain =
+                            unsafe { device.core().device.get_render_area_granularity(object) };
+                        let rect = vk::Rect2D::default()
+                            .offset(vk::Offset2D { x: 77, y: 43 })
+                            .extent(vk::Extent2D {
+                                width: 19,
+                                height: 12,
+                            });
+                        expected = crate::pass::align_render_area(rect, grain, [256, 128]);
+                    }
+                    assert!(
+                        area == expected,
+                        "{name}: {load:?}, late={late}, interrupt={interrupt}"
+                    );
+                }
+                run(name, &cb);
+                output.get_bytes(&mut texels, 1024, 0, whole, 0, 0).unwrap();
+                for (at, px) in texels.as_chunks::<4>().0.iter().enumerate() {
+                    let want = if (77..96).contains(&(at % 256)) && (43..55).contains(&(at / 256)) {
+                        [255, 0, 0, 255]
+                    } else if load == LoadAction::Clear {
+                        [0, 255, 0, 255]
+                    } else {
+                        [0, 0, 255, 255]
+                    };
+                    assert_eq!(
+                        *px, want,
+                        "{name}: pixel {at}, {load:?}, late={late}, interrupt={interrupt}"
+                    );
+                }
+            }
+        });
+    }
+
+    /// A narrowed `render_area_hint` preserves every pixel on a `Load + Store` pass, is ignored
+    /// when `LoadAction::Clear` is set (clearing the full attachment), and a full-extent 2D color
+    /// `Clear` transitions from `UNDEFINED` cleanly.
+    #[test]
+    fn render_area_hint_preserves_load_store_and_clear_uses_undefined() {
+        const W: u32 = 128;
+        const H: u32 = 128;
+        const ROW: u64 = W as u64 * 4;
+        let _recording = Recording::start();
+        each_device(Label::RenderAreaHintAndClearUndefined, |name, _, device| {
+            let handle = device.core().device.handle();
+            (device.grant_indices(crate::IndexClass::Texture, 4096, 1))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let queue = device.new_command_queue(4).expect("a queue");
+            let mut desc =
+                TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, W, H);
+            desc.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
+            desc.storage_mode = StorageMode::Shared;
+            let target = device
+                .new_texture(&desc, Some(4096))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let whole = Region {
+                origin: [0; 3],
+                size: [W, H, 1],
+            };
+            // Seed a distinct pattern across all 128x128 pixels.
+            let mut pattern = vec![0u8; (ROW * u64::from(H)) as usize];
+            for y in 0..H {
+                for x in 0..W {
+                    let i = ((y * W + x) * 4) as usize;
+                    pattern[i] = (x & 0xff) as u8;
+                    pattern[i + 1] = (y & 0xff) as u8;
+                    pattern[i + 2] = 0x55;
+                    pattern[i + 3] = 0xff;
+                }
+            }
+            (target.replace_region(whole, 0, 0, HostBytes::from(&pattern[..]), ROW, 0))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+
+            // 1. Load + Store with narrowed render_area_hint preserves every pixel.
+            let cb1 = queue.command_buffer().expect("cb1");
+            let mut pass1 = RenderPassDescriptor::default();
+            pass1.color_attachments[0].texture = Some(target.clone());
+            pass1.color_attachments[0].load_action = LoadAction::Load;
+            pass1.color_attachments[0].store_action = StoreAction::Store;
+            pass1.render_area_hint = Some([36, 40, 20, 24]);
+            let enc1 = cb1
+                .render_command_encoder(&pass1)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            enc1.end_encoding();
+            cb1.commit().expect("commit cb1");
+            finished(name, &cb1);
+            assert_eq!(cb1.error(), None, "{name}: cb1");
+            let mut got = vec![0u8; pattern.len()];
+            (target.get_bytes(&mut got, ROW, 0, whole, 0, 0))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(got, pattern, "{name}: narrowed Load+Store kept all pixels");
+
+            // 2. Clear + Store with narrowed hint MUST ignore hint and clear all 128x128 pixels
+            //    (while full-extent Clear transitions from UNDEFINED).
+            let before_clear = named(handle, target.image()).len();
+            let cb2 = queue.command_buffer().expect("cb2");
+            let mut pass2 = RenderPassDescriptor::default();
+            pass2.color_attachments[0].texture = Some(target.clone());
+            pass2.color_attachments[0].load_action = LoadAction::Clear;
+            pass2.color_attachments[0].store_action = StoreAction::Store;
+            pass2.color_attachments[0].clear_color = ClearColor::new(1.0, 0.0, 0.0, 1.0);
+            pass2.render_area_hint = Some([36, 40, 20, 24]);
+            let enc2 = cb2
+                .render_command_encoder(&pass2)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            enc2.end_encoding();
+            cb2.commit().expect("commit cb2");
+            finished(name, &cb2);
+            assert_eq!(cb2.error(), None, "{name}: cb2");
+            let clear_olds: Vec<i32> = named(handle, target.image())
+                .into_iter()
+                .skip(before_clear)
+                .filter(|n| n.what == "a barrier's old layout")
+                .map(|n| n.layout.as_raw())
+                .collect();
+            // A pass that renders the target at home moves it nowhere.
+            assert_eq!(
+                clear_olds.first().copied(),
+                (!target.renders_at_home()).then_some(vk::ImageLayout::UNDEFINED.as_raw()),
+                "{name}: full-extent color Clear away barrier must use UNDEFINED, got {clear_olds:?}"
+            );
+            (target.get_bytes(&mut got, ROW, 0, whole, 0, 0))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            for (px, &chunk) in got.as_chunks::<4>().0.iter().enumerate() {
+                assert_eq!(chunk, [255, 0, 0, 255], "{name}: Clear pixel {px}");
+            }
+
+            // 3. Second full-extent Clear overwrites red with green cleanly.
+            let cb3 = queue.command_buffer().expect("cb3");
+            let mut pass3 = RenderPassDescriptor::default();
+            pass3.color_attachments[0].texture = Some(target.clone());
+            pass3.color_attachments[0].load_action = LoadAction::Clear;
+            pass3.color_attachments[0].store_action = StoreAction::Store;
+            pass3.color_attachments[0].clear_color = ClearColor::new(0.0, 1.0, 0.0, 1.0);
+            let enc3 = cb3
+                .render_command_encoder(&pass3)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            enc3.end_encoding();
+            cb3.commit().expect("commit cb3");
+            finished(name, &cb3);
+            assert_eq!(cb3.error(), None, "{name}: cb3");
+            (target.get_bytes(&mut got, ROW, 0, whole, 0, 0))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            for (px, &chunk) in got.as_chunks::<4>().0.iter().enumerate() {
+                assert_eq!(chunk, [0, 255, 0, 255], "{name}: second Clear pixel {px}");
+            }
         });
     }
 }

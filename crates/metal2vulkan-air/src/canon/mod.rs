@@ -133,6 +133,7 @@ mod generic;
 mod global_binding;
 mod global_builtin;
 mod inline;
+mod inline_sampler;
 mod interface;
 mod legacy_matrix;
 mod link;
@@ -505,6 +506,8 @@ pub fn specialize_dynamic(
         abi.reaches_function_tables(ep),
         m,
     )?;
+    // A sampler a call takes as its state word becomes a listed constexpr sampler.
+    let inline_samplers = inline_sampler::globalize(&mut parts, m)?;
     fc::bind(
         &parts.types,
         &mut parts.consts,
@@ -867,7 +870,12 @@ pub fn specialize_dynamic(
     let kept = |&StaticSampler { global, state }: &StaticSampler| {
         Some((pruned.gmap.get(global.index()).copied().flatten()?, state))
     };
-    let mut static_samplers: Vec<_> = abi.static_samplers.iter().filter_map(kept).collect();
+    let mut static_samplers: Vec<_> = abi
+        .static_samplers
+        .iter()
+        .chain(&inline_samplers)
+        .filter_map(kept)
+        .collect();
     // A function a table can hold is numbered whole, what the entry reaches of it or not; a
     // private function's or a library symbol's as far as the entry reaches it, as the stage's
     // own (Metal numbers none of a private function whose call a function constant removed).

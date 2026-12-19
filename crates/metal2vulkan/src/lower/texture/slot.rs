@@ -1205,6 +1205,7 @@ pub(crate) fn depth_comparison(cx: &mut SelectCx<'_>) {
 /// Complete the texture family's plan: declare every slot the function reads, writes, or
 /// queries, or whose faces it fetches, and contribute its descriptors and runtime facts.
 pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
+    cx.families.texture.check_occupancy = !cx.profile.fields().descriptors.null_descriptor;
     let mut facts = Vec::new();
     let mut push = Vec::new();
     let mut decls = Vec::new();
@@ -1430,9 +1431,17 @@ impl SlotPlan {
 pub(crate) fn identity_class(decl: &ImageDecl) -> Option<ImageHandleClass> {
     let storage = decl.usage == ImageUsage::Storage;
     let run = storage && decl.level_views.is_some();
+    // Linear padded planes are sampled through the unsigned image array.
+    // The shader knows the channel count and padding from its slot variant.
+    use crate::metal::format::ExtendedRange;
+    let plane = !storage
+        && decl.dim == Dim::D2
+        && decl
+            .extended
+            .is_some_and(ExtendedRange::linear_padded_plane);
     let plain = !(decl.cube_as_array && !storage)
         && (run
-            || (decl.extended.is_none()
+            || ((plane || decl.extended.is_none())
                 && !decl.x_channel
                 && decl.class == StorageImageClass::Identity));
     let dim = match decl.dim {

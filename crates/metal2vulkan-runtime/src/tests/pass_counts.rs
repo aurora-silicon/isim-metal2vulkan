@@ -97,8 +97,9 @@ mod on_device {
     /// recorded outside it, so neither ends one. Then an encoder that loads it and whose first
     /// draw reads it, adding blue everywhere: the move or the copy into the shadow goes before
     /// the rendering, which ends none. Then an encoder whose first draw renders and whose second
-    /// reads ends a rendering after its first draw (none in place): none before its first. Each
-    /// pass's texels are compared, and each device prints its form.
+    /// reads ends a rendering after its first draw, unless it began with input attachments.
+    /// Deferring the two-subpass form until that read requires one restart too. No rendering
+    /// ends before the first draw. Each device prints its form.
     #[test]
     fn every_device_counts_the_renderings_an_encoder_ends_before_its_first_draw() {
         let Some(library) = examples() else {
@@ -180,7 +181,7 @@ mod on_device {
             // A draw, then one that reads the target.
             encode(LoadAction::Load, &[(&plain, 3), (&own, 0)]);
             let after = counters.metrics();
-            let ends = u64::from(!in_place);
+            let ends = u64::from(!in_place || device.core().adreno_two_subpasses);
             assert_eq!(
                 counts(&before, &cleared),
                 [u64::from(looped); 2],
