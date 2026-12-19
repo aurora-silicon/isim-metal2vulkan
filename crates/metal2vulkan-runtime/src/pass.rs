@@ -1713,8 +1713,21 @@ impl Pass {
                             }
                         }
                         (None, Some(word)) => word_clear(word, c.clear_color),
-                        (None, None) => clear_color(pf, texture.emulation(), c.clear_color)
-                            .ok_or_else(|| gap(RenderPassKind::ClearFormat))?,
+                        (None, None) => {
+                            let mut v = clear_color(pf, texture.emulation(), c.clear_color)
+                                .ok_or_else(|| gap(RenderPassKind::ClearFormat))?;
+                            // `BGR10_XR` held with red and blue exchanged (its fallback,
+                            // `metal::format::extended_unorm_exchanged`): its clear's too
+                            if formats::extended_unorm_exchanged(
+                                pf,
+                                metal2vulkan::vk::Format::from_raw(texture.format().as_raw()),
+                            ) {
+                                // SAFETY: an extended-range UNORM clear is `float32`
+                                let f = unsafe { &mut v.float32 };
+                                f.swap(0, 2);
+                            }
+                            v
+                        }
                     },
                 },
                 LoadAction::DontCare

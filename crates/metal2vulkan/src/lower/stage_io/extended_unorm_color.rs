@@ -266,9 +266,10 @@ pub(super) fn encode(
         };
         let raw_dst = crate::lower::fragment::input::texel(cx, fb, color)?;
         let dst = crate::lower::texture::extended_unorm::fetched(fb, sb.fields, raw_dst)?;
-        // `BGRA10_XR`'s image holds Metal's blue and red exchanged: the destination in Metal's
-        // order, as the source is.
-        let dst = match four {
+        // `BGRA10_XR`'s image holds Metal's blue and red exchanged, and so does `BGR10_XR`'s where
+        // the device holds it in `A2B10G10R10_UNORM_PACK32` (`ExtendedUnormColor::exchanged`):
+        // the destination in Metal's order, as the source is.
+        let dst = match four || e.exchanged {
             true => fb.vector_shuffle(dst, dst, &[2, 1, 0, 3])?,
             false => dst,
         };
@@ -317,6 +318,11 @@ pub(super) fn encode(
         if four {
             return fb.vector_shuffle(fractions, fractions, &[2, 1, 0, 3]);
         }
+        // Back to the image's order where it holds red and blue exchanged.
+        let fractions = match e.exchanged {
+            true => fb.vector_shuffle(fractions, fractions, &[2, 1, 0, 3])?,
+            false => fractions,
+        };
         let alpha_val = match e.plane.is_some() {
             true => per_lane_f(fb, [0.0; 4])?,
             false => per_lane_f(fb, [1.0; 4])?,
@@ -326,6 +332,11 @@ pub(super) fn encode(
     if e.blend.is_some_and(|b| plane_multiply(e.pixel_format, &b)) {
         let one = per_lane_f(fb, [1.0; 4])?;
         let inv = fb.binary(BinOp::FSub, one, v)?;
+        // The multiply's factors, per channel, in the image's order (`ExtendedUnormColor::exchanged`).
+        let inv = match e.exchanged {
+            true => fb.vector_shuffle(inv, inv, &[2, 1, 0, 3])?,
+            false => inv,
+        };
         let black = per_lane_f(fb, [(384.0 / m) as f32; 4])?;
         return fb.vector_shuffle(inv, black, &[0, 1, 2, 7]);
     }
@@ -367,6 +378,12 @@ pub(super) fn encode(
     if four {
         return fb.vector_shuffle(fractions, fractions, &[2, 1, 0, 3]);
     }
+    // An image with red and blue exchanged (`ExtendedUnormColor::exchanged`): `BGR10_XR`'s bits in
+    // `A2B10G10R10_UNORM_PACK32`.
+    let fractions = match e.exchanged {
+        true => fb.vector_shuffle(fractions, fractions, &[2, 1, 0, 3])?,
+        false => fractions,
+    };
     // `RGB10A8_2P_XR10`'s color plane: its alpha bits zeros, or under Vulkan's blend the clamped
     // source alpha, which the blend's factors read and its alpha factors of zero store as zeros.
     if e.plane.is_some() {

@@ -594,7 +594,16 @@ pub(crate) fn extended_unorm_colors(
             if !metal::format::extended_unorm(c.pixel_format) {
                 return None;
             }
-            let write = ExtendedUnormColor::new(c.pixel_format);
+            // The image the device renders it in: red and blue exchanged where it holds the format
+            // in its fallback (`metal::format::extended_unorm_exchanged`).
+            let mut usages =
+                BTreeSet::from([crate::device::requirements::FormatUsage::ColorAttachment]);
+            if c.blending_enabled {
+                usages.insert(crate::device::requirements::FormatUsage::ColorAttachmentBlend);
+            }
+            let exchanged = metal::format::vk_format(c.pixel_format, &usages, p)
+                .is_ok_and(|m| metal::format::extended_unorm_exchanged(c.pixel_format, m.format));
+            let write = ExtendedUnormColor::new(c.pixel_format).with_exchanged(exchanged);
             let write = match c.blending_enabled {
                 true => write.with_blend(ExtendedUnormBlend::of(c)),
                 false => write,

@@ -505,6 +505,22 @@ pub fn graphics_state(
                         }
                         let format = vk_format(a.pixel_format, &usages, p)?.format;
                         let mask = color_write_mask(a.write_mask)?;
+                        // `BGR10_XR` held with red and blue exchanged (its fallback,
+                        // `metal::format::extended_unorm_exchanged`): its mask's too
+                        let mask =
+                            match metal::format::extended_unorm_exchanged(a.pixel_format, format) {
+                                true => {
+                                    let mut swapped = mask & (C::G | C::A);
+                                    if mask.contains(C::R) {
+                                        swapped |= C::B;
+                                    }
+                                    if mask.contains(C::B) {
+                                        swapped |= C::R;
+                                    }
+                                    swapped
+                                }
+                                false => mask,
+                            };
                         let write_mask = match a.pixel_format {
                             _ if !written_here => C::empty(),
                             metal::PixelFormat::BGRA10XR => {

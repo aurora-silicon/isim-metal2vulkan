@@ -874,6 +874,12 @@ pub struct ExtendedUnormColor {
     /// blending (`pipeline::extended_blend::bgr10_uses_first_alpha`).
     #[cfg_attr(feature = "serde", serde(default))]
     pub first_alpha: bool,
+    /// The attachment's image has red and blue exchanged beyond the format's own holding
+    /// (`metal::format::extended_unorm_exchanged`: `BGR10_XR` in `A2B10G10R10_UNORM_PACK32` on a
+    /// device that renders no `A2R10G10B10_UNORM_PACK32`), so the function writes the two
+    /// exchanged.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub exchanged: bool,
 }
 
 impl ExtendedUnormColor {
@@ -884,7 +890,14 @@ impl ExtendedUnormColor {
             blend: None,
             plane: None,
             first_alpha: false,
+            exchanged: false,
         }
+    }
+
+    /// This write into an image whose red and blue are exchanged
+    /// ([`exchanged`](Self::exchanged)) where `exchanged`.
+    pub fn with_exchanged(self, exchanged: bool) -> ExtendedUnormColor {
+        ExtendedUnormColor { exchanged, ..self }
     }
 
     /// This write with its alpha plane at Vulkan's color attachment `plane`

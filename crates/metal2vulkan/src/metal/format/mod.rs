@@ -945,6 +945,21 @@ const fn red_blue_twin(format: vk::Format) -> Candidate {
     }
 }
 
+/// `BGR10_XR`'s bits (and `RGB10A8_2P_XR10`'s color plane's) in `A2B10G10R10_UNORM_PACK32`, whose
+/// red and blue fields are Metal's blue and red: viewed with them exchanged back, alpha one, the
+/// codes held as [`FormatEmulation::ExtendedRangeUnorm`] holds them, for a device that lacks
+/// `A2R10G10B10_UNORM_PACK32` for the usages ([`extended_unorm_exchanged`]).
+const EXCHANGED_XR10: Candidate = Candidate {
+    format: vk::Format::A2B10G10R10_UNORM_PACK32,
+    components: vk::ComponentMapping {
+        r: vk::ComponentSwizzle::B,
+        g: vk::ComponentSwizzle::IDENTITY,
+        b: vk::ComponentSwizzle::R,
+        a: vk::ComponentSwizzle::ONE,
+    },
+    emulation: FormatEmulation::ExtendedRangeUnorm,
+};
+
 const fn combined(format: vk::Format, emulation: FormatEmulation) -> Candidate {
     Candidate {
         format,
@@ -1440,16 +1455,22 @@ fn make_repr(pf: PixelFormat) -> Repr {
         // held raw in the integer format of their bytes.
         // `BGR10_XR` and `BGRA10_XR` in the UNORM format of their bits, whose fields a function
         // maps to Metal's values ([`FormatEmulation::ExtendedRangeUnorm`]).
-        P::BGR10XR => color(vec![Candidate {
-            format: F::A2R10G10B10_UNORM_PACK32,
-            components: vk::ComponentMapping {
-                r: S::IDENTITY,
-                g: S::IDENTITY,
-                b: S::IDENTITY,
-                a: S::ONE,
+        // A device that renders no `A2R10G10B10_UNORM_PACK32` (Dozen: Direct3D 12 has no such
+        // format) holds the same bits in `A2B10G10R10_UNORM_PACK32`, red and blue exchanged
+        // ([`extended_unorm_exchanged`]).
+        P::BGR10XR => color(vec![
+            Candidate {
+                format: F::A2R10G10B10_UNORM_PACK32,
+                components: vk::ComponentMapping {
+                    r: S::IDENTITY,
+                    g: S::IDENTITY,
+                    b: S::IDENTITY,
+                    a: S::ONE,
+                },
+                emulation: E::ExtendedRangeUnorm,
             },
-            emulation: E::ExtendedRangeUnorm,
-        }]),
+            EXCHANGED_XR10,
+        ]),
         P::BGRA10XR => color(vec![Candidate {
             format: F::R16G16B16A16_UNORM,
             components: vk::ComponentMapping {
@@ -1465,16 +1486,19 @@ fn make_repr(pf: PixelFormat) -> Repr {
         // `RGB10A8_2P_XR10`'s color plane in the UNORM format of its words, `BGR10_XR`'s, and its
         // alpha plane in an image of its own ([`second_plane`]); its `_sRGB` twin's two planes
         // side by side in one image, raw.
-        P::RGB10A82PXR10 => color(vec![Candidate {
-            format: F::A2R10G10B10_UNORM_PACK32,
-            components: vk::ComponentMapping {
-                r: S::IDENTITY,
-                g: S::IDENTITY,
-                b: S::IDENTITY,
-                a: S::ONE,
+        P::RGB10A82PXR10 => color(vec![
+            Candidate {
+                format: F::A2R10G10B10_UNORM_PACK32,
+                components: vk::ComponentMapping {
+                    r: S::IDENTITY,
+                    g: S::IDENTITY,
+                    b: S::IDENTITY,
+                    a: S::ONE,
+                },
+                emulation: E::ExtendedRangeUnorm,
             },
-            emulation: E::ExtendedRangeUnorm,
-        }]),
+            EXCHANGED_XR10,
+        ]),
         P::RGB10A82PXR10SRGB => color(vec![combined(F::R32G32_UINT, E::ExtendedRange)]),
         // The padded 10-bit formats: each code in a 16-bit word's top bits, held raw in the
         // integer format of the words ([`ExtendedRange::R10X6`]).
@@ -2061,6 +2085,20 @@ pub(crate) fn extended_unorm_field(sixteen: bool) -> (f32, f32, f32) {
         true => (64.0, 65535.0, 0.25),
         false => (1.0, 1023.0, 0.0005),
     }
+}
+
+/// Whether an image of `format` holding `pf` (one of the formats held as the UNORM codes of their
+/// bits, [`extended_unorm`]) has red and blue exchanged where `pf`'s own holding has not:
+/// `BGR10_XR` and `RGB10A8_2P_XR10`'s color plane in `A2B10G10R10_UNORM_PACK32`, on a device that
+/// lacks `A2R10G10B10_UNORM_PACK32` for the usages. The bytes are Metal's all the same (copies,
+/// blits, an IOSurface's memory and the CPU see them unchanged) and a sampled view exchanges the
+/// channels back; a fragment function's output, a write mask and a clear exchange them
+/// (`LoweringInputs::extended_unorm_colors`' [`exchanged`](crate::pipeline::lower_inputs::ExtendedUnormColor::exchanged)),
+/// as `BGRA10_XR`'s do in its `R16G16B16A16_UNORM` image.
+pub fn extended_unorm_exchanged(pf: PixelFormat, format: vk::Format) -> bool {
+    extended_unorm(pf)
+        && pf != PixelFormat::BGRA10XR
+        && format == vk::Format::A2B10G10R10_UNORM_PACK32
 }
 
 /// The clear value, in the image's channels, of a color attachment of `pf`, `BGR10_XR`,

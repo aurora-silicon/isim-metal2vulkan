@@ -152,8 +152,10 @@ fn direct_formats_round_trip() {
             FormatEmulation::ExtendedRange => {}
             // `BGR10_XR`'s and `BGRA10_XR`'s bits in the UNORM format of the same bits, which
             // `BGR10A2Unorm` and `RGBA16Unorm` hold directly, and `RGB10A8_2P_XR10`'s color
-            // plane as `BGR10_XR`'s; no raw-held form names them, and the image is the only
-            // candidate, for its attachments too.
+            // plane as `BGR10_XR`'s; no raw-held form names them. The image is the only
+            // candidate, for its attachments too, but for `BGR10_XR`'s and the color plane's
+            // fallback to the same bits in `A2B10G10R10_UNORM_PACK32`, red and blue exchanged
+            // (`EXCHANGED_XR10`), where a device renders no `A2R10G10B10_UNORM_PACK32`.
             FormatEmulation::ExtendedRangeUnorm => {
                 assert!(
                     matches!(
@@ -172,7 +174,16 @@ fn direct_formats_round_trip() {
                     "{pf:?}"
                 );
                 assert!(!crate::metal::texel_format::crosses_classes(pf), "{pf:?}");
-                assert_eq!(candidates.len(), 1, "{pf:?}");
+                match pf {
+                    PixelFormat::BGRA10XR => assert_eq!(candidates.len(), 1, "{pf:?}"),
+                    _ => {
+                        assert_eq!(candidates.len(), 2, "{pf:?}");
+                        let x = &candidates[1];
+                        assert_eq!(x.format, vk::Format::A2B10G10R10_UNORM_PACK32, "{pf:?}");
+                        assert_eq!(x.emulation, FormatEmulation::ExtendedRangeUnorm, "{pf:?}");
+                        assert!(extended_unorm_exchanged(pf, x.format), "{pf:?}");
+                    }
+                }
                 assert_eq!(
                     write_conversion(pf),
                     Some(WriteConversion::Encoded),
@@ -3056,4 +3067,67 @@ fn a_swizzle_reads_unchanged_where_each_channel_reads_its_own_value() {
         }
     }
     assert!(checked > PixelFormat::ALL.len(), "{checked}");
+}
+
+/// A device that renders no `A2R10G10B10_UNORM_PACK32` (Mesa's Dozen: Direct3D 12 has no such
+/// format) holds `BGR10_XR` and `RGB10A8_2P_XR10`'s color plane in `A2B10G10R10_UNORM_PACK32`, the
+/// same bits with red and blue exchanged, viewed back with them exchanged and alpha one
+/// ([`extended_unorm_exchanged`]); a device that renders it keeps it, unexchanged. Without the
+/// fallback the render pipeline of such an attachment was the device's lack of the format
+/// (backboardd's `BGR10_XR` framebuffer on an iPhone under Dozen).
+#[test]
+fn xr10_attachments_fall_back_to_the_exchanged_word_where_a2r10_does_not_render() {
+    use vk::ComponentSwizzle as S;
+    let (_, mut desc) = committed_descriptions()
+        .into_iter()
+        .find(|(stem, _)| stem == "lavapipe")
+        .expect("lavapipe's profile");
+    let color =
+        vk::FormatFeatureFlags2::COLOR_ATTACHMENT | vk::FormatFeatureFlags2::COLOR_ATTACHMENT_BLEND;
+    let renders = Device::from_queries(desc.clone()).expect("device");
+    let a2r10 = desc
+        .formats
+        .formats
+        .get_mut(&vk::Format::A2R10G10B10_UNORM_PACK32)
+        .expect("A2R10G10B10");
+    a2r10.optimal_tiling = a2r10.optimal_tiling.difference(color);
+    let lacks = Device::from_queries(desc).expect("device");
+    let attachment = BTreeSet::from([
+        FormatUsage::ColorAttachment,
+        FormatUsage::ColorAttachmentBlend,
+    ]);
+    let sampled = BTreeSet::from([
+        FormatUsage::SampledImage,
+        FormatUsage::SampledImageFilterLinear,
+    ]);
+    for pf in [PixelFormat::BGR10XR, PixelFormat::RGB10A82PXR10] {
+        let kept = vk_format(pf, &attachment, renders.profile()).expect("renders A2R10G10B10");
+        assert_eq!(kept.format, vk::Format::A2R10G10B10_UNORM_PACK32, "{pf:?}");
+        assert!(!extended_unorm_exchanged(pf, kept.format), "{pf:?}");
+        let m = vk_format(pf, &attachment, lacks.profile()).expect("the fallback renders");
+        assert_eq!(m.format, vk::Format::A2B10G10R10_UNORM_PACK32, "{pf:?}");
+        assert_eq!(
+            (
+                m.components.r,
+                m.components.g,
+                m.components.b,
+                m.components.a
+            ),
+            (S::B, S::IDENTITY, S::R, S::ONE)
+        );
+        assert_eq!(m.emulation, FormatEmulation::ExtendedRangeUnorm, "{pf:?}");
+        assert!(extended_unorm_exchanged(pf, m.format), "{pf:?}");
+        // sampling alone keeps the format's own image where the device samples it
+        let s = vk_format(pf, &sampled, lacks.profile()).expect("samples");
+        assert_eq!(s.format, vk::Format::A2R10G10B10_UNORM_PACK32, "{pf:?}");
+    }
+    // `BGRA10_XR`'s own holding exchanges red and blue already: no fallback is told so
+    assert!(!extended_unorm_exchanged(
+        PixelFormat::BGRA10XR,
+        vk::Format::A2B10G10R10_UNORM_PACK32
+    ));
+    assert!(!extended_unorm_exchanged(
+        PixelFormat::RGB10A2Unorm,
+        vk::Format::A2B10G10R10_UNORM_PACK32
+    ));
 }
