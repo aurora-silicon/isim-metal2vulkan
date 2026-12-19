@@ -2769,6 +2769,7 @@ field	metal2vulkan::pipeline::ExtendedUnormBlend.rgb_operation	pub rgb_operation
 field	metal2vulkan::pipeline::ExtendedUnormBlend.source_alpha	pub source_alpha: metal::BlendFactor
 field	metal2vulkan::pipeline::ExtendedUnormBlend.source_rgb	pub source_rgb: metal::BlendFactor
 field	metal2vulkan::pipeline::ExtendedUnormColor.blend	pub blend: Option<ExtendedUnormBlend>
+field	metal2vulkan::pipeline::ExtendedUnormColor.exchanged	pub exchanged: bool
 field	metal2vulkan::pipeline::ExtendedUnormColor.first_alpha	pub first_alpha: bool
 field	metal2vulkan::pipeline::ExtendedUnormColor.pixel_format	pub pixel_format: metal::PixelFormat
 field	metal2vulkan::pipeline::ExtendedUnormColor.plane	pub plane: Option<u32>
@@ -3206,6 +3207,7 @@ fn	metal2vulkan::metal::format::color_record	pub fn color_record(formats: &[Opti
 fn	metal2vulkan::metal::format::copies_only	pub fn copies_only(pf: PixelFormat) -> bool
 fn	metal2vulkan::metal::format::direct_format	pub fn direct_format(pf: PixelFormat) -> Option<vk::Format>
 fn	metal2vulkan::metal::format::extended_unorm_clear	pub fn extended_unorm_clear(pf: PixelFormat, rgba: [f64; 4]) -> Option<[f32; 4]>
+fn	metal2vulkan::metal::format::extended_unorm_exchanged	pub fn extended_unorm_exchanged(pf: PixelFormat, format: vk::Format) -> bool
 fn	metal2vulkan::metal::format::footprint	pub fn footprint(pf: PixelFormat) -> Option<Footprint>
 fn	metal2vulkan::metal::format::image_type	pub fn image_type(ty: TextureType) -> Option<(vk::ImageType, vk::ImageCreateFlags)>
 fn	metal2vulkan::metal::format::image_view_type	pub fn image_view_type(ty: TextureType) -> Option<vk::ImageViewType>
@@ -6978,6 +6980,7 @@ method	metal2vulkan::pipeline::ExtendedRangeColor::with_rounding	pub fn with_rou
 method	metal2vulkan::pipeline::ExtendedUnormBlend::of	pub fn of(c: &crate::pipeline::ColorAttachmentDescriptor) -> ExtendedUnormBlend
 method	metal2vulkan::pipeline::ExtendedUnormColor::new	pub fn new(pixel_format: metal::PixelFormat) -> ExtendedUnormColor
 method	metal2vulkan::pipeline::ExtendedUnormColor::with_blend	pub fn with_blend(self, blend: ExtendedUnormBlend) -> ExtendedUnormColor
+method	metal2vulkan::pipeline::ExtendedUnormColor::with_exchanged	pub fn with_exchanged(self, exchanged: bool) -> ExtendedUnormColor
 method	metal2vulkan::pipeline::ExtendedUnormColor::with_first_alpha	pub fn with_first_alpha(self, first_alpha: bool) -> ExtendedUnormColor
 method	metal2vulkan::pipeline::ExtendedUnormColor::with_plane	pub fn with_plane(self, plane: u32) -> ExtendedUnormColor
 method	metal2vulkan::pipeline::FunctionDescriptor::needs_specialization	pub fn needs_specialization(&self, budget: &Budget, entries: &StageEntries) -> Result<bool, Error>
