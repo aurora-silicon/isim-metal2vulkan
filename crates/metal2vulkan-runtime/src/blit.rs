@@ -152,8 +152,9 @@ struct FillRun {
 
 impl FillRun {
     fn record(&self, device: &ash::Device) {
-        // SAFETY: the encoder closes the run before changing segments or releasing its buffer.
-        // Only adjacent whole words are joined, so the source for any partial words is unchanged.
+        // SAFETY: the encoder closes the run before changing segments or releasing its
+        // transfer destination. Each range passed fill_range. Joining only adjacent whole
+        // words preserves the result of zeros_for, whose source lives with the device.
         unsafe {
             crate::fill::record(
                 device,
@@ -174,6 +175,7 @@ impl CommandBuffer {
     /// buffer is open.
     pub fn blit_command_encoder(&self) -> Result<BlitCommandEncoder, Error> {
         let mut building = self.open_encoder()?;
+        building.shadow_levels = None;
         building.count(Metric::Passes);
         Ok(BlitCommandEncoder {
             command_buffer: self.clone(),
@@ -1001,6 +1003,10 @@ impl BlitCommandEncoder {
     /// `VkBuffer` the bytes lie in, one `vkCmdUpdateBuffer` of four inline bytes writes the first
     /// word, and the fill the rest. The command buffer keeps the buffer until it retires.
     ///
+    /// Ascending disjoint fills of one buffer share a barrier pair unless the buffer is
+    /// placed in a heap or a texture copy may intervene. Adjacent ranges of whole words
+    /// filled with the same value are recorded together.
+    ///
     /// Err: [`Refusal::OtherDevice`] for another device's buffer; [`Refusal::FillRange`] for an
     /// empty range or one past the buffer's end; what making the device's source of the bytes
     /// outside whole words returns, where the range has such bytes and the block-maker thread made
@@ -1017,6 +1023,8 @@ impl BlitCommandEncoder {
         let (vk_buffer, base) = buffer.device_range();
         let (offset, end) = fill_range(base, buffer.length(), range)?;
         let source = crate::fill::zeros_for(&self.core, offset, end)?;
+        // Keeping the buffer, marking its writes and recording its coherence range apply
+        // to the entire buffer. Recheck for textures made over it since the previous call.
         if let Some(run) = &mut self.fills {
             let building = self.building.as_deref().expect("an open encoder");
             if run.id == buffer.id()
@@ -1483,14 +1491,16 @@ impl BlitCommandEncoder {
 
     /// `barrierAfterQueueStages:beforeStages:`, which takes no stages here: the encoder's later
     /// commands run after the queue's work encoded before the encoder, whatever its stages. It
-    /// records nothing, as each command that reads or writes memory begins with a global barrier
-    /// after every earlier command (the module's documentation), and each of the command buffer's
+    /// closes a run of fills. Each run and every other command that reads or writes memory
+    /// begins with a global barrier after every earlier command, and each of the command buffer's
     /// Vulkan command buffers ends with one, so the work of earlier command buffers, of this
     /// queue or another (each goes to the device's one `VkQueue`), runs before it. Metal's stage
     /// masks narrow the wait; this one never waits for less.
-    pub fn barrier_after_queue_stages(&mut self) {}
+    pub fn barrier_after_queue_stages(&mut self) {
+        self.finish_fills();
+    }
 
-    /// `endEncoding`. Each copy ordered itself, so the encoder owes no barrier but a release's.
+    /// `endEncoding`. Records the last pending fill and closes its barrier pair.
     pub fn end_encoding(mut self) {
         self.end();
     }

@@ -19,12 +19,14 @@ const AMDVLK_2025_Q2_1: u32 = (2 << 22) | 349;
 const MESA_26_3_2: u32 = vk::make_api_version(0, 26, 3, 2);
 
 /// The rows a driver of ID `driver` holds at every version: the pipeline-library row on AMD's
-/// open-source driver, the linear plane pitch row on RADV, the three open rows on Qualcomm's
-/// proprietary driver, none elsewhere (the Mali rows' closed ranges hold one version, checked by
-/// their own tests).
+/// open-source (AMDVLK) and proprietary drivers, the linear plane pitch row on RADV, the three open
+/// rows on Qualcomm's proprietary driver, none elsewhere (the Mali rows' closed ranges hold one
+/// version, checked by their own tests).
 fn rows_of(driver: vk::DriverId) -> &'static [DriverBug] {
     match driver {
-        vk::DriverId::AMD_OPEN_SOURCE => &[DriverBug::PipelineLibraries],
+        vk::DriverId::AMD_OPEN_SOURCE | vk::DriverId::AMD_PROPRIETARY => {
+            &[DriverBug::PipelineLibraries]
+        }
         vk::DriverId::MESA_RADV => &[DriverBug::LinearPlanePitch],
         vk::DriverId::QUALCOMM_PROPRIETARY => &[
             DriverBug::OwnInputsOneSubpass,
@@ -35,9 +37,9 @@ fn rows_of(driver: vk::DriverId) -> &'static [DriverBug] {
     }
 }
 
-/// The pipeline-library row applies to AMD's open-source driver (AMDVLK) at its last release and
-/// at every version past it, its range being open, and to no other driver ID: not RADV's, which
-/// drives the same cards, not AMD's proprietary driver's, and none of the IDs Vulkan has named.
+/// The pipeline-library rows apply to AMD's open-source driver (AMDVLK) and AMD's proprietary
+/// driver at every version, their ranges being open, and to no other driver ID: not RADV's, which
+/// drives the same cards, and none of the other IDs Vulkan has named.
 /// The linear plane pitch row applies to RADV at Mesa 26.3.2, where its repro ran, and at every
 /// version below and past it, its range being open, and to no other driver ID: not AMDVLK's or
 /// AMD's proprietary driver's, which drive the same cards.
@@ -164,9 +166,9 @@ fn mali_declared_shared_heap_coherence_bug_range() {
 }
 
 /// Every device of the cfg's kind holds the rows of its driver: the pipeline-library row and no
-/// graphics pipeline libraries where Vulkan names AMD's open-source driver, the linear plane pitch
-/// row where it names RADV, and no row elsewhere. Its capabilities line is printed, for the leg's
-/// log.
+/// graphics pipeline libraries where Vulkan names AMD's open-source or proprietary driver, the
+/// linear plane pitch row where it names RADV, and no row elsewhere. Its capabilities line is
+/// printed, for the leg's log.
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 #[test]
 fn every_device_of_the_cfgs_kind_holds_its_drivers_rows() {
@@ -188,7 +190,10 @@ fn every_device_of_the_cfgs_kind_holds_its_drivers_rows() {
             .check()
             .unwrap_or_else(|below| panic!("{name}: {below}"));
         println!("capabilities: {name}: {capabilities:?}");
-        let amdvlk = driver.driver_id == vk::DriverId::AMD_OPEN_SOURCE;
+        let amd_xgl = matches!(
+            driver.driver_id,
+            vk::DriverId::AMD_OPEN_SOURCE | vk::DriverId::AMD_PROPRIETARY
+        );
         assert_eq!(
             capabilities.driver_bugs,
             rows_of(driver.driver_id),
@@ -196,8 +201,8 @@ fn every_device_of_the_cfgs_kind_holds_its_drivers_rows() {
             driver.driver_id.as_raw()
         );
         assert!(
-            !(amdvlk && capabilities.pipeline_libraries),
-            "{name}: AMDVLK makes no pipeline libraries"
+            !(amd_xgl && capabilities.pipeline_libraries),
+            "{name}: AMD XGL/LLPC drivers make no pipeline libraries"
         );
     }
 }

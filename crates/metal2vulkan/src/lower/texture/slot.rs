@@ -1436,6 +1436,8 @@ pub(crate) fn identity_class(decl: &ImageDecl) -> Option<ImageHandleClass> {
     use crate::metal::format::ExtendedRange;
     let plane = !storage
         && decl.dim == Dim::D2
+        && !decl.arrayed
+        && !decl.multisampled
         && decl
             .extended
             .is_some_and(ExtendedRange::linear_padded_plane);

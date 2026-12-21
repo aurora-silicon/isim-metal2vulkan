@@ -8,7 +8,8 @@
 //! (`crate::arrays`); one that reaches neither reads the image itself, at home. A draw copies into
 //! the shadow what it reads that the shadow does not hold, with no look-ahead: everything it reads
 //! at the pass's first draw that reads the image, and later only what is new, as one area of each
-//! read where what is new is one. What the shadow holds counts from the pass's first copy into it.
+//! read where what is new is one. Consecutive passes reading a whole pyramid can keep levels
+//! neither renders across their first draws ([`Held::pyramid`]).
 //!
 //! The pass's draws render the attachment only inside the scissors they record, on its level and
 //! layer, so what the shadow holds goes out of date only there: for each shadow, the encoder keeps
@@ -34,9 +35,9 @@
 //! Where the pass cleared the attachment and the draw is the pass's first, the rendered level and
 //! layer holds only the clear colour inside Metal's render area: where every read of that level
 //! and layer lies in it alone and inside that area, the shadow's is cleared to the same colour
-//! (the pass's clear value, the shadow of the attachment's format) in place of the copy, and the
-//! rest of what the draw reads is copied. A draw of the pass recorded before, of any pipeline,
-//! leaves the copy.
+//! (the pass's clear value, where the shadow matches its format or is an equivalent
+//! 8-bit sRGB/UNORM twin endpoint clear) in place of the copy, and the rest of what the draw
+//! reads is copied. A draw of the pass recorded before, of any pipeline, leaves the copy.
 //!
 //! A slot the fragment function reads only at its own pixel (`StageModule::own_pixel_textures`)
 //! reads the rectangle of the draw's scissor, a pixel wider each way for its helper invocations,
@@ -325,26 +326,14 @@ pub(crate) struct Held {
     fresh: Vec<Area>,
     /// A draw since the last barrier may have written the image other than as its attachment.
     written: bool,
+    /// The first draw brought the whole pyramid up to date and nothing could have
+    /// changed it since except rendering its attachment level. A barrier cannot restore it.
+    pub(crate) pyramid: bool,
     /// A barrier left it holding nothing, and it has held nothing since.
     dropped: bool,
-    /// Whether this pass has already planned a copy into the shadow, kept separate from
-    /// `!areas.is_empty()` when seeded with clean subresources from earlier passes in the same
-    /// command buffer.
-    copied: bool,
 }
 
 impl Held {
-    /// Starts with subresources already known to match the shadow from earlier passes in the same
-    /// command buffer.
-    pub(crate) fn seeded(clean: &[Area]) -> Self {
-        let mut held = Self::default();
-        for &area in clean {
-            if !area.is_empty() {
-                keep(&mut held.areas, area);
-            }
-        }
-        held
-    }
     /// The copies a draw that reads `reads` of the image, each with whether it is at the
     /// fragment's own pixel, makes first: for each read, what of it the shadow does not hold, the
     /// least area one held area leaves of it, or all of it, and what of it lies in each area out
@@ -360,21 +349,28 @@ impl Held {
                 .map(|held| read.past(held))
                 .min_by_key(Area::texels)
                 .unwrap_or(read);
-            let stale = (self.stale.iter())
-                .map(|area| read.meet(area))
-                .filter(|piece| !self.fresh.iter().any(|fresh| fresh.contains(piece)))
-                .map(|piece| (piece, Moment::AfterBarrier));
-            let pieces: Vec<(Area, Moment)> = std::iter::once((past, new))
-                .chain(stale)
-                .filter(|(area, _)| !area.is_empty())
-                .collect();
-            for (area, moment) in pieces {
-                let copy = Planned {
-                    area,
-                    own_pixel,
-                    moment,
-                };
-                join(&mut copies, copy);
+            if !past.is_empty() {
+                join(
+                    &mut copies,
+                    Planned {
+                        area: past,
+                        own_pixel,
+                        moment: new,
+                    },
+                );
+            }
+            for stale_area in &self.stale {
+                let piece = read.meet(stale_area);
+                if !piece.is_empty() && !self.fresh.iter().any(|fresh| fresh.contains(&piece)) {
+                    join(
+                        &mut copies,
+                        Planned {
+                            area: piece,
+                            own_pixel,
+                            moment: Moment::AfterBarrier,
+                        },
+                    );
+                }
             }
             if !past.is_empty() {
                 keep(&mut self.areas, read);
@@ -388,9 +384,6 @@ impl Held {
                 });
             }
             keep(&mut self.fresh, copy.area);
-        }
-        if !copies.is_empty() {
-            self.copied = true;
         }
         if !self.areas.is_empty() {
             self.dropped = false;
@@ -411,6 +404,7 @@ impl Held {
     /// wrote it outside its draws: the next barrier leaves the shadow holding nothing.
     pub(crate) fn written(&mut self) {
         self.written = true;
+        self.pyramid = false;
     }
 
     /// A memory barrier after draws, or a draw that reads a colour attachment at its own pixel
@@ -423,7 +417,6 @@ impl Held {
             if !self.areas.is_empty() {
                 self.dropped = true;
             }
-            self.copied = false;
             self.areas.clear();
             self.rendered.clear();
             self.stale.clear();
@@ -438,17 +431,17 @@ impl Held {
 
     /// When a draw's copies of what is new to the shadow come, taken before the draw plans them.
     fn moment(&self) -> Moment {
-        match (self.copied, self.dropped) {
-            (true, _) => Moment::BeyondHeld,
-            (false, false) => Moment::FirstInPass,
-            (false, true) => Moment::AfterBarrier,
+        match (self.areas.is_empty(), self.dropped) {
+            (false, _) => Moment::BeyondHeld,
+            (true, false) => Moment::FirstInPass,
+            (true, true) => Moment::AfterBarrier,
         }
     }
 }
 
 /// `area` into `areas`, each held whole: an area inside it is dropped, and past [`HELD`] the
 /// oldest, which only forgets what is held.
-pub(crate) fn keep(areas: &mut Vec<Area>, area: Area) {
+fn keep(areas: &mut Vec<Area>, area: Area) {
     areas.retain(|held| !area.contains(held));
     if areas.len() == HELD {
         areas.remove(0);

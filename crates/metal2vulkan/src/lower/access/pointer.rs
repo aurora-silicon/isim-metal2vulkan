@@ -673,18 +673,10 @@ pub fn phi_incoming(
     if let Some(x) = super::handle::phi_constant(cx, fb, phi, src)? {
         return Ok(x);
     }
-    if let Some(Value::Const(c)) = cx.plan.values.value(src) {
-        if let Some(&offset) = cx.plan.families.access.local.phi_offsets.get(&c) {
-            if phi_ty(cx, phi) == Some(DemoteTy::ArenaOffset) {
-                return k32(fb, offset);
-            }
+    if let Some(offset) = arena_constant(cx, src) {
+        if phi_ty(cx, phi) == Some(DemoteTy::ArenaOffset) {
+            return k32(fb, offset);
         }
-    }
-    // A null thread pointer into an arena that keeps its first word for null is offset 0
-    // (`memory::plan::ArenaLayout::null_word`); the families whose offsets have no null refuse
-    // a phi with a constant incoming value (`access::local::lowered_pointer`).
-    if null_thread_source(cx, src) && phi_ty(cx, phi) == Some(DemoteTy::ArenaOffset) {
-        return k32(fb, 0);
     }
     if null_source(cx, src) || null_load_source(cx, src) {
         let ty = cx
@@ -713,21 +705,24 @@ fn phi_ty(cx: &EmitCx<'_>, phi: ValueId) -> Option<DemoteTy> {
         .map(|(_, t)| t.clone())
 }
 
-/// Whether AIR value `v` is a thread pointer constant that is the null root.
-fn null_thread_source(cx: &EmitCx<'_>, v: ValueId) -> bool {
-    let Some(Value::Const(c)) = cx.plan.values.value(v) else {
-        return false;
+/// A threadgroup global's planned offset or the private arena's reserved null word
+/// (`access::local::lowered_pointer`).
+fn arena_constant(cx: &EmitCx<'_>, v: ValueId) -> Option<u32> {
+    let Value::Const(c) = cx.plan.values.value(v)? else {
+        return None;
     };
-    let Some(k) = cx.entry.module.consts().get(c) else {
-        return false;
-    };
-    matches!(k.value, Const::Null | Const::Undef | Const::Poison)
+    let k = cx.entry.module.consts().get(c)?;
+    if matches!(k.value, Const::Null | Const::Undef | Const::Poison)
         && matches!(
             cx.entry.module.types().get(k.ty),
             Some(Type::Ptr {
                 space: crate::air::ir::AddrSpace::Thread
             })
         )
+    {
+        return Some(0);
+    }
+    cx.plan.families.access.local.phi_offsets.get(&c).copied()
 }
 
 /// Buffer slot `slot`'s Metal address, the bound buffer's `gpuAddress` plus the bind offset, as a

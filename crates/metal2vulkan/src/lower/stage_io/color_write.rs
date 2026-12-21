@@ -127,7 +127,8 @@ pub(crate) fn plan(
 }
 
 /// Output `x` (form `f`) to color attachment `color`, each lane the plan rounds rounded to nearest
-/// even (`color_writes::HALF_NEAREST`), the others as computed.
+/// even (`color_writes::HALF_NEAREST`), or add the red output to its ordered
+/// R32Float input. Other lanes keep the function's result.
 pub(crate) fn round(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,

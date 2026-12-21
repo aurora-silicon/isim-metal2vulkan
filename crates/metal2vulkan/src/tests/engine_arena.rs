@@ -24,7 +24,8 @@ use crate::budget::{Budget, Meter, LEDGER_BYTES, SPIRV_WORDS, WORK_UNITS};
 use crate::device::profile::DeviceProfile;
 use crate::device::requirements::VkLimit;
 use crate::error::{
-    Capability, Cause, Error, Feature, IdentityCause, Limit, LowerFamily, Needs, Unsupported,
+    AccessCause, Capability, Cause, Error, Feature, IdentityCause, Limit, LowerFamily, Needs,
+    Unsupported,
 };
 use crate::library::FunctionConstantValues;
 use crate::lower::select::{LowerInputs, Plan};
@@ -878,7 +879,8 @@ exit:
     }
 }
 
-/// Both forms of a join must preserve the second global's nonzero offset.
+/// Both forms of a join must preserve the second global's nonzero offset, including a phi
+/// with a global on one edge and a computed pointer on the other.
 #[test]
 fn threadgroup_global_joins_preserve_their_offsets() {
     let globals = "@g1 = internal addrspace(3) global [16 x i32] undef, align 4\n\
@@ -893,7 +895,11 @@ right:
 join:
   %s1 = phi ptr addrspace(3) [ @g1, %left ], [ @g2, %right ]
   %s2 = phi ptr addrspace(3) [ @g2, %left ], [ @g1, %right ]";
-    for (name, join) in [("tg_select", select), ("tg_phi", phi)] {
+    let mixed = format!(
+        "  %p = select i1 %odd, ptr addrspace(3) @g1, ptr addrspace(3) @g2\n{}",
+        phi.replace("[ @g2, %right ]", "[ %p, %right ]")
+    );
+    for (name, join) in [("tg_select", select), ("tg_phi", phi), ("tg_mixed", &mixed)] {
         let body = format!(
             "  %odd = trunc i32 %t to i1
 {join}
@@ -925,7 +931,40 @@ join:
                     }
                 })
                 .collect();
-            assert_eq!(run_both(&m, &res).expect("run"), want, "{stem}");
+            assert_eq!(run_both(&m, &res).expect("run"), want, "{name} {stem}");
+        }
+    }
+}
+
+/// A constant expression on one incoming edge has no planned global offset of its own.
+#[test]
+fn a_threadgroup_phi_does_not_drop_a_constant_displacement() {
+    let globals = "@g1 = internal addrspace(3) global [16 x i32] undef, align 4\n\
+                   @g2 = internal addrspace(3) global [16 x i32] undef, align 4";
+    let body = "  %odd = trunc i32 %t to i1
+  br i1 %odd, label %left, label %right
+left:
+  br label %join
+right:
+  br label %join
+join:
+  %p = phi ptr addrspace(3) [ @g1, %left ], [ getelementptr (i32, ptr addrspace(3) @g2, i32 1), %right ]
+  %v0 = load i32, ptr addrspace(3) %p, align 4
+  %v1 = add i32 %t, 1";
+    let name = "tg_displaced";
+    let Some(bc) = assemble(name, &two_word_kernel(name, globals, body)) else {
+        return;
+    };
+    for stem in PROFILES {
+        match compile(&bc, name, &p(stem)) {
+            Err(Error::Unsupported(u)) => {
+                assert_eq!(
+                    u.cause,
+                    Some(Cause::Access(AccessCause::ConstantOperand)),
+                    "{stem}"
+                );
+            }
+            other => panic!("{stem}: expected a refusal, got {other:?}"),
         }
     }
 }

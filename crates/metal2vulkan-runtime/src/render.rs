@@ -1562,8 +1562,16 @@ impl crate::Device {
                                 return Ok(bare);
                             }
                             let inputs = (false, false);
+                            let mut bare_descriptor;
+                            let bare_base = if bare_vertex_untouched(words, aliases, chroma) {
+                                bare_descriptor = descriptor.clone();
+                                bare_descriptor.vertex = lowered.vertex.clone();
+                                &bare_descriptor
+                            } else {
+                                descriptor
+                            };
                             let (bare, made) =
-                                lowered_content(core, descriptor, &made_for, inputs, &budget)?;
+                                lowered_content(core, bare_base, &made_for, inputs, &budget)?;
                             (lowerings.bare, bared) = (made.fragment, true);
                             Ok(bare)
                         })?;
@@ -2256,7 +2264,6 @@ impl Fixed {
     fn form(&self) -> crate::render_pass::Form {
         crate::render_pass::Form {
             colors: self.colors.clone(),
-            planes: self.planes,
             depth: self.depth,
             stencil: self.stencil,
             samples: self.samples,
@@ -2993,7 +3000,16 @@ impl RenderCompiled {
                 |inputs| lowered_content(core, descriptor, &self.content, (true, inputs), &budget);
             let (lowered, _) = lower(true)?;
             RenderCompiled::of(core, &lowered, self.content.clone(), &budget, || {
-                Ok(lower(false)?.0)
+                let mut bare_descriptor;
+                let bare_base =
+                    if bare_vertex_untouched(self.content.1, &self.content.2, self.content.3) {
+                        bare_descriptor = descriptor.clone();
+                        bare_descriptor.vertex = lowered.vertex.clone();
+                        &bare_descriptor
+                    } else {
+                        descriptor
+                    };
+                Ok(lowered_content(core, bare_base, &self.content, (true, false), &budget)?.0)
             })
         })();
         let nanos = host_time().saturating_sub(began);
@@ -4266,6 +4282,39 @@ impl RenderPipelineState {
     }
 
     /// No Metal counterpart: bitmasks `(vertex, fragment)` of buffer slots (`0..31`) that draws
+    /// with this pipeline may read or write (including fixed-function and pulled vertex inputs).
+    /// Returns `(u32::MAX, u32::MAX)` if any shader reads or writes through an unbound address
+    /// (`reads_unbound || writes_unbound`).
+    pub fn used_buffer_masks(&self) -> (u32, u32) {
+        let draws = &self.inner.compiled.draws;
+        if draws.reads_unbound || draws.writes_unbound {
+            return (u32::MAX, u32::MAX);
+        }
+        let mut masks = [0u32; TABLES];
+        for &(table, slot, _) in &draws.buffers {
+            if slot < BUFFER_SLOTS {
+                masks[table] |= 1 << slot;
+            }
+        }
+        for binding in &draws.bindings {
+            if binding.index < BUFFER_SLOTS {
+                masks[VERTEX] |= 1 << binding.index;
+            }
+        }
+        for &(_, table, value) in &draws.fields {
+            match value {
+                FieldValue::BufferAddress { slot, .. } | FieldValue::BufferBounds(slot)
+                    if slot < BUFFER_SLOTS =>
+                {
+                    masks[table] |= 1 << slot;
+                }
+                _ => {}
+            }
+        }
+        (masks[VERTEX], masks[FRAGMENT])
+    }
+
+    /// No Metal counterpart: bitmasks `(vertex, fragment)` of buffer slots (`0..31`) that draws
     /// with this pipeline may write. Returns `(u32::MAX, u32::MAX)` if any shader writes through
     /// an unbound address (`writes_unbound`).
     pub fn writable_buffer_masks(&self) -> (u32, u32) {
@@ -4420,4 +4469,16 @@ impl crate::kept::Handle for RenderPipelineState {
     fn address_of(object: &RenderPipelineState) -> usize {
         Arc::as_ptr(&object.inner) as *const () as usize
     }
+}
+
+/// Returns whether the vertex stage uses none of the pass's encode-time slot overrides (`words`,
+/// storage `aliases`, or `chroma` 4:2:2 / two-plane lowering), allowing a `bare` fallback to
+/// reuse the already-lowered vertex module.
+pub(crate) fn bare_vertex_untouched(words: u64, aliases: &Aliases, chroma: Chroma) -> bool {
+    (words as u32) == 0
+        && aliases.slots[0].is_empty()
+        && chroma.slots[0] == 0
+        && !chroma.handles
+        && chroma.planes[0] == 0
+        && !chroma.plane_handles
 }

@@ -1144,7 +1144,7 @@ codec_struct! {
     DepthCompares { samplers, clamped }
     WordField { shift, bits }
     ExtendedRangeColor { form, blended, nearest_even }
-    ExtendedUnormColor { pixel_format, blend, plane, first_alpha, exchanged }
+    ExtendedUnormColor { pixel_format, blend, plane, exchanged }
     ExtendedUnormBlend {
         source_rgb, destination_rgb, rgb_operation, source_alpha, destination_alpha,
         alpha_operation,
@@ -1153,7 +1153,7 @@ codec_struct! {
     StageInInput { index, ty, fetch }
     StageInFetch { format, buffer_index, offset, stride, step_function, step_rate, index }
     IoVariable { key, role, ty }
-    IoType { numeric, components, source_bits }
+    IoType { numeric, components, source_bits, bfloat }
 }
 
 codec_enum! {
@@ -1432,6 +1432,7 @@ codec_enum! {
         UndefinedFetchInHelpers,
         GpuDefinedTiledLevels,
         UnorderedRasterOrderGroup,
+        ExtendedRangeDocumentedPadding,
     }
     BindingSource {
         Buffer(f0), Synthetic { stage, binding }, IdentityArray,

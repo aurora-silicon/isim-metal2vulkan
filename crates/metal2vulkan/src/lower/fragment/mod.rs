@@ -49,7 +49,7 @@ mod interpolate;
 mod logic;
 mod rog;
 
-pub(crate) use color::texture_decl;
+pub(crate) use color::{input_texel, plan_fetch, texture_decl};
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -153,8 +153,6 @@ pub enum InPlaceSwizzle {
     Identity,
     /// `A8Unorm` held in `R8_UNORM`: move image red to alpha `(0, 0, 0, r)`.
     AlphaInRed,
-    /// `BGRA10_XR` held in `R16G16B16A16_UNORM`: swap red and blue `[2, 1, 0, 3]`.
-    SwapRb,
 }
 
 /// The fragment family's part of the per-function plan (`select::FamilyPlans`).

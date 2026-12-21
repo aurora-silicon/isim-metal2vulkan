@@ -64,7 +64,9 @@ texel-buffer arrays of 65,536 elements each, every one partially bound, updated 
 while unused elements are pending, and seen by every stage. Shaders declare the arrays unsized, so
 a consumer's layout may hold more elements than these; the runtime's sampler arrays hold 8,000,
 the last 4,000 for sampler states bound with LOD clamps of their own, which no ID a program
-writes reaches, its sampled-image array 131,072, the last 65,536 the second elements, and its
+writes reaches, its sampled-image array 131,072, the last 65,536 the second elements (plus an
+optional 4,096-element fetch tail past `2 * 65,536` for unswizzled `[[color(n)]]` fetches of
+swizzled attachments when the device's update-after-bind limits hold it), and its
 storage-image array 131,072, the last 65,536 the level elements: 4,096
 runs of 16, each the single-level storage views of one texture's levels in order from its first,
 which a slot written or read at a level other than the constant 0 indexes. The slot pushes the
@@ -100,11 +102,11 @@ buffer's texture's, takes the border texel an index outside the level reads on a
 bits 0-11 of the word, for the sampler's border color; a texture buffer's whose word has bit 13
 set, from the border texels of the format its code names, as an argument buffer's texture buffer
 held as words does from the code its handle carries. A `float` or `half` sample, gather or read of a
-sampled colour image tests the word's format for `BGR10_XR` (554) and `BGRA10_XR` (552), whose
-images hold their codes as UNORM, and maps each lane that bits 0-11 mark as a channel's
-(docs/API.md); a function that makes such a read of an argument buffer's texture carries the
-test in bit 30 of the texture's handle, beside the word's bits 0-13. The runtime writes a slot's ID, so its index is an element;
-the program writes an argument buffer's, so the shader masks its index to its low 16 bits: a bad
+sampled colour image tests the word's format for the XR formats held as UNORM codes (550, 552,
+554 and 555). It maps each lane that bits 0-11 mark as a channel's (docs/API.md). An argument
+buffer's texture handle identifies these formats in bits 28-30. The runtime writes a slot's ID,
+so its index is an element. For a program-written ID in an argument buffer the shader masks
+the index to its low 16 bits. A bad
 ID reads the element at `index & 0xFFFF`, never one outside the arrays.
 
 Element `i` of each sampler array is a device sampler made of the sampler whose ID holds index `i`,
@@ -172,18 +174,21 @@ function's lookup is flagged, the word's out-of-bounds alpha in bit 31. Where th
 lowered for the textures that need it, the load replaces the word's bits with marks its readers
 test. The marks are the translator's own, formed in the shader from the word; no ID carries them.
 
-| Texture | Bits 28-30 | Bits 16-22 |
+| Texture | Bits 28-30 | Bits 16-27 |
 |---|---|---|
 | 4:2:2 (`LoweringInputs::chroma_handles`) | 29 | 16: `BGRG422`; the rest 0 |
-| `RGB10A8_2P_XR10` | 29 and 30 | the word's bits 0-12 in bits 16-28 |
+| `RGB10A8_2P_XR10` (550) | 29 and 30 | the word's bits 0-11 in bits 16-27 |
+| `BGRA10_XR` (552) | 30 | the word's bits 0-11 in bits 16-27 |
+| `BGR10_XR` (554) | 28 and 30 | the word's bits 0-11 in bits 16-27 |
+| `BGR10_XR_sRGB` (555) | 28, 29 and 30 | the word's bits 0-11 in bits 16-27 |
 | two-plane, held as its planes (`LoweringInputs::two_plane_handles`) | 28 and 29 | 16: full range; 17-18: the matrix as the word's bits 14-15; 19-22: the shape |
 
 The shape bits of a two-plane format: 19, its codes are bytes (else the high 10 bits of 16-bit
 words); 20, its chroma plane holds a pair for each luma row (4:2:2, 4:4:4); 21, for each luma
-column (4:4:4); 22, its texels read the codes themselves (`RGB*_2P`), not converted. A 4:2:2 or
-two-plane reader tests bits 28-30 together, never bit 28 alone, which an `RGB10A8_2P_XR10` handle
-may carry; a two-plane reader tests its format's shape bits with them (mask `0x7078_0000`), and an
-`RGB10A8_2P_XR10` reader bits 29 and 30. The handle of element 5 over a full-range BT.601 surface:
+column (4:4:4); 22, its texels read the codes themselves (`RGB*_2P`), not converted. Readers
+test bits 28-30 together. For XR, bit 28 is the word's bit 12 (out-of-bounds alpha one).
+It distinguishes `BGR10_XR_sRGB` from `RGB10A8_2P_XR10` when bits 29 and 30 are both set. A two-plane YCbCr reader also tests its
+format's shape bits (mask `0x7078_0000`). The handle of element 5 over a full-range BT.601 surface:
 
 | Format | Handle |
 |---|---|
@@ -288,6 +293,12 @@ only from the push:
 - A colour read (`[[color(n)]]`, `StageInterface::in_place_colors`): its pushed word
   (`PushField::FetchedColor`) is `IN_PLACE` alone, and the read takes colour `n`'s input; with bit
   31 clear the word is the element it reads, as without it.
+- An ordered addition to `R32Float` (`ChannelWrite::OrderedAdd`) always reads the destination
+  through the input. The consumer supplies `IN_PLACE` and orders the read as for an in-place
+  colour fetch. It cannot select a sampled element for the addition.
+  For an `RGB10A8_2P_XR10` read that needs its alpha input, push `IN_PLACE` for the colour.
+  The second plane uses its own input binding with no `PushField::FetchedPlane` word.
+  Both bindings must be below `IN_PLACE_COLORS`. A texture slot cannot select either plane.
 
 `metal2vulkan::pipeline::in_place_word` computes the slot's word, and the test vectors below hold
 it for the least, a middle and the greatest index and each colour.

@@ -1070,6 +1070,9 @@ pub(crate) struct Pool {
     /// dropped ([`gate_window`](Self::gate_window)).
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     window: Mutex<Option<WindowGate>>,
+    /// Gate between a take’s first miss and its allocation reservation.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    miss: Mutex<Option<WindowGate>>,
     /// For the device tests: the gate an allocation whose first call failed for want of memory
     /// meets once before its own pass ([`gate_failed`](Self::gate_failed)).
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -1300,6 +1303,9 @@ struct State {
     /// place in the commit order its mark was noted at ([`Mark`]), in the order of those, for the
     /// block-maker thread to hand to the reaper ([`Pool::release`]).
     held: VecDeque<((Free, u64), Wait)>,
+    /// The block-maker has the last entry of [`held`](Self::held) out of the queue. Until it
+    /// restores the entry or hands it on, a later release must still queue behind it.
+    handing_off_release: bool,
     /// Per class, the block-maker thread could not make the last allocation it tried. It tries
     /// again after the class's next take or give-back.
     failed: [bool; 2],
@@ -1468,6 +1474,14 @@ pub(crate) unsafe fn free(device: &ash::Device, memory: vk::DeviceMemory) {
     });
 }
 
+/// Reserved under the pool lock, immediately before a foreground make.
+struct Make {
+    block: BlockId,
+    allocation: AllocationId,
+    freed_at: u64,
+    started: u64,
+}
+
 /// What a block is: a range of an allocation.
 #[derive(Clone, Copy)]
 struct Carve {
@@ -1523,6 +1537,7 @@ impl Pool {
                 owned: VecDeque::new(),
                 loose: VecDeque::new(),
                 held: VecDeque::new(),
+                handing_off_release: false,
                 failed: [false, false],
                 limited: [None, None],
                 freed_at: [0, 0],
@@ -1582,6 +1597,8 @@ impl Pool {
             frees: Mutex::new(Vec::new()),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             window: Mutex::new(None),
+            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+            miss: Mutex::new(None),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             failed: Mutex::new(None),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -1803,8 +1820,9 @@ impl Pool {
     /// The program let go of `object` (a texture's or a sampler state's index, views, image or
     /// sampler), which work committed before now may reach with no handle of it, through set 1:
     /// it goes once that work retired ([`Wait`]): an index on the block-maker thread, an object
-    /// on the reaper thread. Where none is in flight, it goes at once, an index on this thread,
-    /// so it is vacated before the program's release returns. Releases keep their order.
+    /// on the reaper thread. Where none is in flight, an index goes on this thread before the
+    /// release returns. An object follows any earlier releases, including an index the
+    /// block-maker has taken out of the queue to vacate.
     pub(crate) fn release(&self, core: &Core, object: Free) {
         self.release_marked(core, object, None);
     }
@@ -1833,7 +1851,8 @@ impl Pool {
             return crate::reaper::free(core, object);
         }
         let mut state = self.lock();
-        if now && state.held.is_empty() {
+        // A view must follow its index even if the last reader retired between their releases.
+        if now && state.held.is_empty() && !state.handing_off_release {
             drop(state);
             return core.reaper.give(Job::Free(object));
         }
@@ -2083,6 +2102,12 @@ impl Pool {
         *lock(&self.window) = Some(gate);
     }
 
+    /// A foreground take with no fit meets this gate once before reserving a make.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fn gate_miss(&self, gate: WindowGate) {
+        *lock(&self.miss) = Some(gate);
+    }
+
     /// For the device tests: meets the gate of [`gate_window`](Self::gate_window), where one is
     /// set, and takes it away.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -2191,11 +2216,11 @@ impl Pool {
     ) -> Result<Memory, Error> {
         let started = crate::host_time();
         let (len, align) = self.shape(len, max)?;
-        let id = match self.land(class, len, align, site, started)? {
+        let make = match self.land(class, len, align, site, started)? {
             Ok(memory) => return Ok(memory),
-            Err(id) => id,
+            Err(make) => make,
         };
-        let memory = self.own(core, class, len, align, id, site)?;
+        let memory = self.own(core, class, len, align, make, site)?;
         let mut state = self.lock();
         self.settle(&mut state, class);
         self.wake(&mut state);
@@ -2213,7 +2238,7 @@ impl Pool {
 
     /// The part of [`take`](Self::take) that needs no device: a block of `len` bytes at a multiple
     /// of `align`, shaped, landed in the first free range that fits; else, where none does, the
-    /// block's number, for the caller to make an allocation of its own.
+    /// block and allocation numbers, for the caller to make an allocation of its own.
     ///
     /// Err: [`Error::Quiesced`] once the pool is stopped.
     fn land(
@@ -2223,7 +2248,7 @@ impl Pool {
         align: u64,
         site: Site,
         started: u64,
-    ) -> Result<Result<Memory, BlockId>, Error> {
+    ) -> Result<Result<Memory, Make>, Error> {
         let index = class.index();
         let mut state = self.lock();
         let locked = crate::host_time();
@@ -2245,7 +2270,30 @@ impl Pool {
         let due = events >= self.due_events.load(Ordering::SeqCst);
         let quiet = self.quiet.swap(false, Ordering::SeqCst);
         let texture = matches!(site, Site::TextureBlock);
-        if let Some((carve, idle_since, long, ahead)) = state.fit(class, len, align, texture) {
+        let mut fit = state.fit(class, len, align, texture);
+        let mut make_started = started;
+        if fit.is_none() {
+            let wakes = state.wakes;
+            drop(state);
+            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+            meet(&self.miss);
+            make_started = crate::host_time();
+            // Reserve the allocation number under this second lock. A give-back that
+            // emptied an allocation woke the maker. A new unit can also have joined the
+            // pool without a wake. In either case a texture can use the returned memory.
+            state = self.lock();
+            if state.stop {
+                return Err(Error::Quiesced);
+            }
+            if texture
+                && !state.unmapped
+                && state.shares[index].idle >= len
+                && (len <= ALLOCATION_LEN || state.wakes != wakes)
+            {
+                fit = state.fit(class, len, align, texture);
+            }
+        }
+        if let Some((carve, idle_since, long, ahead)) = fit {
             if ahead {
                 self.counters.site_take_ahead(site, len);
             }
@@ -2272,7 +2320,12 @@ impl Pool {
                 false,
             )));
         }
-        Ok(Err(id))
+        Ok(Err(Make {
+            block: id,
+            allocation: allocation_number(&mut state),
+            freed_at: state.freed_at[index],
+            started: make_started,
+        }))
     }
 
     /// For the instruction budget's tests: a take of `len` bytes of `class` that lands in the
@@ -2323,7 +2376,7 @@ impl Pool {
         self.settle(&mut state, class);
     }
 
-    /// Makes block `id` of `len` bytes at a multiple of `align` at the start of an allocation of
+    /// Makes a block of `len` bytes at a multiple of `align` at the start of an allocation of
     /// its own, of [`ALLOCATION_LEN`] or `len` where that is longer, whose rest later takes share,
     /// counted at `site`; the consumer maps the allocation first.
     fn own(
@@ -2332,12 +2385,19 @@ impl Pool {
         class: MemoryClass,
         len: u64,
         align: u64,
-        id: BlockId,
+        make: Make,
         site: Site,
     ) -> Result<Memory, Error> {
-        let started = crate::host_time();
+        let started = make.started;
         let length = len.max(ALLOCATION_LEN);
-        let mut allocation = make_allocation(core, class, length, Some(site))?;
+        let mut allocation = make_allocation(
+            core,
+            class,
+            length,
+            Some(site),
+            make.allocation,
+            make.freed_at,
+        )?;
         let made = crate::host_time();
         allocation.made = (started, made.saturating_sub(started));
         let bytes = allocation.len;
@@ -2351,7 +2411,7 @@ impl Pool {
             return Err(Error::Limit(Limit::AllocationNotMapped { class, len }));
         }
         let base = allocation.free.take(len, align).unwrap_or(0);
-        let memory = allocation.carve(base).block(id, class, len);
+        let memory = allocation.carve(base).block(make.block, class, len);
         allocation.live = 1;
         allocation.placed = len;
         allocation.texture = matches!(site, Site::TextureBlock);
@@ -2473,12 +2533,11 @@ impl Pool {
     /// Sets the idle rule's gauges of each class: when the oldest idle allocation the rule weighs
     /// became idle, and its reserve's bytes ([`State::aging`]). The block-maker thread sets them at
     /// the start of each pass, which follows each change that moves them (an allocation gone idle,
-    /// or taken again, wakes it), and the device's making as it stocks the pool, so a take or a
-    /// give-back sorts no allocations.
+    /// or taken again, wakes it), and the device's making as it stocks the pool.
     fn age(&self, state: &State) {
         for class in MemoryClass::ALL {
             let (weighed, reserve) = state.aging(class, false);
-            let oldest = weighed.first().map_or(0, |&(since, _)| since.at);
+            let oldest = weighed.map_or(0, |(since, _)| since.at);
             let shared = class == MemoryClass::Shared;
             (self.counters).idle_since(shared, oldest);
             (self.counters).reserve_bytes(shared, reserve);
@@ -2497,7 +2556,7 @@ impl Pool {
         if let Some(retiring) = (allocations.iter()).find(|allocation| allocation.retiring) {
             return Rule::Free(retiring.memory, Cause::Spilled);
         }
-        let Some(&(since, memory)) = state.aging(class, pass == Pass::Quiet).0.first() else {
+        let Some((since, memory)) = state.aging(class, pass == Pass::Quiet).0 else {
             return Rule::Keep;
         };
         match pass {
@@ -2797,8 +2856,8 @@ impl State {
         Some((allocation.carve(base), idle_since, long, ahead))
     }
 
-    /// The class's idle allocations the idle rule weighs, as when each became idle and its memory,
-    /// the oldest first, and the bytes of its reserve. The last idle unit allocation, of
+    /// The oldest idle allocation the idle rule weighs, as when it became idle and its memory,
+    /// and the bytes of the class's reserve. The last idle unit allocation, of
     /// [`ALLOCATION_LEN`], in the order the allocations were made is the reserve, the class's
     /// wholly free unit ([`whole`](Self::whole)): while the device is in use the rule neither
     /// weighs nor frees it. Takes land in the first allocation with room, so the last is the one
@@ -2808,19 +2867,18 @@ impl State {
     /// the device's life. Where `quiet`, the device is quiet ([`QUIET_NANOS`]): a class that holds
     /// a block keeps its reserve, so the take that ends the quiet lands in memory made ahead, and
     /// a class that holds none has no reserve, and the rule weighs every idle allocation of it.
-    fn aging(&self, class: MemoryClass, quiet: bool) -> (Vec<(Stamp, vk::DeviceMemory)>, u64) {
+    fn aging(&self, class: MemoryClass, quiet: bool) -> (Option<(Stamp, vk::DeviceMemory)>, u64) {
         let index = class.index();
         let idle = (self.allocations[index].iter())
             .filter(|allocation| allocation.live == 0 && !allocation.retiring);
         let in_use = self.shares[index].in_use > 0;
         let reserve =
             (idle.clone().rfind(|allocation| allocation.unit())).filter(|_| !quiet || in_use);
-        let mut weighed: Vec<(Stamp, vk::DeviceMemory)> = idle
+        let oldest = idle
             .filter(|allocation| reserve.is_none_or(|reserve| reserve.memory != allocation.memory))
             .map(|allocation| (allocation.idle_since, allocation.memory))
-            .collect();
-        weighed.sort_unstable_by_key(|&(since, _)| (since.at, since.events));
-        (weighed, reserve.map_or(0, |reserve| reserve.len))
+            .min_by_key(|&(since, _)| (since.at, since.events));
+        (oldest, reserve.map_or(0, |reserve| reserve.len))
     }
 
     /// Whether an allocation of the pool holds a block: the device holds a block of the pool (a
@@ -2955,7 +3013,11 @@ pub(crate) fn buffer_alignment(device: &ash::Device) -> u64 {
 /// limit refused it ([`Limit::HostMemory`]).
 fn ahead(core: &Core, class: MemoryClass) -> Result<Allocation, Option<u64>> {
     let started = crate::host_time();
-    let mut allocation = match make_allocation(core, class, ALLOCATION_LEN, None) {
+    let (id, freed_at) = {
+        let mut state = core.pool.lock();
+        (allocation_number(&mut state), state.freed_at[class.index()])
+    };
+    let mut allocation = match make_allocation(core, class, ALLOCATION_LEN, None, id, freed_at) {
         Ok(allocation) => allocation,
         Err(Error::Limit(Limit::HostMemory { held, .. })) => return Err(Some(held)),
         Err(_) => return Err(None),
@@ -3099,7 +3161,7 @@ pub(crate) fn run(core: Arc<Core>) {
                 |state| &mut state.held,
                 HELD,
                 &mut held,
-                false,
+                |a, b| a.1 < b.1,
                 |_| true,
             );
             if let Some(((object, _), _)) = object {
@@ -3115,6 +3177,7 @@ pub(crate) fn run(core: Arc<Core>) {
                 }
                 core.counters.fall(Gauge::ReleasesWaiting);
                 state = pool.lock();
+                state.handing_off_release = false;
                 break 'given true;
             }
             let own;
@@ -3124,7 +3187,7 @@ pub(crate) fn run(core: Arc<Core>) {
                 |state| &mut state.owned,
                 OWNED,
                 &mut held,
-                true,
+                |_, _| false,
                 |(memory, _)| {
                     let done = bound(&core, memory);
                     binding = !done;
@@ -3299,14 +3362,15 @@ const HELD: usize = 0;
 const OWNED: usize = 1;
 
 /// The oldest entry of a queue of memory given back, taken out where its [`Wait`] is over and
-/// `ready` holds for it; where either does not, it stays first, and `held` is set. The pool's lock
-/// is dropped for both checks. The
-/// waits are in the order they were noted in, by their marks' commits for the releases
+/// `ready` holds for it. If an earlier release arrived while the pool's lock was dropped for
+/// the checks, restore the entry in order and let the next pass check the new head. Otherwise
+/// an entry still waiting stays first and sets `held`. Only releases can come before it
+/// (`earlier`): blocks join at the back. The waits rise by their marks' commits for releases
 /// ([`Mark`]), and a later one waits for no less, so no entry behind one that holds is over: the
 /// thread, taking one after another, hands on each that is in one round. Where the oldest still
 /// waits for a command buffer to be submitted ([`Wait::Commits`]), every entry of the queue waits
 /// behind it: their count goes to [`State::behind`] at `slot`, and 0 where the queue is empty or
-/// its oldest waits for no submission. Where the queue's entries are memory to free (`frees`), the
+/// its oldest waits for no submission. For the queue of memory to free ([`OWNED`]), the
 /// oldest is a free in flight from the hold of the pool's lock that took it out ([`Freeing`]),
 /// which the entry taken out carries; one that goes back ends it with no free.
 fn ripe<'a, T>(
@@ -3315,14 +3379,17 @@ fn ripe<'a, T>(
     queue: fn(&mut State) -> &mut VecDeque<(T, Wait)>,
     slot: usize,
     held: &mut bool,
-    frees: bool,
+    earlier: impl Fn(&T, &T) -> bool,
     ready: impl FnOnce(&T) -> bool,
 ) -> (MutexGuard<'a, State>, Option<(T, Option<Freeing<'a>>)>) {
     let Some((item, mut wait)) = queue(&mut state).pop_front() else {
         state.set_behind(&core.counters, slot, 0);
         return (state, None);
     };
-    let free = frees.then(|| state.free_begin(&core.pool.counters));
+    if slot == HELD {
+        state.handing_off_release = state.held.is_empty();
+    }
+    let free = (slot == OWNED).then(|| state.free_begin(&core.pool.counters));
     core.pool.awaiting.store(true, Ordering::SeqCst);
     drop(state);
     // The device tests' gate for the releases' queue, where they set one.
@@ -3332,6 +3399,18 @@ fn ripe<'a, T>(
     }
     let over = wait.over(core) && ready(&item);
     let mut state = core.pool.lock();
+    // A last image holder may have queued an older mark while the lock was dropped.
+    // Put the checked release after those marks but before all equal ones, keeping any
+    // progress it learned. The insertion advanced state.wakes, so the maker checks
+    // the new head before sleeping, even if the checked release was ready too.
+    let items = queue(&mut state);
+    let before = |(other, _): &(T, Wait)| earlier(other, &item);
+    if slot == HELD && items.front().is_some_and(before) {
+        let at = items.partition_point(before);
+        items.insert(at, (item, wait));
+        state.handing_off_release = false;
+        return (state, None);
+    }
     if over {
         return (
             state,
@@ -3341,6 +3420,9 @@ fn ripe<'a, T>(
     if let Some(id) = free {
         state.free_end(&core.pool.counters, id);
         core.pool.changed.notify_all();
+    }
+    if slot == HELD {
+        state.handing_off_release = false;
     }
     let unsubmitted = matches!(wait, Wait::Commits(_));
     queue(&mut state).push_front((item, wait));
@@ -3358,8 +3440,8 @@ enum Idle {
     /// It freed one thing: a preprocess region, a parameter ring block, an idle allocation or a
     /// staging region.
     Freed,
-    /// The allocation selected before its wait was checked is no longer the current rule.
-    /// Re-run the pass so inline pressure recovery can check the new selection before retrying.
+    /// The selection changed during the wait. The next pass checks its own candidate before
+    /// answering a request to free idle memory.
     Recheck,
     /// It freed nothing: the next is due at this wake, or nothing it weighs is idle (no part).
     Wake(Wake),
@@ -3373,9 +3455,9 @@ enum Idle {
 /// has had no span live for the quiet time, or at once for a call short of memory, and, once the
 /// device is quiet and holds no block of the pool, the first too. The pool's lock is dropped for
 /// each free, and to learn whether an allocation's wait is over (`Wait::over`): the allocation goes
-/// only where it is still in the idle time whose wait was checked, by its stamp, so one that a take
-/// landed in meanwhile and whose last block came back is weighed again in a later pass, by the wait
-/// that give-back noted, and the older wait is never written over it. In the block-maker thread's
+/// only where it is still in the idle time whose wait was checked, by its stamp, and the rule
+/// still selects it. A change of candidate starts a new pass with that candidate's wait, even
+/// where the previous wait has not finished. In the block-maker thread's
 /// pass ([`run`]), and in the pass of an allocation that failed for want of memory, on its own
 /// thread ([`free_idle_inline`]).
 fn idle_step<'a>(
@@ -3416,8 +3498,8 @@ fn idle_step<'a>(
     for class in MemoryClass::ALL {
         let due = match pool.rule(&state, class, pass) {
             Rule::Free(memory, _) => {
-                let Some((since, mut wait)) =
-                    (state.find(class, memory)).map(|a| (a.idle_since, a.wait))
+                let Some((id, since, mut wait)) =
+                    (state.find(class, memory)).map(|a| (a.id, a.idle_since, a.wait))
                 else {
                     continue;
                 };
@@ -3431,28 +3513,24 @@ fn idle_step<'a>(
                 // Its idle time is the one the wait was read in while its stamp is the same: a
                 // take counts one of the device's events under the lock, so the give-back that
                 // makes it idle again stamps a later idle time, with the wait it noted.
-                match state.find(class, memory) {
-                    // Idle since the wait was read, and the work it waits for completed.
-                    Some(allocation)
-                        if allocation.idle_since == since && allocation.live == 0 && over => {}
-                    // The same idle time, its work not complete, or a take that still holds a
-                    // block in it: the wait checked is this idle time's, moved on by the check.
-                    Some(allocation) if allocation.idle_since == since => {
-                        allocation.wait = wait;
-                        *held |= allocation.live == 0;
-                        continue;
-                    }
-                    // A take landed in it and its last block came back while the lock was
-                    // dropped: a later idle time, whose own wait stays and the next pass weighs.
-                    Some(_) | None => continue,
+                let Some(allocation) = state.find(class, memory) else {
+                    return (state, Idle::Recheck);
+                };
+                if allocation.id != id || allocation.idle_since != since || allocation.live != 0 {
+                    return (state, Idle::Recheck);
                 }
-                // Another take can change the reserve or bring idle long bytes below the bound
-                // while the lock is dropped. Free only what the same rule still selects now.
+                allocation.wait = wait;
+                // A take elsewhere can make this the reserve or bring the idle bytes below
+                // the bound. A returned spill takes priority even over an unfinished wait.
                 let Rule::Free(current, cause) = pool.rule(&state, class, pass) else {
                     return (state, Idle::Recheck);
                 };
                 if current != memory {
                     return (state, Idle::Recheck);
+                }
+                if !over {
+                    *held = true;
+                    continue;
                 }
                 gone = (state.take_out(class, memory)).map(|allocation| (allocation, cause));
                 pool.settle(&mut state, class);
@@ -3781,12 +3859,10 @@ fn make_allocation(
     class: MemoryClass,
     len: u64,
     site: Option<Site>,
+    id: AllocationId,
+    freed_at: u64,
 ) -> Result<Allocation, Error> {
     let device = &core.device;
-    let (id, freed_at) = {
-        let mut state = core.pool.lock();
-        (allocation_number(&mut state), state.freed_at[class.index()])
-    };
     let info = vk::BufferCreateInfo::default()
         .size(len)
         .usage(floor::BUFFER_USAGE)
@@ -4772,329 +4848,6 @@ pub(crate) fn free_all(core: &mut Core) {
     }
 }
 
-// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-mod retirement_recheck {
-    use super::*;
-    use crate::tests::command::on_device::{within, PATIENCE};
-    use crate::tests::devices_of_the_cfgs_kind;
-    use crate::{Device, DeviceOptions, Gauges};
-    use std::sync::{mpsc, Barrier};
-    use std::thread;
-
-    struct Unpark<'a>(&'a Barrier);
-
-    impl Drop for Unpark<'_> {
-        fn drop(&mut self) {
-            self.0.wait();
-        }
-    }
-
-    fn exercise(quiet: bool, changed: bool) {
-        let instance = crate::Instance::new(&[]).expect("an unvalidated test instance");
-        let devices = devices_of_the_cfgs_kind(&instance);
-        assert!(!devices.is_empty(), "no device of this cfg's kind");
-        for (name, physical) in &devices {
-            let park = Arc::new(Barrier::new(2));
-            let device = Device::new(
-                physical,
-                DeviceOptions {
-                    maker: MakerTest::Park(Arc::clone(&park)),
-                    ..DeviceOptions::default()
-                },
-            )
-            .expect("a device with its maker parked");
-            park.wait();
-            let unpark = Unpark(&park);
-            let core = device.core();
-            let pool = &core.pool;
-            let counters = device.counters();
-            let clock = pool.hold_idle_clock();
-            // Hold Shared live so a quiet pass weighs only the Private class.
-            let shared = pool
-                .take(
-                    core,
-                    MemoryClass::Shared,
-                    ALLOCATION_LEN,
-                    u64::MAX,
-                    Site::SharedTake,
-                )
-                .expect("a live Shared reserve");
-            let take = |len| {
-                pool.take(
-                    core,
-                    MemoryClass::Private,
-                    len,
-                    u64::MAX,
-                    Site::TextureBlock,
-                )
-                .expect("a whole Private texture block")
-            };
-            let len = if quiet { ALLOCATION_LEN } else { 24_248_320 };
-            let target = take(len);
-            let original = target.allocation;
-            pool.give_back(target);
-            // These are made while live, not one repeatedly reused allocation.
-            let others: Vec<_> = (0..if quiet { 1 } else { 8 })
-                .map(|_| take(2 * ALLOCATION_LEN))
-                .collect();
-            for memory in others {
-                pool.give_back(memory);
-            }
-            let resident = counters.gauges().private_allocation_bytes;
-            let pass = if quiet {
-                Pass::Quiet
-            } else {
-                Pass::At(pool.stamp())
-            };
-            assert!(matches!(
-                pool.rule(&pool.lock(), MemoryClass::Private, pass),
-                Rule::Free(memory, _) if memory == target.memory
-            ));
-            let (freed, live) = thread::scope(|scope| {
-                let (arrived, at_gate) = mpsc::channel();
-                let (go, gate) = mpsc::channel();
-                pool.gate_window((arrived, gate));
-                let step = scope.spawn(|| {
-                    let (state, step) = idle_step(core, pool.lock(), pass, &mut false);
-                    drop(state);
-                    matches!(step, Idle::Freed)
-                });
-                at_gate
-                    .recv_timeout(PATIENCE)
-                    .expect("the retirement wait window");
-                let live = changed.then(|| take(2 * ALLOCATION_LEN));
-                let state = pool.lock();
-                assert!(state.allocations[MemoryClass::Private.index()]
-                    .iter()
-                    .any(|allocation| allocation.id == original && allocation.live == 0));
-                assert_eq!(
-                    matches!(
-                        pool.rule(&state, MemoryClass::Private, pass),
-                        Rule::Free(_, _)
-                    ),
-                    !changed
-                );
-                if !quiet && changed {
-                    assert!(state.over_bound(MemoryClass::Private).is_none());
-                }
-                drop(state);
-                drop(go);
-                (step.join().expect("the retirement step"), live)
-            });
-            let idle_before = counters.gauges().private_idle_bytes;
-            let resident_after_step = counters.gauges().private_allocation_bytes;
-            let before = counters.metrics();
-            let again = take(len);
-            let after = counters.metrics();
-            let makes =
-                after.texture_block_allocations.count - before.texture_block_allocations.count;
-            let hits = after.takes_from_free_ranges - before.takes_from_free_ranges;
-            let same = again.allocation == original;
-            let after_resident = counters.gauges().private_allocation_bytes;
-            println!(
-                "retirement recheck: {name}: {len}: changed={changed} freed={freed} same={same} driver_calls={makes} \
-                 reuse_hits={hits} idle_before={idle_before} resident_before={resident} \
-                 resident_after_step={resident_after_step} \
-                 resident_after={after_resident}"
-            );
-            pool.give_back(again);
-            if let Some(live) = live {
-                pool.give_back(live);
-            }
-            pool.give_back(shared);
-            // The same pressure/quiet rules still drain the allocations once nobody holds them.
-            for _ in 0..32 {
-                let (state, step) = idle_step(core, pool.lock(), Pass::Quiet, &mut false);
-                drop(state);
-                if !matches!(step, Idle::Freed) {
-                    break;
-                }
-            }
-            assert_eq!(counters.gauges().private_allocation_bytes, 0);
-            pool.stop();
-            drop(clock);
-            drop(unpark);
-            drop(device);
-            within("all gauges zero after the retirement test", || {
-                counters.gauges() == Gauges::default()
-            });
-            assert_eq!(freed, !changed, "retirement must use the current rule");
-            assert_eq!(
-                same, changed,
-                "reuse must match the current retirement rule"
-            );
-            assert_eq!(
-                (makes, hits),
-                if changed { (0, 1) } else { (1, 0) },
-                "driver makes and reuse hits must remain distinct"
-            );
-            assert_eq!(
-                after_resident, resident,
-                "no additional allocation resident"
-            );
-        }
-    }
-
-    #[test]
-    fn an_over_bound_free_rechecks_the_idle_bytes_after_its_wait() {
-        exercise(false, true);
-    }
-
-    #[test]
-    fn a_quiet_free_rechecks_the_unit_reserve_after_its_wait() {
-        exercise(true, true);
-    }
-
-    #[test]
-    fn a_still_over_bound_allocation_is_freed_and_the_next_take_makes() {
-        exercise(false, false);
-    }
-
-    #[test]
-    fn a_still_quiet_unit_is_freed_and_the_next_take_makes() {
-        exercise(true, false);
-    }
-
-    fn changed_pressure_selection(pending: bool) {
-        const LONG: u64 = 24_248_320;
-        let instance = crate::Instance::new(&[]).expect("an unvalidated test instance");
-        let devices = devices_of_the_cfgs_kind(&instance);
-        assert!(!devices.is_empty(), "no device of this cfg's kind");
-        for (name, physical) in &devices {
-            let park = Arc::new(Barrier::new(2));
-            let device = Device::new(
-                physical,
-                DeviceOptions {
-                    maker: MakerTest::Park(Arc::clone(&park)),
-                    ..DeviceOptions::default()
-                },
-            )
-            .expect("a device with its maker parked");
-            park.wait();
-            let unpark = Unpark(&park);
-            let core = device.core();
-            let pool = &core.pool;
-            let counters = device.counters();
-            let target = pool
-                .take(
-                    core,
-                    MemoryClass::Private,
-                    LONG,
-                    u64::MAX,
-                    Site::TextureBlock,
-                )
-                .expect("the first long allocation");
-            let target_id = target.allocation;
-            let retiring = pool
-                .take(
-                    core,
-                    MemoryClass::Private,
-                    LONG,
-                    u64::MAX,
-                    Site::TextureBlock,
-                )
-                .expect("a second, live long allocation");
-            let retiring_id = retiring.allocation;
-            let retiring_memory = retiring.memory;
-            // Keep the second allocation live so the first one remains the selected idle
-            // candidate when the pressure pass begins.
-            pool.give_back(target);
-
-            let before = counters.metrics();
-            let (arrived, at_gate) = mpsc::channel();
-            let (go, gate) = mpsc::channel();
-            pool.gate_window((arrived, gate));
-            core.fail_private.store(1, Ordering::Relaxed);
-            let make = thread::scope(|scope| {
-                let take = scope.spawn(|| {
-                    pool.take(
-                        core,
-                        MemoryClass::Private,
-                        LONG + GRANULE,
-                        u64::MAX,
-                        Site::TextureBlock,
-                    )
-                });
-                at_gate
-                    .recv_timeout(PATIENCE)
-                    .expect("the failed allocation's short-pass wait window");
-                pool.give_back(retiring);
-                // Reproduce a newly returned spilled allocation taking priority without
-                // charging a real Private allocation to spilled/host gauges.
-                {
-                    let mut state = pool.lock();
-                    let allocation = state
-                        .find(MemoryClass::Private, retiring_memory)
-                        .expect("the second allocation");
-                    allocation.retiring = true;
-                    if pending {
-                        // An unfinished wait of the new candidate, unrelated to A's checked wait.
-                        allocation.wait = Wait::Progress(u64::MAX);
-                    }
-                }
-                assert!(matches!(
-                    pool.rule(&pool.lock(), MemoryClass::Private, Pass::Short),
-                    Rule::Free(memory, Cause::Spilled) if memory == retiring_memory
-                ));
-                drop(go);
-                take.join().expect("the pressure take")
-            });
-            let after = counters.metrics();
-            let retries = after.allocation_retries - before.allocation_retries;
-            let made = after.allocation_retries_made - before.allocation_retries_made;
-            let local = make.as_ref().is_ok_and(|block| block.device_local);
-            let target_held = pool
-                .allocations(MemoryClass::Private)
-                .iter()
-                .any(|(id, ..)| *id == target_id);
-            let retiring_held = pool
-                .allocations(MemoryClass::Private)
-                .iter()
-                .any(|(id, ..)| *id == retiring_id);
-            let pending_held = pool
-                .lock()
-                .find(MemoryClass::Private, retiring_memory)
-                .is_some_and(|allocation| matches!(allocation.wait, Wait::Progress(u64::MAX)));
-            println!(
-                "retirement recheck: short changed selection: pending={pending} retries={retries} retry_made={made} \
-                 device_local={local} target_held={target_held} retiring_held={retiring_held} pending_held={pending_held}"
-            );
-            if let Ok(block) = make {
-                pool.give_back(block);
-            }
-            pool.stop();
-            drop(unpark);
-            drop(device);
-            within("all gauges zero after pressure recovery", || {
-                counters.gauges() == Gauges::default()
-            });
-            assert_eq!((retries, made), if pending { (0, 0) } else { (1, 1) });
-            assert_eq!(
-                target_held, pending,
-                "{name}: the original candidate's lifetime"
-            );
-            assert_eq!(
-                retiring_held, pending,
-                "{name}: the newly selected candidate's lifetime"
-            );
-            assert_eq!(
-                pending_held, pending,
-                "{name}: the new candidate keeps its own wait"
-            );
-            if !pending {
-                assert!(local, "{name}: the original Private type retried");
-            }
-        }
-    }
-
-    #[test]
-    fn a_new_retiring_candidate_is_rechecked_before_the_pressure_retry() {
-        changed_pressure_selection(false);
-    }
-
-    #[test]
-    fn a_new_retiring_candidate_keeps_its_own_unfinished_wait() {
-        changed_pressure_selection(true);
-    }
-}
+#[path = "tests/retirement.rs"]
+mod retirement_tests;

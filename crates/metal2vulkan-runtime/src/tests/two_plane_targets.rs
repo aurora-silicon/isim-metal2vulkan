@@ -408,7 +408,7 @@ mod on_device {
 
     /// No texture or view of `RGB10A8_2P_XR10_sRGB` (551) or `BGRA10_XR_sRGB` (553) is made, so
     /// no texture's word names either: each is held raw, which the runtime makes no texture of,
-    /// and the translator's extended-range test reads the formats from 550 to 554 as one range
+    /// and the translator's extended-range test reads the formats from 550 to 555 as one range
     /// (`lower::texture::extended_unorm`), which those two lie inside. Nor is a view of either
     /// made of the format it is the `_sRGB` twin of.
     #[test]
@@ -1162,7 +1162,6 @@ mod on_device {
         d.fragment = Some(function(&blend, "exf_fetch_blend"));
         d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(TWO));
         each_device(Label::TwoPlaneSurfaceFetch, |name, _, device| {
-            let state = state(name, &device, &d);
             let _textures = (device.grant_indices(IndexClass::Texture, 1, 2))
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
             let queue = device.new_command_queue(1).expect("a queue");
@@ -1170,13 +1169,26 @@ mod on_device {
                 let (buffer, surfaced, at, rows) =
                     surface_texture(name, &device, TextureUsage::RENDER_TARGET, form);
                 let alpha = surfaced.object().alpha_plane().expect("its alpha plane");
+                // Exercise alpha at both binding 1 and the last input binding, 3.
+                let mut descriptor = d.clone();
+                let mut extra = Vec::new();
+                if form.1 {
+                    for pf in [PixelFormat::RGBA16Float, PixelFormat::R32Float] {
+                        descriptor.color_attachments[1 + extra.len()] =
+                            Some(ColorAttachmentDescriptor::new(pf));
+                        extra.push(texture(&device, pf, TextureUsage::RENDER_TARGET));
+                    }
+                }
+                let state = state(name, &device, &descriptor);
                 let inputs = device.core().render_pass_inputs
                     && surfaced.takes_input()
-                    && alpha.takes_input();
+                    && alpha.takes_input()
+                    && extra.iter().all(|t| t.takes_input());
+                let mut colors = vec![Some(&surfaced)];
+                colors.extend(extra.iter().map(Some));
                 let command_buffer = queue.command_buffer().expect("a command buffer");
-                let mut encoder = (command_buffer
-                    .render_command_encoder(&pass(&[Some(&surfaced)], None)))
-                .unwrap_or_else(|e| panic!("{name}: {e}"));
+                let mut encoder = (command_buffer.render_command_encoder(&pass(&colors, None)))
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
                 (encoder.set_render_pipeline_state(&state))
                     .unwrap_or_else(|e| panic!("{name}: {e}"));
                 let drew = encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0);
@@ -1222,7 +1234,7 @@ mod on_device {
                 println!("two_plane_surface_fetch: {name}: {form:?}: own inputs {inputs}, both planes checked");
                 drop((command_buffer, surfaced, buffer));
             }
-            drop((state, queue));
+            drop(queue);
         });
     }
 

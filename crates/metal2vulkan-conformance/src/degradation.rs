@@ -186,6 +186,8 @@ pub enum Degradation {
     UndefinedFetchInHelpers,
     /// [`PrecisionNote::GpuDefinedTiledLevels`].
     GpuDefinedTiledLevels,
+    /// [`PrecisionNote::ExtendedRangeDocumentedPadding`].
+    ExtendedRangeDocumentedPadding,
 }
 
 impl Degradation {
@@ -278,6 +280,7 @@ impl Degradation {
         Degradation::ExtendedRangeFetch,
         Degradation::UndefinedFetchInHelpers,
         Degradation::GpuDefinedTiledLevels,
+        Degradation::ExtendedRangeDocumentedPadding,
     ];
 
     /// The kind's code, `metal2vulkan-degrade-<kind>`: its precision note's, which the translator
@@ -378,6 +381,9 @@ impl Degradation {
             Degradation::ExtendedRangeFetch => PrecisionNote::ExtendedRangeFetch,
             Degradation::UndefinedFetchInHelpers => PrecisionNote::UndefinedFetchInHelpers,
             Degradation::GpuDefinedTiledLevels => PrecisionNote::GpuDefinedTiledLevels,
+            Degradation::ExtendedRangeDocumentedPadding => {
+                PrecisionNote::ExtendedRangeDocumentedPadding
+            }
         }
     }
 
@@ -473,6 +479,9 @@ impl Degradation {
             PrecisionNote::ExtendedRangeFetch => Degradation::ExtendedRangeFetch,
             PrecisionNote::UndefinedFetchInHelpers => Degradation::UndefinedFetchInHelpers,
             PrecisionNote::GpuDefinedTiledLevels => Degradation::GpuDefinedTiledLevels,
+            PrecisionNote::ExtendedRangeDocumentedPadding => {
+                Degradation::ExtendedRangeDocumentedPadding
+            }
         }
     }
 }
