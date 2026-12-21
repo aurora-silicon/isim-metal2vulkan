@@ -2562,10 +2562,10 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
   or read to Metal's values where the texture's word names them. A fragment function
   writes the codes and a pass clears to them. For linear XR a pass can resolve the codes, and a
   blend whose source the function can correct is Vulkan's blend of the codes (docs/API.md).
-  For `BGR10_XR_sRGB` the shader applies the signed sRGB transfer to the colour channels.
-  It blends in linear light and fetches the destination only when needed. The runtime
-  refuses resolves (`RenderPassKind::Resolve`) because averaging the stored codes
-  would mix nonlinear values.
+  No texture or view of `BGR10_XR_sRGB` is made (Known gaps of textures); the translator's
+  pipelines encode its attachments' colour channels by the signed sRGB transfer and blend them
+  in linear light, and the runtime refuses resolves (`RenderPassKind::Resolve`) of it because
+  averaging the stored codes would mix nonlinear values.
   `RGB10A8_2P_XR10` uses `A2R10G10B10_UNORM_PACK32` with the two top bits zero, beside an
   `R8_UNORM` alpha plane of its own, made for a 2D texture that shaders read or a pass renders, in
   memory of the runtime's own (over a surface's two planes, a texture of its own, below) or, in a
@@ -3212,28 +3212,35 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
   encoder and in its first (probe `memoryless_load_heap.m`). A command buffer that uses one as
   Metal fails it for (Textures above) runs the rest of its work: Metal documents nothing of what a
   failed command buffer ran.
-- Each `float` or `half` sample, gather and read of a sampled colour image selects the XR
-  channels from its texture word (docs/API.md). A shared routine applies the signed transfer
-  only for `BGR10_XR_sRGB`. It decodes the result of the UNORM filter. This can differ from
-  filtering the decoded values in linear light (`PrecisionNote::SrgbTexelDecode`).
-  In a comparison of the linear mapping alone with branching on the texture word in one
+- Every `float` or `half` sample, gather and read of a sampled colour image maps its lanes as
+  `BGR10_XR` and `BGRA10_XR` codes and selects the mapped lanes where its texture's word names one
+  of them (docs/API.md), with no branch: on a texture of any other format the read pays the map's
+  arithmetic and the select, and a read the device's robustness bounds pays its in-range test.
+  In the compute harness's GPU time, against the form that branched on the word, alternated in one
   run (medians of 4 rounds' p50s), `sampling`, `constexpr_sampling` and `texture_read` took +0.3%,
   +2.7% and +0.8% on an RX 7900 XTX (RADV, Mesa 26.2.6, Linux), +0.5%, +1.3% and -0.2% on an
   Iris Xe (ANV, Mesa 26.2.6, Linux), and +0.1%, +0.8% and 0.0% on an RTX 3090 (NVIDIA 620.70.06,
   Linux).
-  These figures exclude the sRGB routine and predate keeping `w - 384` uncontracted, which costs
+  These were measured before a sample's difference `w - 384` was kept uncontracted, which costs
   a device that would fuse it into the product before it one operation a sample.
 - A function with many `float` samples pays that map at each: one guest fragment function of 318
   of them is first created, with every driver cache off, in 23 s on KosmicKrisp (Mesa 26.3.1, an
   Apple M3 Max, macOS 27.0.1; two runs) and 9.2 s on ANV (Mesa 26.2.6, an Iris Xe, Linux), where
   the same function without the map took 14 to 18 s and 4.0 s. Both are past
   the 5 s creation ceiling the corpus tools check, as the function was without the map.
-- A sample of either `BGR10_XR` format or `BGRA10_XR` past its edge through a sampler's
+- A sample of a `BGR10_XR` or `BGRA10_XR` texture past its edge through a sampler's
   `ClampToBorderColor` or `ClampToZero` reads the device's border colour as a code (opaque white
-  as `1.2529`, `BGRA10_XR`'s `1.2549`, black as `-0.7529`, before any sRGB transfer) where Metal reads 0 or 1, and a linear
+  as `1.2529`, `BGRA10_XR`'s `1.2549`; black as `-0.7529`) where Metal reads 0 or 1, and a linear
   sample across the edge blends toward it. A sample of a `BGRA10_XR` texel whose fields'
   low 6 bits, which Metal neither reads nor writes, hold ones (bytes a CPU copy or a blit wrote)
   filters them in, within `63/64` of a code step (`1 / 510`) of Metal's.
+- No texture or view of `BGR10_XR_sRGB` is made, on every device (`Gap::TextureFormat`, cause
+  `Conversion`), and so no drawable of it. No sample, gather or read of a sampled image decodes
+  its codes: an identity function's word test names no `_sRGB` format, so no sample site pays
+  an sRGB transfer. Its attachments' clears,
+  stores, reads and blends, which the pipeline knows when it is made, are the translator's
+  (docs/API.md); a texture of it waits for a form of its samples that costs other formats
+  nothing.
 - A `BGR10_XR_sRGB` shader blend decodes any required destination, blends in `float`
   and stores the encoded result at each draw. Metal keeps `half` values through the pass
   (`PrecisionNote::ExtendedRangeBlend`). The destination uses the colour input path,
@@ -6134,8 +6141,9 @@ cache is answered compile-required on both.
   compile time: on NVIDIA's driver one fragment function's 255 branches took 193 s to create on an
   RTX 3090, against 80 ms with the operand. Intel's Windows driver for the UHD 630 (101.2145)
   does not list `VK_KHR_maintenance8`, so it takes the branch; its compile time there is not
-  measured. A nearest sample through a constexpr pixel sampler has no branch on any device: the
-  offset moves the coordinate by whole texels. Test: `tests::filter_nest`.
+  measured. For a nearest sample through a constexpr pixel sampler with no mip filtering or
+  anisotropy, the shader moves the texel by the offset on every device. It uses the clamped
+  texel in a fetch or samples at the moved texel's centre. Test: `tests::filter_nest`.
 - A narrow integer's high bits (an 8- or 16-bit value held in a 32-bit word) are cleared by
   `OpBitwiseAnd` by the width's mask on every device. NVIDIA's driver 615.71.09 on Ampere GA10x
   dropped that mask after a signed clamp to exactly the narrow range, so such a kernel answered the
@@ -6626,9 +6634,12 @@ cache is answered compile-required on both.
     `minVertexInputBindingStrideAlignment` and a field ending past a static stride without
     `vertexAttributeAccessBeyondStride`;
   - a fixed-function fetch at a displacement of 2^32 bytes or more can wrap back into a small
-    buffer. In `vertex-fetch-past-4gib-small-buffer` the vertex and instance fetches at strides 4
-    and 12 on llvmpipe and Adreno 840 read words of the binding where Metal reads zero. The
-    shader fetch at stride 6 checks the displacement before reading;
+    buffer: Vulkan computes the displacement from 32-bit values (`vertexIndex * stride`). Metal
+    documents no value for a vertex fetch past its buffer, so what such a fetch reads is the
+    device's (rule 1). In `vertex-fetch-past-4gib-small-buffer` the vertex and instance fetches
+    at strides 4 and 12 on llvmpipe and Adreno 840 read words of the binding where an M3 Max reads
+    zero, and the case does not compare them. The shader fetch at stride 6 checks the
+    displacement before reading;
   - a layout of `MTLBufferLayoutStrideDynamic` takes the stride its slot's last bind set:
     `set_vertex_buffer_with_attribute_stride` (`setVertexBuffer:offset:attributeStride:atIndex:`;
     the range call is a loop of it), `set_vertex_buffer_offset_with_attribute_stride` and
@@ -7485,13 +7496,14 @@ cache is answered compile-required on both.
   command buffer frees as it retires (`Gauges::framebuffers`): a framebuffer that names no view
   (imageless) states each attachment image's format list, which a drawable's swapchain may make
   its images without.
-  A single-sample `R32Float` target with no native blend can use its own input for a
-  `float` output adding the source red to the destination red (both factors `One`, operation
-  `Add`, red enabled). The target must be one of the first four colours and the device must
-  order input reads within a draw (`floor::Capabilities::raster_order`). The fragment shader adds
-  in 32-bit float and the Vulkan pipeline writes the result without blending. This content
-  has only the own inputs form. A draw in a pass without inputs gets `DrawKind::FetchedAttachment`.
-  A copy between draws could lose contributions from earlier fragments of the same draw.
+  A `R32Float`, `RG32Float`, or `RGBA32Float` target with no native blend can evaluate supported
+  blend equations in the fragment shader over its own ordered input attachment
+  (`floor::Capabilities::raster_order`, without the feedback loop) or coherent tile image
+  (`Core::tile_image_color_read`, with the feedback loop). The target must be one of the first
+  four colours, the fragment shader blends in 32-bit float, and the Vulkan pipeline writes the
+  result without fixed-function blending. Without the feedback loop this content has only the
+  own inputs form, and a draw in a pass without inputs gets `DrawKind::FetchedAttachment`. A copy
+  between draws could lose contributions from earlier fragments of the same draw.
 - In place, on a device without the feedback loop: a draw reads a colour attachment at the
   fragment's own pixel through the subpass's input attachment of that colour, with nothing
   copied, where the pass is of the own inputs form (above), the colour is below 4, and the read
@@ -8236,6 +8248,10 @@ cache is answered compile-required on both.
   and 4,200.8 µs at 3648 × 2038, against 644.2 µs and 2,341.2 µs for the same pass reading
   another texture. At 3648 × 2038 a pass that reads its target after a barrier takes 4,836.4 µs,
   and one that loads its target and reads it at its first draw 3,849.6 µs.
+- With the shader's blend on a multisampled 32-bit float target (Render encoders), the fragment
+  function runs once per sample, so a function that writes device memory or uses atomics repeats
+  those writes; Metal runs it once per pixel. The shader's blend of a `half` output into such a
+  target is unaudited against Metal.
 
 ## Indirect command buffers
 

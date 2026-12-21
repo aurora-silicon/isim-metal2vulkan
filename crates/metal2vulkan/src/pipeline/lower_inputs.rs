@@ -279,14 +279,16 @@ pub struct LoweringInputs {
     pub amplification_draws: Option<AmplificationDraws>,
     /// How each color attachment the fragment function writes takes each channel of its float
     /// output (red, green, blue, alpha; `None` for a channel the format lacks), where the
-    /// attachment's format converts it (a normalized, sRGB or small float format), as far as that
-    /// changes the function's words: a half-float channel's rule under
+    /// attachment's format converts it (a normalized, sRGB or small float format) or blends it in
+    /// the shader, as far as that changes the function's words: a half-float channel's rule under
     /// `TextureWriteRoundingMode::NearestEven` ([`ChannelWrite::FloatNearestEven`]), which the
-    /// function rounds itself, and [`ChannelWrite::Device`] for every other channel, which the
-    /// device's conversion stores as the function writes it. So pipelines that differ only in
-    /// those other rules compile one fragment function once: a sweep of blend states over it, and
-    /// formats whose writes lower to the same words (`BGRA8Unorm` and `RGBA16Float` at Metal's
-    /// default rounding). The notes of each pipeline's own conversions
+    /// function rounds itself, a 32-bit float shader-blended channel
+    /// ([`ChannelWrite::FloatBlend`]), which reads the destination through its ordered input
+    /// attachment and computes the blend in the fragment shader, and [`ChannelWrite::Device`] for
+    /// every other channel, which the device's conversion stores as the function writes it. So
+    /// pipelines that differ only in those other rules compile one fragment function once: a sweep
+    /// of blend states over it, and formats whose writes lower to the same words (`BGRA8Unorm` and
+    /// `RGBA16Float` at Metal's default rounding). The notes of each pipeline's own conversions
     /// (`PrecisionNote::DeviceColorConversion`, `PrecisionNote::BlendedWriteRounding`,
     /// `PrecisionNote::DeviceNanEncoding`) are its linked fragment stage's, which link derives from
     /// Metal's rules for its attachments, not the function's.
@@ -1112,9 +1114,13 @@ pub enum ChannelWrite {
     /// Blend a 32-bit float channel in the fragment shader over an ordered in-place read where
     /// the format lacks `COLOR_ATTACHMENT_BLEND`.
     FloatBlend {
+        /// Source blend factor for this channel.
         source: metal::BlendFactor,
+        /// Destination blend factor for this channel.
         destination: metal::BlendFactor,
+        /// Blend operation for this channel.
         operation: metal::BlendOperation,
+        /// Whether the target format stores an alpha channel (`RGBA32Float`).
         has_alpha: bool,
     },
     /// A unorm channel of `bits` bits of a packed 16-bit format (`B5G6R5Unorm`, `A1BGR5Unorm`,

@@ -405,9 +405,12 @@ pub(crate) struct Draws {
     /// `RGB10A8_2P_XR10` attachment whose plane the pass renders in the feedback layout
     /// (`crate::render_encoder`).
     pub(crate) planes_fetched: Vec<u32>,
-    /// Bit i for each colour i of `fetched` the fragment function can read through its input
-    /// attachment (`StageInterface::in_place_colors`). A draw reads such a colour in place
-    /// where the pass renders it as its own input (`crate::render_pass::own_input`).
+    /// Bit i for each colour i the fragment function can read through its input attachment
+    /// where the word a draw pushes for it says so (`StageInterface::in_place_colors`): the
+    /// colours of `fetched` it can read so, and its 32-bit float shader-blended colours, which may
+    /// be outside `fetched`. A draw reads such a colour in place where the pass renders it as its
+    /// own input (`crate::render_pass::own_input`) or, a shader-blended one, through its coherent
+    /// tile image ([`Draws::in_place_color_indices`] lists them).
     pub(crate) in_place_colors: u8,
     /// The slots of `own_pixel` whose texel reads read the input attachment of the colour their
     /// resource ID's word names where it says so (`StageInterface::in_place_textures`), sorted: on
@@ -519,6 +522,14 @@ pub(crate) struct Draws {
     /// What the content's functions read that a draw drawn one primitive at a time would change
     /// (`crate::render_encoder`'s split).
     pub(crate) split_reads: SplitReads,
+}
+
+impl Draws {
+    /// The colours of [`in_place_colors`](Self::in_place_colors), ascending.
+    pub(crate) fn in_place_color_indices(&self) -> impl Iterator<Item = u32> {
+        let bits = self.in_place_colors;
+        (0..u8::BITS).filter(move |&color| bits & 1 << color != 0)
+    }
 }
 
 /// What a content's functions read that drawing a draw one primitive at a time, each primitive
@@ -3344,8 +3355,9 @@ impl RenderCompiled {
     /// content for the pass fetches through elements holding 2D array views
     /// ([`RenderPipelineState::for_pass`]). 0 for a content that fetches none.
     pub(crate) fn arrayed_fetches(&self, pass: &Pass) -> u8 {
-        (self.draws.fetched.iter())
-            .filter(|&&color| {
+        (self.draws.fetched.iter().copied())
+            .chain(self.draws.in_place_color_indices())
+            .filter(|&color| {
                 (pass.colors.get(color as usize))
                     .and_then(Option::as_ref)
                     .is_some_and(|target| {
@@ -3356,7 +3368,7 @@ impl RenderCompiled {
                         )
                     })
             })
-            .fold(0, |bits, &color| bits | 1 << color)
+            .fold(0, |bits, color| bits | 1 << color)
     }
 
     /// The words twin's `VkPipeline` of `class` under `raster`, counted live and made

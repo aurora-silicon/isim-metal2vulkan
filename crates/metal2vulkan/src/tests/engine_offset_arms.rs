@@ -11,9 +11,9 @@
 //! own position and samples with them in every arm (`PrecisionNote::GradFromBias`): the switch
 //! holds no implicit level. Past `OFFSET_ARMS_PER_FUNCTION` arms in one function the access is
 //! refused as without the arms. A constexpr pixel sampler's nearest sample takes neither the operand
-//! nor the arms on any profile: the offset moves its texel's centre. A filter loop nest whose counters the constants decide, and that
-//! runs at most 25 times, is unrolled before lowering, so its offsets are constants on every
-//! profile; one past that, or whose runs are not decided, keeps its arms.
+//! nor the arms on any profile. The offset moves its texel's centre. A filter loop nest whose
+//! counters the constants decide, and that runs at most 25 times, is unrolled before lowering, so
+//! its offsets are constants on every profile. A larger or undecided nest keeps its arms.
 //!
 //! The interpreter does not model sampling, so these are shape tests on the emitted SPIR-V, every
 //! module validated by `spirv-val` under its profile. `llvm-as` assembles the kernels; without it

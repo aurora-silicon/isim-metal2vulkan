@@ -539,13 +539,18 @@ pub fn graphics_state(
                                 && color_writes::takes_metal_rule(
                                     color,
                                     &r.color_attachments,
-                                    (r.alpha_to_coverage, r.alpha_to_one, r.texture_write_rounding_mode),
+                                    (
+                                        r.alpha_to_coverage,
+                                        r.alpha_to_one,
+                                        r.texture_write_rounding_mode,
+                                    ),
                                     p,
                                 ))
                     });
                     let keeps_zero =
                         fs.is_some_and(|f| color_writes::keeps_zero(&f.io, index as u32, a));
-                    let float_blend = written.contains(&(index as u32))
+                    let written_here = written.contains(&(index as u32));
+                    let float_blend = written_here
                         && color_writes::float_blends(
                             index as u32,
                             &r.color_attachments,
@@ -555,6 +560,17 @@ pub fn graphics_state(
                         && fs.is_some_and(|f| {
                             use crate::device::requirements::VkFeature as VF;
                             let color = index as u32;
+                            if !f
+                                .io
+                                .color_writes
+                                .get(&color)
+                                .is_some_and(|rs| rs.iter().flatten().any(|r| r.is_float_blend()))
+                            {
+                                // Compiled without this attachment's shader blend: let
+                                // `color_writes::check` return `NeedsInput(ColorWrites)` after
+                                // descriptor checks instead of misreporting an unsupported format.
+                                return true;
+                            }
                             let has_input = f.descriptors.iter().any(|desc| {
                                 desc.slot.kind
                                     == crate::pipeline::sym::ResourceKind::InputAttachment(color)
@@ -566,12 +582,7 @@ pub fn graphics_state(
                             } else {
                                 feats.contains(&VF::ShaderTileImageColorReadAccess)
                             };
-                            f.in_place_colors.contains(&color)
-                                && ordered
-                                && f.io
-                                    .color_writes
-                                    .get(&color)
-                                    .is_some_and(|rs| rs.iter().flatten().any(|r| r.is_float_blend()))
+                            f.in_place_colors.contains(&color) && ordered
                         });
                     let replaced =
                         float_blend || (stored && color_writes::replaces(a) && !keeps_zero);
@@ -581,7 +592,6 @@ pub fn graphics_state(
                     // takes none, nor the blend usage its raw unsigned format lacks (a padded
                     // one's too; a bfloat one's blend is refused above).
                     let extended = ExtendedRange::of(a.pixel_format);
-                    let written_here = written.contains(&(index as u32));
                     let unwritten_extended = !written_here && extended.is_some();
                     // An attachment held with its channels rotated takes the function's rotated
                     // output, the descriptor's mask rotated, and the blend `rotated_blend`
@@ -659,7 +669,8 @@ pub fn graphics_state(
                                 });
                             if (base.emulation == FormatEmulation::AlphaInRed) == alpha_red
                                 && (write_mask & format_components).is_empty()
-                                && !p.supports_format(base.format, FormatUsage::ColorAttachmentBlend)
+                                && !p
+                                    .supports_format(base.format, FormatUsage::ColorAttachmentBlend)
                             {
                                 write_mask &= format_components;
                                 blended = false;

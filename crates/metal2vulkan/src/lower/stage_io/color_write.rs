@@ -15,9 +15,10 @@
 //! channel with a rule is Metal's pipeline error, which link refuses (`ColorAttachment`): nothing
 //! converts it.
 //!
-//! The map names only what changes these words (`color_writes::words`): every channel the
-//! function does not round is `ChannelWrite::Device`. So one module serves every format whose
-//! writes lower alike. What a pipeline's own attachment makes of each output is the pipeline's,
+//! The map names only what changes these words (`color_writes::words`): every channel that
+//! neither rounds in the shader nor runs a 32-bit float shader blend (`ChannelWrite::FloatBlend`)
+//! is `ChannelWrite::Device`. So one module serves every format whose writes lower alike. What a
+//! pipeline's own attachment makes of each output is the pipeline's,
 //! and link notes it (`color_writes::conversion_notes`): the device's conversion
 //! (`PrecisionNote::DeviceColorConversion`), the device's rounding of a blend Metal rounds to
 //! nearest even (`PrecisionNote::BlendedWriteRounding`), and the NaN a half-float channel stores
@@ -127,8 +128,8 @@ pub(crate) fn plan(
 }
 
 /// Output `x` (form `f`) to color attachment `color`, each lane the plan rounds rounded to nearest
-/// even (`color_writes::HALF_NEAREST`), or add the red output to its ordered
-/// R32Float input. Other lanes keep the function's result.
+/// even (`color_writes::HALF_NEAREST`), or blended in 32-bit float over its ordered in-place
+/// input. Other lanes keep the function's result.
 pub(crate) fn round(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
@@ -210,7 +211,6 @@ fn emit_float_blend(
         }
         let k = match fac {
             F::Zero => zero,
-            F::One => one,
             F::SourceColor => s_i,
             F::OneMinusSourceColor => sub1(fb, s_i)?,
             F::SourceAlpha => src_a,
