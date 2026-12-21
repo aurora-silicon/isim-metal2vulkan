@@ -24,11 +24,13 @@ pub const INSTANCE_EXTENSIONS: &[&CStr] = &[ash::khr::surface::NAME];
 /// them: the listing of portability devices, which the floor then checks as it checks any device.
 pub const OPTIONAL_INSTANCE_EXTENSIONS: &[&CStr] = &[ash::khr::portability_enumeration::NAME];
 
-/// The device extensions the runtime requires and device creation enables: null descriptors and
-/// image reads out of range answered by the device. Presenting (`VK_KHR_swapchain`) is one of
-/// [`OPTIONAL_EXTENSIONS`]: the runtime renders and reads its frames without presenting, and a
-/// consumer that presents asks [`Device::extensions`](crate::Device::extensions) for it.
-pub const DEVICE_EXTENSIONS: &[&CStr] = &[ash::ext::robustness2::NAME];
+/// The device extensions the runtime requires and device creation enables: none. Presenting
+/// (`VK_KHR_swapchain`) and null descriptors with image reads out of range answered by the device
+/// (`VK_EXT_robustness2`) are among [`OPTIONAL_EXTENSIONS`]: the runtime renders and reads its
+/// frames without presenting, and a consumer that presents asks
+/// [`Device::extensions`](crate::Device::extensions) for it; a device without robustness2's null
+/// descriptors (ARM's Mali-G720, iDroid) binds the runtime's own stand-ins.
+pub const DEVICE_EXTENSIONS: &[&CStr] = &[];
 
 /// The line rasterization extension, which device creation enables where the device lists it and
 /// reports `BRESENHAM_LINES`: a line is then drawn by Bresenham's rule, Metal's
@@ -88,6 +90,7 @@ pub const OPTIONAL_EXTENSIONS: &[&CStr] = &[
     // Presenting, for a consumer that presents on the runtime's device; Mesa's Dozen built
     // without a window system (WSL 2) lists none.
     ash::khr::swapchain::NAME,
+    ash::ext::robustness2::NAME,
     ash::khr::shader_maximal_reconvergence::NAME,
     ash::khr::shader_subgroup_uniform_control_flow::NAME,
     ash::khr::shader_quad_control::NAME,
@@ -98,6 +101,7 @@ pub const OPTIONAL_EXTENSIONS: &[&CStr] = &[
     ash::ext::vertex_attribute_divisor::NAME,
     ash::ext::external_memory_host::NAME,
     ash::khr::external_memory_fd::NAME,
+    ash::khr::external_fence_fd::NAME,
     ash::ext::external_memory_dma_buf::NAME,
     ash::khr::external_memory_win32::NAME,
     ash::ext::queue_family_foreign::NAME,
@@ -446,6 +450,9 @@ pub(crate) const LEVEL_ELEMENTS: u32 = 65_536;
 /// 32,768 texels a side, past any texture Metal makes (16,384, 15 levels); so 4,096 runs.
 pub(crate) const LEVEL_RUN: u32 = 16;
 
+/// Optional tail elements past `2 * TEXTURES` in set 1 for unswizzled `[[color(n)]]` fetches.
+pub(crate) const FETCH_ELEMENTS: u32 = 4096;
+
 /// The indices of each sampler array a resource ID reaches: 0, nil, and the consumer's grants, 1
 /// to 3,999. 4000 is Vulkan's minimum `maxSamplerAllocationCount`, so every device can hold a
 /// sampler at every index.
@@ -589,7 +596,7 @@ pub struct Features {
     /// reports `fragmentShaderBarycentric` ([`BARYCENTRIC_EXTENSIONS`]).
     pub barycentric: vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR<'static>,
     /// `VkPhysicalDeviceRobustness2FeaturesEXT`, of `VK_EXT_robustness2`: `nullDescriptor` and
-    /// `robustImageAccess2` are enabled, never the robust buffer access beside them.
+    /// `robustImageAccess2` are enabled independently where reported.
     pub robustness2: vk::PhysicalDeviceRobustness2FeaturesEXT<'static>,
     /// `VkPhysicalDevicePortabilitySubsetFeaturesKHR`, of `VK_KHR_portability_subset`: read and
     /// enabled only where the device lists it, and then only the portability features the floor asks
@@ -824,18 +831,13 @@ pub(crate) const REQUIRED: &[Feature] = &[
     // A gather at an offset the shader computes, as Metal's `gather` takes one. Vulkan 1.4
     // requires it of every device.
     feature!(core.shader_image_gather_extended => ShaderImageGatherExtended),
-    // Every array element no texture owns is a null descriptor: a nil, freed or unowned texture
-    // index reads zeros, answers 0 to its size queries and drops its writes, as Metal's nil
-    // texture does, with no code in the shader.
-    feature!(robustness2.null_descriptor => NullDescriptor),
-    // The translator's shaders: 8-, 16- and 64-bit integers, 8- and 16-bit values in buffers,
+    // The translator's shaders: 8-, 16- and 64-bit integers, 16-bit values in buffers,
     // scalar and std430 layout of buffer, uniform and push-constant blocks, and the Vulkan memory
     // model with device scope for atomics and barriers. Threadgroup memory is implicitly laid
     // out (plain arrays and scalars), which needs no feature.
     feature!(core.shader_int16 => ShaderInt16),
     feature!(vulkan12.shader_int8 => ShaderInt8),
     feature!(vulkan11.storage_buffer16_bit_access => StorageBuffer16BitAccess),
-    feature!(vulkan12.storage_buffer8_bit_access => StorageBuffer8BitAccess),
     feature!(vulkan12.scalar_block_layout => ScalarBlockLayout),
     feature!(vulkan12.uniform_buffer_standard_layout => UniformBufferStandardLayout),
     feature!(vulkan12.vulkan_memory_model => VulkanMemoryModel),
@@ -848,9 +850,6 @@ pub(crate) const REQUIRED: &[Feature] = &[
     // An image access out of range: a write or an atomic is dropped and a read answers zero, as
     // Metal's, with no guard in the shader. Vulkan 1.3's.
     feature!(vulkan13.robust_image_access => RobustImageAccess),
-    // An image read out of range answers Metal's texel exactly, alpha 1 for a format without
-    // alpha, a fetch past the view's levels included, so a read takes no check in the shader.
-    feature!(robustness2.robust_image_access2 => RobustImageAccess2),
     // A render pipeline's color attachments blend each by its own state, as Metal's do, and a
     // fragment function writes and atomically updates device memory, as Metal's may. Vulkan 1.4
     // requires both of every graphics device.
@@ -873,15 +872,9 @@ pub(crate) const REQUIRED: &[Feature] = &[
     // The depth clip mode `Clamp` (`setDepthClipMode:`), a pipeline's depth clamp, the device's
     // own. Vulkan 1.4 and Roadmap 2022 require it of every device.
     feature!(core.depth_clamp => DepthClamp),
-    // A vertex or post-tessellation vertex function's `[[clip_distance]]`, the device's own
-    // clipping. Every floor driver reports it.
-    feature!(core.shader_clip_distance => ShaderClipDistance),
     // A fragment function that reads its `[[sample_id]]`, or an interpolant at a sample, runs once
     // per covered sample, as Metal runs it. Vulkan 1.4 and Roadmap 2022 require it of every device.
     feature!(core.sample_rate_shading => SampleRateShading),
-    // A vertex or post-tessellation vertex function writes and atomically updates device memory,
-    // as Metal's may. A device without it is below the floor.
-    feature!(core.vertex_pipeline_stores_and_atomics => VertexPipelineStoresAndAtomics),
     // A `Counting` visibility result is the count of samples that passed: a precise occlusion
     // query's, which `Boolean` takes too. Roadmap 2022 requires it of every device, and every
     // venue's driver reports it.
@@ -975,7 +968,29 @@ pub(crate) const OPTIONAL: &[Feature] = &[
     // the device offers it, else a branch over the offset's values, each with its value as
     // `ConstOffset` (Vulkan 1.0's).
     feature!(maintenance8.maintenance8 => Maintenance8),
+    // An image read out of range answers Metal's texel exactly, alpha 1 for a format without
+    // alpha, a fetch past the view's levels included, so a read takes no check in the shader where
+    // reported; elsewhere the translator emits an in-shader bounds check.
+    feature!(robustness2.robust_image_access2 => RobustImageAccess2),
+    feature!(robustness2.null_descriptor => NullDescriptor),
+    // 8-bit values in storage buffers and device addresses: narrow 8-bit loads and stores where
+    // reported; elsewhere the translator lowers 8-bit buffer accesses to 32-bit word loads and
+    // masked atomic stores (Adreno 6xx under Turnip).
+    feature!(vulkan12.storage_buffer8_bit_access => StorageBuffer8BitAccess),
 ];
+
+/// The feature device creation enables where the device reports it, for a render pipeline's logic
+/// operation (private render state), the device's own `logicOp`. On a device without it the
+/// translator takes `Copy` and `NoOp`, which need no operation, and refuses a pipeline of any
+/// other operation (`pipeline::private_state`). No answer chooses a second form.
+pub(crate) const LOGIC_OPS: &[Feature] = &[feature!(core.logic_op => LogicOp)];
+
+/// The feature device creation enables where the device reports it, for a fragment function's
+/// second output for a colour attachment (`[[color(0), index(1)]]`) blended with its first, as
+/// Metal's dual-source blending does. On a device without it the translator refuses a pipeline
+/// whose blend reads the second source, and lowers in the fragment function the extended-range
+/// blends that would take it. No answer chooses a second form.
+pub(crate) const DUAL_SOURCE_BLENDS: &[Feature] = &[feature!(core.dual_src_blend => DualSrcBlend)];
 
 /// The features of the attachment feedback loop ([`ATTACHMENT_READ_EXTENSIONS`]): its layout, its
 /// enable as dynamic state, and local reads inside a dynamic rendering, whose by-region barrier
@@ -1016,32 +1031,17 @@ pub(crate) const ALPHA_TO_ONE: &[Feature] = &[feature!(core.alpha_to_one => Alph
 /// The features device creation enables where the device reports them, each for a state or a
 /// function the translator builds in one form, the device's own, and refuses on a device without
 /// it, an `Error::Translation` naming the feature. No answer chooses a second form. Every venue's
-/// driver of Vulkan 1.3 reports all of them; Mesa's Dozen (WSL 2) reports none.
+/// driver of Vulkan 1.3 reports all of them; Mesa's Dozen (WSL 2) reports none. (The other
+/// features of one form a device may lack have tables of their own: [`LOGIC_OPS`],
+/// [`DUAL_SOURCE_BLENDS`], [`TESS_POINT_SIZES`], [`MULTI_VIEWPORTS`] and [`VIEWPORT_INDEX`].)
 pub(crate) const ONE_FORM: &[Feature] = &[
-    // A render pipeline's logic operation (private render state), the device's own `logicOp`. A
-    // device without it would compute the operation in the fragment function, which needs
-    // fragment interlock or raster-order attachment access, neither in the floor; the translator
-    // refuses it (`PrivateRenderState(LogicOperation)`).
-    feature!(core.logic_op => LogicOp),
     // A render pipeline of a post-tessellation vertex function draws its patches through the
     // device's tessellator: a synthesized control stage reads each patch's factors through their
     // address, and the function is the evaluation stage.
     feature!(core.tessellation_shader => TessellationShader),
-    // A post-tessellation vertex function's `[[point_size]]`, which a point draw of its patches
-    // takes.
-    feature!(core.shader_tessellation_and_geometry_point_size => ShaderTessellationAndGeometryPointSize),
     // A vertex function's `[[render_target_array_index]]` in a layered pass: one form, its `Layer`
     // output (written 0 for an index at or past the pass's length), in every pass.
     feature!(vulkan12.shader_output_layer => ShaderOutputLayer),
-    // Several viewports and scissors (`setViewports:count:`), and a vertex function's
-    // `[[viewport_array_index]]`: one form, its `ViewportIndex` output (written 0 for an index at
-    // or past the encoder's viewport count). On a device without `multiViewport` the encoder
-    // records viewport 0 alone, the one a draw of a function that selects none takes.
-    feature!(core.multi_viewport => MultiViewport),
-    feature!(vulkan12.shader_output_viewport_index => ShaderOutputViewportIndex),
-    // A fragment function's second output for a colour attachment (`[[color(0), index(1)]]`)
-    // blends with its first, as Metal's dual-source blending does.
-    feature!(core.dual_src_blend => DualSrcBlend),
 ];
 
 /// The feature device creation enables where the device reports it, for a point drawn at the size
@@ -1057,6 +1057,64 @@ pub(crate) const LARGE_POINTS: &[Feature] = &[feature!(core.large_points)];
 /// driver). Vulkan 1.4 requires it of every device.
 pub(crate) const BRESENHAM_LINES: &[Feature] =
     &[feature!(line_rasterization.bresenham_lines => BresenhamLines)];
+
+/// The small floor: what a host asks for (`M2V_SMALL_FLOOR` set in its environment) whose
+/// guest is a small system, a watch's, which draws with far less of Metal than a phone's. It
+/// takes a device the floor refuses for its compute workgroups alone, as ARM's Mali-G78 is:
+/// workgroups of [`SMALL_WORKGROUP`] threads, not Metal's 1024 (the translator caps a kernel's
+/// threadgroup by the device's limit, and a dispatch of more is refused). (The G78's other gap,
+/// `shaderOutputLayer`, the floor itself takes: [`ONE_FORM`] enables it where reported, and the
+/// translator refuses a function that writes `Layer` elsewhere.) A phone's system needs more of
+/// such a device than this (it blends into `R32Float`, which the G78 does not), so the floor's
+/// limits stay what they were. A host of the small floor also takes a fragment function's raster
+/// order groups unordered where the device has no fragment interlock (the description's
+/// `unordered_raster_order_groups`; the G78 has none): Core Animation's in-place copies, which a
+/// window server composites with, then build, noted `UnorderedRasterOrderGroup`.
+pub(crate) fn small() -> bool {
+    static SMALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SMALL.get_or_init(|| std::env::var_os("M2V_SMALL_FLOOR").is_some())
+}
+
+/// A compute workgroup's threads, in all and along each of the first two axes, under the
+/// small floor ([`small`]).
+pub(crate) const SMALL_WORKGROUP: u32 = 512;
+
+/// The feature device creation enables where the device reports it, for a vertex or
+/// post-tessellation vertex function's `[[clip_distance]]` and the render encoder's depth-range
+/// folding twin; the translator refuses clip distances on a device without it and the encoder
+/// refuses out-of-range viewport depths (`DrawKind::Viewport`). No answer chooses a second form.
+pub(crate) const CLIP_DISTANCES: &[Feature] =
+    &[feature!(core.shader_clip_distance => ShaderClipDistance)];
+
+/// The optional Vulkan tessellation point-size feature device creation enables where the device
+/// reports it. Because the tessellator emits triangles, the translator drops any `[[point_size]]`
+/// output from a post-tessellation vertex function and still compiles it without this feature. No
+/// answer chooses a second form.
+pub(crate) const TESS_POINT_SIZES: &[Feature] = &[feature!(
+    core.shader_tessellation_and_geometry_point_size => ShaderTessellationAndGeometryPointSize
+)];
+
+/// The feature device creation enables where the device reports it, for setting more than one
+/// viewport or scissor rectangle (`setViewports:count:`, `setScissorRects:count:`), which the
+/// render encoder refuses on a device without it (`DrawKind::Viewports`). No answer chooses a
+/// second form.
+pub(crate) const MULTI_VIEWPORTS: &[Feature] = &[feature!(core.multi_viewport => MultiViewport)];
+
+/// The feature device creation enables where the device reports it, for a vertex function's
+/// `[[viewport_array_index]]`, which the translator builds in one form, its `ViewportIndex` output
+/// (written 0 for an index at or past the encoder's viewport count). Without it, a device with
+/// `multiViewport` refuses the function (`Feature::ShaderOutputViewportIndex`), and one without
+/// stores no index, its one viewport drawn. No answer chooses a second form. Optional in Vulkan
+/// 1.2, and not reported by PowerVR's C-Series driver (iDroid).
+pub(crate) const VIEWPORT_INDEX: &[Feature] =
+    &[feature!(vulkan12.shader_output_viewport_index => ShaderOutputViewportIndex)];
+
+/// The feature device creation enables where the device reports it, for a vertex or
+/// post-tessellation vertex function's writes and atomics on device memory, which the translator
+/// refuses on a device without it (`Feature::StageStoresAndAtomics`). No answer chooses a second
+/// form.
+pub(crate) const VERTEX_STORES: &[Feature] =
+    &[feature!(core.vertex_pipeline_stores_and_atomics => VertexPipelineStoresAndAtomics)];
 
 /// The feature of `VK_KHR_shader_quad_control` (one of [`OPTIONAL_EXTENSIONS`]), which device
 /// creation enables where the device lists the extension and reports it: a fragment function whose
@@ -1203,6 +1261,8 @@ pub(crate) const ENABLED: &[&[Feature]] = &[
     PORTABILITY,
     PORTABILITY_STATED,
     OPTIONAL,
+    LOGIC_OPS,
+    DUAL_SOURCE_BLENDS,
     ATTACHMENT_READS,
     RASTER_ORDER,
     STEP_RATES,
@@ -1214,6 +1274,11 @@ pub(crate) const ENABLED: &[&[Feature]] = &[
     BRESENHAM_LINES,
     MAINTENANCE4,
     CACHE_CONTROL,
+    CLIP_DISTANCES,
+    TESS_POINT_SIZES,
+    MULTI_VIEWPORTS,
+    VIEWPORT_INDEX,
+    VERTEX_STORES,
     QUAD_CONTROL,
     PIXEL_INTERLOCK,
     BARYCENTRICS,
@@ -1357,6 +1422,31 @@ pub enum DriverBug {
     /// or 16-byte texels, and on GFX12 of any size, where whether the GPU misreads it is not
     /// measured.
     LinearPlanePitch,
+    /// Single-sample 2D colour `OPTIMAL` images compressed with AFBC produce persistent 16×16
+    /// black tiles on composited/translucent surfaces. Image creation probes `MUTABLE_FORMAT |
+    /// EXTENDED_USAGE | STORAGE` via `ImageQuery` for formats that natively support
+    /// `STORAGE_IMAGE` to keep those images uncompressed without violating view usage rules.
+    OptimalColorAfbc,
+    /// Runtime-allocated non-coherent Shared heaps declared via `use_heap` require full cache
+    /// maintenance during rapid compositing/scrolling; direct host-pointer imports keep
+    /// declaration tracking unchanged.
+    DeclaredSharedHeapCoherence,
+    /// Qualcomm's proprietary driver (`VK_DRIVER_ID_QUALCOMM_PROPRIETARY`), every version: a
+    /// single-sample pass that reads its own colour as an input attachment, loaded and drawn in one
+    /// subpass, is split by FlexRender between system memory and the tile, and its pixels show
+    /// uninitialised tile memory (Adreno 830, driver 0x80320040). Such a pass, from its first
+    /// in-place read, runs as two subpasses, an empty one that loads and the drawing one.
+    OwnInputsOneSubpass,
+    /// Qualcomm's proprietary driver, every version: commands read an update-after-bind set as it
+    /// was when the command buffer bound it, not as it is when they run (Adreno 830, driver
+    /// 0x80320040: a draw sampled a released texture's image). A command buffer binds the arrays
+    /// again before a draw or dispatch recorded after one of their elements was written.
+    UpdateAfterBindReadAtBind,
+    /// Qualcomm's proprietary driver, every version: a compute shader's buffer writes through
+    /// device addresses are not seen by a later vertex shader's reads through device addresses,
+    /// across pipeline barriers, submissions and timeline semaphores alike (Adreno 830, PencilKit's
+    /// strokes dropped). The queue drains after a segment of compute buffer writes.
+    ComputeAddressWritesUnseen,
 }
 
 /// No Metal counterpart: one item of the floor that a device lacks.
@@ -1498,6 +1588,9 @@ pub struct Capabilities {
     /// takes the offset as its own `Offset` operand. Where it is false, the sample branches over
     /// the offset's values, each branch with its value as `ConstOffset`.
     pub texel_offset_operand: bool,
+    /// `robustImageAccess2` (`VK_EXT_robustness2`): an out-of-bounds image read returns Metal's
+    /// texel with no in-shader check; where it is false, the translator emits the bounds check.
+    pub robust_image_access2: bool,
     /// Always true: the floor's descriptor limits hold the sampled-texture array's second
     /// elements, so a draw may read, through a texture, an attachment its own pass renders on
     /// every device, as Metal reads a render target. It reads through the attachment feedback loop
@@ -1507,14 +1600,18 @@ pub struct Capabilities {
     pub attachment_reads: bool,
     /// The device lists the three of [`ATTACHMENT_READ_EXTENSIONS`] and reports their three
     /// features (`attachmentFeedbackLoopLayout`, `attachmentFeedbackLoopDynamicState` and
-    /// `dynamicRenderingLocalRead`), which device creation then enables: a draw reads an
+    /// `dynamicRenderingLocalRead`), which device creation then enables: a draw may read an
     /// attachment through the attachment feedback loop, the feedback layout its image moves to,
     /// and sets the loop's enable, which every render pipeline takes as dynamic state, to the
     /// colour aspect where it reads an attachment through the loop and to none elsewhere; a read
     /// at its fragments' own pixels after draws Metal orders before it waits on one by-region
-    /// barrier inside the rendering, which local reads allow. Without all three, every pass
-    /// renders through a render pass object and draws can read through input attachments or
-    /// a copy of the image.
+    /// barrier inside the rendering, which local reads allow. When
+    /// `render_pass_inputs()` also holds (because
+    /// [`raster_order`](Self::raster_order) holds without
+    /// [`tile_image_color_read`](Self::tile_image_color_read)), passes use ordered subpass input
+    /// attachments while keeping the feedback loop enabled as a fallback for reads whose planes
+    /// cannot use input attachments. Without all three, every pass renders through a render pass
+    /// object and draws can read through input attachments or a copy of the image.
     pub feedback_loop: bool,
     /// [`feedback_loop`](Self::feedback_loop) holds and the device lists
     /// [`TILE_IMAGE_EXTENSIONS`], reports `shaderTileImageColorReadAccess` and reports
@@ -1543,11 +1640,12 @@ pub struct Capabilities {
     /// `VkPipeline`s a link of them without link-time optimization. Where it is false, each of a
     /// content's `VkPipeline`s is made whole.
     pub pipeline_libraries: bool,
-    /// The device lacks the feedback loop, lists [`RASTER_ORDER_EXTENSIONS`] and reports
+    /// The device lacks coherent tile-image reads, lists [`RASTER_ORDER_EXTENSIONS`] and reports
     /// `rasterizationOrderColorAttachmentAccess`, which device creation then enables: a fragment
     /// function's `[[color(n)]]` read in place through an input attachment sees the colour writes
-    /// of earlier primitives of its own draw at its pixel, as Metal orders it. Where it does not
-    /// hold, such a read sees earlier draws alone (`PrecisionNote::UnorderedFetchWithinDraw`).
+    /// of earlier primitives of its own draw at its pixel, as Metal orders it. Used whenever
+    /// `render_pass_inputs()` holds. Where it does not hold, such a read
+    /// sees earlier draws alone (`PrecisionNote::UnorderedFetchWithinDraw`).
     pub raster_order: bool,
     /// The driver bugs the runtime works around on this device's driver, each a row of its
     /// driver-bug table that applies to the driver's ID and version; empty on most devices.
@@ -1592,6 +1690,21 @@ pub struct Capabilities {
     /// kernel the runtime lowers reads each such argument through a uniform buffer of set 0, and
     /// through its storage buffer elsewhere.
     pub constant_views: bool,
+    pub(crate) second_planes: bool,
+    pub(crate) fetch_elements: u32,
+}
+
+impl Capabilities {
+    /// Whether the runtime renders through core `VkRenderPass` objects with own-inputs subpasses
+    /// rather than dynamic rendering: always when [`feedback_loop`](Self::feedback_loop) is false,
+    /// and also when [`raster_order`](Self::raster_order) holds without
+    /// [`tile_image_color_read`](Self::tile_image_color_read) (e.g. Mesa Turnip), so in-place
+    /// fetches and shader-emulated extended-range blends stay on chip in primitive order while
+    /// preserving `feedback_loop` as a fallback when a pass's planes exceed `IN_PLACE_COLORS` or
+    /// cannot take input usage.
+    pub(crate) fn render_pass_inputs(&self) -> bool {
+        !self.feedback_loop || (self.raster_order && !self.tile_image_color_read)
+    }
 }
 
 impl std::fmt::Debug for Capabilities {
@@ -1611,6 +1724,7 @@ impl std::fmt::Debug for Capabilities {
                 &self.subgroup_uniform_control_flow,
             )
             .field("texel_offset_operand", &self.texel_offset_operand)
+            .field("robust_image_access2", &self.robust_image_access2)
             .field("attachment_reads", &self.attachment_reads)
             .field("feedback_loop", &self.feedback_loop)
             .field("unified_layouts", &self.unified_layouts)
@@ -2113,6 +2227,11 @@ unsafe fn query(
 
 /// Decides from what [`query`] read.
 pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
+    decide_under(device, small())
+}
+
+/// [`decide`] under the floor (`small` false) or the small floor ([`small`]).
+pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities, BelowFloor> {
     if device.version < READABLE {
         return Err(BelowFloor {
             missing: vec![Missing::Version(device.version)],
@@ -2162,6 +2281,11 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
         }
     }
     for (name, value, needed) in limits(device) {
+        let needed = if small && name.starts_with("maxComputeWorkGroup") {
+            needed.min(SMALL_WORKGROUP)
+        } else {
+            needed
+        };
         if value < needed {
             missing.push(Missing::Limit {
                 name,
@@ -2194,6 +2318,8 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
         return Err(BelowFloor { missing });
     };
     for feature in (OPTIONAL.iter().chain(PORTABILITY_STATED))
+        .chain(LOGIC_OPS)
+        .chain(DUAL_SOURCE_BLENDS)
         .chain(STEP_RATES)
         .chain(MIN_LOD_CLAMPS)
         .chain(FILL_MODES)
@@ -2202,6 +2328,11 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
         .chain(LARGE_POINTS)
         .chain(MAINTENANCE4)
         .chain(CACHE_CONTROL)
+        .chain(CLIP_DISTANCES)
+        .chain(TESS_POINT_SIZES)
+        .chain(MULTI_VIEWPORTS)
+        .chain(VIEWPORT_INDEX)
+        .chain(VERTEX_STORES)
         .chain(QUAD_CONTROL)
         .chain(PIXEL_INTERLOCK)
     {
@@ -2245,7 +2376,11 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
             *(feature.field)(&mut features) = vk::TRUE;
         }
     }
-    let raster_order = !feedback_loop
+    // Without coherent tile-image reads, prefer ordered subpass input attachments over bare
+    // feedback-loop dynamic rendering (`Capabilities::render_pass_inputs`) while keeping
+    // `feedback_loop` enabled as a fallback when a pass's planes exceed `IN_PLACE_COLORS` or
+    // cannot take input usage.
+    let raster_order = !tile_image_color_read
         && RASTER_ORDER_EXTENSIONS.iter().all(|&name| listed(name))
         && (RASTER_ORDER.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
     if raster_order {
@@ -2308,6 +2443,10 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
             *(feature.field)(&mut features) = vk::TRUE;
         }
     }
+    let colors = device.limits.max_color_attachments;
+    let second_planes = sampled_budget_fits(device, 4 * TEXTURES, colors);
+    let constant_views = kernel_buffers_fit(device, 2 * KERNEL_BUFFER_BINDINGS);
+    let fetch_elements = fetch_elements(device, &features, second_planes, constant_views);
     Ok(Capabilities {
         float16: features.vulkan12.shader_float16 == vk::TRUE,
         storage_read_without_format: features.core.shader_storage_image_read_without_format
@@ -2322,6 +2461,7 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
             .shader_subgroup_uniform_control_flow
             == vk::TRUE,
         texel_offset_operand: features.maintenance8.maintenance8 == vk::TRUE,
+        robust_image_access2: features.robustness2.robust_image_access2 == vk::TRUE,
         attachment_reads,
         feedback_loop,
         tile_image_color_read,
@@ -2376,7 +2516,9 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
         queue_family,
         memory: device.memory,
         indirect_commands,
-        constant_views: kernel_buffers_fit(device, 2 * KERNEL_BUFFER_BINDINGS),
+        constant_views,
+        second_planes,
+        fetch_elements,
     })
 }
 
@@ -2524,6 +2666,11 @@ pub(crate) fn flag_names(flags: vk::MemoryPropertyFlags) -> String {
         .join(" | ")
 }
 
+// Binding 7 holds the occupancy bits only on the guarded path.
+fn occupancy_descriptors(device: &Queried) -> u32 {
+    u32::from(device.features.robustness2.null_descriptor != vk::TRUE)
+}
+
 /// Whether `maxPerStageUpdateAfterBindResources` holds the compute stage's descriptors with set 0's
 /// kernel storage buffers (`crate::arrays::buffer_bindings`): set 1's arrays (a uniform texel
 /// buffer counting as a sampled image, a storage one as a storage image), and
@@ -2533,7 +2680,27 @@ pub(crate) fn flag_names(flags: vk::MemoryPropertyFlags) -> String {
 /// [`KERNEL_BUFFER_BINDINGS`], and [`Capabilities::constant_views`] answers it for twice that.
 fn kernel_buffers_fit(device: &Queried, bindings: u32) -> bool {
     let storage = 2 * TEXTURES + LEVEL_ELEMENTS;
-    device.vulkan12.max_per_stage_update_after_bind_resources >= SAMPLED_IMAGES + storage + bindings
+    device.vulkan12.max_per_stage_update_after_bind_resources
+        >= SAMPLED_IMAGES + storage + occupancy_descriptors(device) + bindings
+}
+
+/// Whether all four update-after-bind limits fit `sampled` images plus `extra` per-stage slots.
+fn sampled_budget_fits(device: &Queried, sampled: u32, extra: u32) -> bool {
+    let arrays = sampled + 2 * TEXTURES + LEVEL_ELEMENTS + occupancy_descriptors(device);
+    let d = &device.vulkan12;
+    d.max_per_stage_descriptor_update_after_bind_sampled_images >= sampled
+        && d.max_descriptor_set_update_after_bind_sampled_images >= sampled
+        && d.max_per_stage_update_after_bind_resources >= arrays.saturating_add(extra)
+        && d.max_update_after_bind_descriptors_in_all_pools >= arrays + SAMPLER_DESCRIPTORS
+}
+
+/// Optional [`FETCH_ELEMENTS`] tail when all four limits fit past the floor, set 2, and set 0.
+fn fetch_elements(device: &Queried, f: &Features, second_planes: bool, consts: bool) -> u32 {
+    let sampled = SAMPLED_IMAGES + u32::from(second_planes) * TEXTURES + FETCH_ELEMENTS;
+    let rob = f.pipeline_robustness.pipeline_robustness & f.robustness2.null_descriptor;
+    let bufs = u32::from(rob == vk::TRUE) * KERNEL_BUFFER_BINDINGS * (1 + u32::from(consts));
+    let extra = device.limits.max_color_attachments.max(bufs);
+    u32::from(sampled_budget_fits(device, sampled, extra)) * FETCH_ELEMENTS
 }
 
 /// Each limit the floor sets: its Vulkan name, the device's value, and the least value the runtime
@@ -2541,6 +2708,7 @@ fn kernel_buffers_fit(device: &Queried, bindings: u32) -> bool {
 pub(crate) fn limits(device: &Queried) -> [(&'static str, u32, u32); 17] {
     let limits = &device.limits;
     let descriptors = &device.vulkan12;
+    let occupancy = occupancy_descriptors(device);
     // A uniform texel buffer counts as a sampled image, and a storage one as a storage image; the
     // storage-texture array holds its level elements past its textures.
     let storage = 2 * TEXTURES + LEVEL_ELEMENTS;
@@ -2584,12 +2752,12 @@ pub(crate) fn limits(device: &Queried) -> [(&'static str, u32, u32); 17] {
         (
             "maxPerStageUpdateAfterBindResources",
             descriptors.max_per_stage_update_after_bind_resources,
-            SAMPLED_IMAGES + storage + limits.max_color_attachments,
+            SAMPLED_IMAGES + storage + occupancy + limits.max_color_attachments,
         ),
         (
             "maxUpdateAfterBindDescriptorsInAllPools",
             descriptors.max_update_after_bind_descriptors_in_all_pools,
-            SAMPLED_IMAGES + storage + SAMPLER_DESCRIPTORS,
+            SAMPLED_IMAGES + storage + occupancy + SAMPLER_DESCRIPTORS,
         ),
         (
             "maxComputeWorkGroupInvocations",

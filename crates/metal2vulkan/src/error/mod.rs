@@ -721,8 +721,8 @@ pub enum Feature {
     /// Threadgroup memory above the device limit.
     ThreadgroupMemorySize,
     /// Threadgroup memory that reads zero until the program writes it, on
-    /// `Device::from_queries`' profile: a null initializer of each `Workgroup` variable that holds
-    /// it, which needs `shaderZeroInitializeWorkgroupMemory`.
+    /// `Device::from_queries`' profile without `shaderZeroInitializeWorkgroupMemory`, which a null
+    /// initializer of each `Workgroup` variable that holds it needs.
     ZeroedThreadgroupMemory,
     /// `coherent(device)` accesses (Vulkan memory model).
     CoherentMemory,
@@ -859,13 +859,13 @@ pub enum Feature {
     /// `supportsNonZeroFirstInstance`, as a Metal draw may carry a base instance. The refusal
     /// names the feature, else the limit, the profile lacks.
     VertexStepRate,
-    /// A vertex attribute whose layout fixed-function input cannot fetch, on a profile that fetches
-    /// every attribute in fixed function (the identity domains, where the pulled fetch is not
-    /// taken): an offset or static stride that is not a multiple of the format's component size
-    /// (Metal takes any byte multiple), an offset or stride past `maxVertexInputAttributeOffset` or
-    /// `maxVertexInputBindingStride`, more attributes or layouts than `maxVertexInputAttributes` or
+    /// More fixed-function vertex attributes or bindings than `maxVertexInputAttributes` or
     /// `maxVertexInputBindings`, or an attribute that ends past its layout's static stride where
-    /// the strides are dynamic state.
+    /// the strides are dynamic state, on a profile that fetches every attribute in fixed function
+    /// (the identity domains, where the pulled fetch is not taken for a layout that fits). An
+    /// offset or stride past `maxVertexInputAttributeOffset` or `maxVertexInputBindingStride`, or
+    /// one that is not a multiple of the format's component size (Metal takes any byte
+    /// multiple), is no refusal: the attribute is pulled from the buffer's device address.
     VertexInputLayout,
 
     // ---- the refused families, not implemented yet ----
@@ -1704,6 +1704,8 @@ pub enum VaryingCause {
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum RuntimeInput {
+    /// A shader-blended 32-bit float output requires its ordered in-place color input.
+    OrderedColorInput,
     /// The format of a storage texture on a profile that cannot access it without one: the
     /// slot's `StorageImageChoice`.
     StorageTextureFormat { slot: SlotRef },

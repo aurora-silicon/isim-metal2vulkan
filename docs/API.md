@@ -839,9 +839,12 @@ through buffer arguments it reads at any index.
   `u32` words.
 - **Threadgroup memory before the program writes it.** A function's threadgroup memory reads zero until the program writes it: the `Workgroup` variables
   that hold it, its threadgroup arena (declared threadgroup variables, `[[threadgroup(n)]]`
-  arguments and an explicit imageblock) and its typed threadgroup objects, have a null
-  initializer, in every threadgroup of every dispatch. That needs
-  `shaderZeroInitializeWorkgroupMemory`, which Vulkan 1.3 requires; a function that uses
+  arguments and an explicit imageblock) and its typed threadgroup objects, start at zero in every
+  threadgroup of every dispatch. A kernel's threads write the zeros before its body, each its
+  share, and wait for one another at a barrier; any other function's variables have a null
+  initializer, which some drivers write far more slowly (on a Mali-G925 the median dispatch of a
+  blur kernel with 11 KiB a threadgroup took 0.57 ms with it and 0.04 ms with the threads'
+  writes). Either needs `shaderZeroInitializeWorkgroupMemory`, which Vulkan 1.3 requires; a function that uses
   threadgroup memory on a profile without it is `Unsupported` with
   `Feature::ZeroedThreadgroupMemory`. The translator's own `Workgroup` words have none: an
   emulated SIMD group's exchange scratch and vote word, an object function's mesh grid, a mesh
@@ -1162,17 +1165,17 @@ Where Metal's rules differ from Vulkan's, the pipeline gives Metal's answer:
   Metal's alpha equation natively in red, a factor of the source's or the destination's colour
   reading its alpha and the blend colour's its alpha (`CONSTANT_ALPHA`), its byte rounded at every
   draw (`PrecisionNote::ExtendedRangeBlend`). For RGB factors `DestinationColor` and `Zero` with
-  `Add`, the color output carries the complement of the source mask and the code for XR black in
-  its alpha lane. This multiplies the destination by the mask, leaving the alpha plane's equation
-  independent. Vulkan clamps that complement, so the mask, to `[0, 1]`, where Metal clamps the
-  mask to the values of codes 0 and 1022, `[-0.7529, 1.2510]`
-  (`PrecisionNote::ExtendedRangeBlendWindow`).
-  Refused at the attachment: a blend whose color terms read the destination alpha (a factor of it,
-  or the saturated source alpha), the source's colour as a destination factor, the destination
-  colour outside that product, the blend colour, a second output, or a reverse
-  subtraction (`Unsupported{Format}` naming `FormatCause::TwoPlaneBlend`); a pipeline of more than
-  one raster sample (`FormatCause::TwoPlaneSamples`); and a plane past the device's
-  `maxColorAttachments` (`Unsupported{InterfaceComponents}` naming the limit). A write the
+  `Add`, an ordered input attachment lets the fragment shader multiply the decoded destination
+  by an extended-range mask. Without ordered reads, the color output carries the complement of
+  the source mask and the code for XR black in its alpha lane. Vulkan then clamps each mask
+  channel to `[0, 1]` (`PrecisionNote::ExtendedRangeBlendWindow`). Both paths leave the alpha
+  equation independent.
+  Without ordered input attachments, blends whose color terms need the destination alpha,
+  the source's colour as a destination factor, the destination colour outside that product,
+  or reverse subtraction are refused. Unsupported blends, including those that need a blend
+  colour or a second output, report `Unsupported{Format}` naming `FormatCause::TwoPlaneBlend`.
+  All devices refuse more than one raster sample (`FormatCause::TwoPlaneSamples`) and a plane
+  past the device's `maxColorAttachments` (`Unsupported{InterfaceComponents}` naming the limit). A write the
   function would compute over its own read of the attachment, where no Vulkan blend or write mask
   gives Metal's, is not built (`Unsupported{FramebufferFetch}`, not implemented, on every device):
   a padded extended-range attachment's blend, a write of some of the codes one word of an
@@ -1491,8 +1494,10 @@ for dependency in &pipeline.dependencies {
   subpass need the consumer's barrier of that self-dependency between them, and the overlapping
   fragments of one draw are ordered only under the consumer's rasterization-order color flags on
   the subpass and the reading pipeline (`PrecisionNote::UnorderedFetchWithinDraw`, recorded either
-  way). A variant
-  without the key, and one whose fragment function reads nothing in place, has no set 3, and so
+  way). When an eligible variant reads a colour through a `[[color(n)]]` parameter and returns
+  nothing for it, it stores the colour it read (`StageIo::kept_colors`). The attachment writes every
+  channel without blending so ARM's Mali driver orders the read after earlier writes to that
+  attachment. A variant without the key, and one whose fragment function reads nothing in place, has no set 3, and so
   has a variant made under `VariantKey::tile_image_attachments`, for dynamic rendering: its
   in-place colour reads are the colours' tile images (`TileImageEXT` variables at `Location(c)`,
   which no descriptor holds), read coherently, in rasterization order, with no barrier
@@ -2241,6 +2246,14 @@ category, and says what makes an operation carry the note and what may differ. E
   `reads_base_instance`): the runtime does so where a by-region barrier inside the rendering orders
   every such read (its Render encoders). A raster order group on the color input, or on a
   color output of an attachment the function reads, takes the same form.
+- `metal2vulkan-degrade-unordered-raster-order-group` (precision).
+  `PrecisionNote::UnorderedRasterOrderGroup`: A fragment function in a raster order group on
+  memory it reads and writes runs without the fragment interlock, on a device without
+  `fragmentShaderPixelInterlock` whose consumer takes the groups unordered
+  (`DeviceDescription::unordered_raster_order_groups`, the runtime's small floor). The overlapping
+  fragments of one draw may interleave the group's accesses, so a read-modify-write of one may miss
+  another's. Exact for a draw whose primitives do not overlap at a pixel; draws stay ordered.
+  Validation derives no tolerance from it.
 - `metal2vulkan-degrade-undefined-fetch-in-helpers` (precision).
   `PrecisionNote::UndefinedFetchInHelpers`: A fragment function reads a colour attachment in place
   through its tile image (`VK_EXT_shader_tile_image`, `LoweringInputs::tile_image_attachments`, on

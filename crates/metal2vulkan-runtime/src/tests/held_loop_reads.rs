@@ -26,6 +26,7 @@ mod on_device {
         descriptor, examples, floats, library, pass, read, readable, run, state, Buffers, SIDE,
     };
     use crate::tests::labels::Label;
+    use crate::texture::TextureObject;
     use crate::{
         ColorAttachmentDescriptor, FunctionDescriptor, HostBytes, IndexClass, PixelFormat,
         PrimitiveType, Region, RenderCommandEncoder, RenderPipelineDescriptor, Resource,
@@ -43,14 +44,16 @@ mod on_device {
     /// through an argument buffer: after a draw that read it through a slot, which moves it to the
     /// feedback layout on a device with the loop, and in a pass of its own, where it is in the
     /// attachment layout. Each counts one in `Metrics::unslotted_attachment_reads`, the known gap
-    /// in the runtime's README, and each pass's loop reads (`Metrics::attachment_loop_reads`) are
-    /// one in the first pass through the loop, none in the second. A control pass first draws the
-    /// same way through an entry naming a green texture, which is no attachment: it counts none,
-    /// and the target's first pixel is green, so the entry's triangle covers it and the fragment
-    /// function runs and reads its texture. On a device with the loop, the slot's read sets the
-    /// loop's enable to the colour aspect, and the argument-buffer draw, which reads nothing
-    /// through a slot, sets none. The layer's messages, where it has any, fail the test as any
-    /// other does; it does not check a run-time-indexed element's layout.
+    /// in the runtime's README, and none where the pass renders the target in the layout it is at
+    /// home in (`Texture::renders_at_home`), and each pass's loop reads
+    /// (`Metrics::attachment_loop_reads`) are one in the first pass through the loop, none in the
+    /// second. A control pass first draws the same way through an entry naming a green texture,
+    /// which is no attachment: it counts none, and the target's first pixel is green, so the
+    /// entry's triangle covers it and the fragment function runs and reads its texture. On a device
+    /// with the loop, the slot's read sets the loop's enable to the colour aspect, and the
+    /// argument-buffer draw, which reads nothing through a slot, sets none. The layer's messages,
+    /// where it has any, fail the test as any other does; it does not check a run-time-indexed
+    /// element's layout.
     #[test]
     fn every_device_reads_its_attachment_through_an_argument_buffer_in_its_own_pass() {
         let (Some(examples), Some(engine)) =
@@ -196,12 +199,12 @@ mod on_device {
                 );
                 let want = u64::from(through_slot && looped);
                 assert_eq!(loop_reads, want, "{name} {case}: the pass's loop reads");
-                // Under unified image layouts only a slot's read through the loop holds the target
-                // out of home.
-                let want = match device.core().unified_layouts {
-                    true => u64::from(through_slot && looped),
-                    false => u64::from(case != "control"),
-                };
+                // A slot read through the loop can move the target away from home even when
+                // the pass starts at home.
+                let want = u64::from(match color.renders_at_home() {
+                    true => through_slot && looped,
+                    false => case != "control",
+                });
                 assert_eq!(
                     unslotted, want,
                     "{name} {case}: the pass's unslotted attachment reads"
@@ -319,13 +322,14 @@ mod on_device {
                 "{name}: the attachments walked by {DRAWS} draws after the first: before the \
                  target's read declaration, after it, and of the argument-buffer pipeline state"
             );
-            let want = match device.core().unified_layouts {
+            let want = match color.renders_at_home() {
                 true => 0,
                 false => DRAWS + 1,
             };
             assert_eq!(
                 unslotted, want,
-                "{name}: the unslotted attachment reads, one a draw of the argument-buffer state"
+                "{name}: the unslotted attachment reads, one a draw of the argument-buffer state \
+                 where the pass moves the target"
             );
         });
     }

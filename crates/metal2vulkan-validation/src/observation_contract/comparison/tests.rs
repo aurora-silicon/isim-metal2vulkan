@@ -159,6 +159,7 @@ fn every_recorded_note_answers_whether_it_holds_a_word() {
         (N::DevicePointSize, true),
         (N::LoopedSampleOutputs, true),
         (N::UnorderedFetchWithinDraw, true),
+        (N::UnorderedRasterOrderGroup, true),
         (N::UndefinedFetchInHelpers, true),
         (N::NativeLogicOperation, true),
         (N::SwizzledOpaqueBlackBorder, true),

@@ -102,7 +102,6 @@ RUNTIME_FLOOR_BLOCK = "m2v_runtime_floor"
 REQUIRED_FEATURES_BLOCK = "m2v_required_features"
 RUNTIME_FLOOR = {
     "extensions": {
-        "VK_EXT_robustness2": 1,
     },
     "features": {
         "VkPhysicalDeviceFeatures": {member: True for member in (
@@ -111,8 +110,8 @@ RUNTIME_FLOOR = {
             "shaderStorageImageExtendedFormats", "samplerAnisotropy",
             "shaderImageGatherExtended", "shaderInt16", "independentBlend",
             "fragmentStoresAndAtomics", "fullDrawIndexUint32", "imageCubeArray",
-            "depthBiasClamp", "drawIndirectFirstInstance", "depthClamp", "shaderClipDistance",
-            "sampleRateShading", "vertexPipelineStoresAndAtomics", "occlusionQueryPrecise")},
+            "depthBiasClamp", "drawIndirectFirstInstance", "depthClamp",
+            "sampleRateShading", "occlusionQueryPrecise")},
         "VkPhysicalDeviceVulkan11Features": {member: True for member in (
             "storageBuffer16BitAccess", "multiview", "shaderDrawParameters")},
         "VkPhysicalDeviceVulkan12Features": {member: True for member in (
@@ -128,15 +127,13 @@ RUNTIME_FLOOR = {
             "shaderStorageTexelBufferArrayDynamicIndexing",
             "shaderUniformTexelBufferArrayNonUniformIndexing",
             "shaderStorageTexelBufferArrayNonUniformIndexing", "samplerMirrorClampToEdge",
-            "shaderInt8", "storageBuffer8BitAccess", "scalarBlockLayout",
+            "shaderInt8", "scalarBlockLayout",
             "uniformBufferStandardLayout", "vulkanMemoryModel", "vulkanMemoryModelDeviceScope",
             "shaderSubgroupExtendedTypes", "timelineSemaphore", "hostQueryReset")},
         "VkPhysicalDeviceVulkan13Features": {member: True for member in (
             "subgroupSizeControl", "computeFullSubgroups", "robustImageAccess",
             "shaderDemoteToHelperInvocation", "shaderTerminateInvocation",
             "shaderZeroInitializeWorkgroupMemory", "synchronization2", "dynamicRendering")},
-        "VkPhysicalDeviceRobustness2FeaturesEXT": {"nullDescriptor": True,
-                                                   "robustImageAccess2": True},
     },
     "properties": {
         "VkPhysicalDeviceProperties": {"limits": {
@@ -155,8 +152,8 @@ RUNTIME_FLOOR = {
             "maxDescriptorSetUpdateAfterBindStorageImages": 196608,
             "maxPerStageDescriptorUpdateAfterBindSamplers": 24000,
             "maxDescriptorSetUpdateAfterBindSamplers": 24000,
-            "maxPerStageUpdateAfterBindResources": 393224,
-            "maxUpdateAfterBindDescriptorsInAllPools": 417216,
+            "maxPerStageUpdateAfterBindResources": 393225,
+            "maxUpdateAfterBindDescriptorsInAllPools": 417217,
         },
     },
 }
@@ -173,15 +170,19 @@ RUNTIME_TYPICAL = {
     "extensions": {
         "VK_KHR_swapchain": 1,
         "VK_EXT_line_rasterization": 1,
+        "VK_EXT_robustness2": 1,
     },
     "features": {
         "VkPhysicalDeviceFeatures": {member: True for member in (
             "logicOp", "tessellationShader", "shaderTessellationAndGeometryPointSize",
-            "multiViewport", "dualSrcBlend", "largePoints")},
+            "multiViewport", "dualSrcBlend", "largePoints", "shaderClipDistance",
+            "vertexPipelineStoresAndAtomics")},
         "VkPhysicalDeviceVulkan12Features": {member: True for member in (
-            "shaderOutputLayer", "shaderOutputViewportIndex")},
+            "shaderOutputLayer", "shaderOutputViewportIndex", "storageBuffer8BitAccess")},
         "VkPhysicalDeviceVulkan13Features": {member: True for member in (
             "maintenance4", "pipelineCreationCacheControl")},
+        "VkPhysicalDeviceRobustness2FeaturesEXT": {"nullDescriptor": True,
+                                                   "robustImageAccess2": True},
         "VkPhysicalDeviceLineRasterizationFeaturesEXT": {"bresenhamLines": True},
     },
 }
@@ -1500,8 +1501,11 @@ def derive(registry, data, source, formats):
         provenance["rule"] += (f"; plus the {RUNTIME_TYPICAL_BLOCK} block: the extension and "
                                "features metal2vulkan-runtime enables where reported that every "
                                "Vulkan 1.3 venue reports (floor.rs's LINE_EXTENSIONS, "
-                               "VK_KHR_swapchain, ONE_FORM, LARGE_POINTS, BRESENHAM_LINES, "
-                               "MAINTENANCE4 and CACHE_CONTROL)")
+                               "VK_KHR_swapchain, VK_EXT_robustness2, ONE_FORM, LOGIC_OPS, "
+                               "DUAL_SOURCE_BLENDS, TESS_POINT_SIZES, MULTI_VIEWPORTS, "
+                               "VIEWPORT_INDEX, CLIP_DISTANCES, VERTEX_STORES, LARGE_POINTS, "
+                               "BRESENHAM_LINES, MAINTENANCE4, CACHE_CONTROL, and the small "
+                               "floor's storageBuffer8BitAccess and robustness2 features)")
     # A feature a block requires that fixes a property (FEATURE_EXACT_PROPERTIES) or conditions a
     # limit (FEATURE_LIMITS) states its value where a block states the value without the feature.
     required_true = {member for block in capabilities.values()

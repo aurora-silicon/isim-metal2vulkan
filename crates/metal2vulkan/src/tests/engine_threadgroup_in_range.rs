@@ -162,6 +162,7 @@ mod op {
     pub const CONSTANT_NULL: u32 = 46;
     pub const VARIABLE: u32 = 59;
     pub const LOAD: u32 = 61;
+    pub const STORE: u32 = 62;
     pub const U_CONVERT: u32 = 113;
     pub const S_CONVERT: u32 = 114;
     pub const BITCAST: u32 = 124;
@@ -181,18 +182,70 @@ mod op {
     /// `OpIEqual` to `OpSLessThanEqual`, the integer compares.
     pub const COMPARES: std::ops::RangeInclusive<u32> = 170..=179;
     pub const WORKGROUP: u32 = 4;
+    pub const FUNCTION: u32 = 7;
     pub const GLSL_UMIN: u32 = 38;
 }
 
-/// The access chains of `words` into a zero-initialized `Workgroup` variable (the program's
-/// threadgroup memory: the arena and its typed objects; the translator's own exchange and vote
-/// words have no initializer) with an index that is neither a constant nor bounded: an index is
+/// The program's threadgroup memory in `words`, the arena and its typed objects, and the access
+/// chains a kernel's threads zero it through: each `Workgroup` variable with a null initializer,
+/// and each a kernel's threads write zeros into ahead of its body instead
+/// (`lower::access::local::emit_entry`), a null stored through a chain straight into it whose last
+/// index is its loop's counter, a `Function` variable's load. The translator's own exchange and
+/// vote words are neither.
+fn program_memory(words: &[u32]) -> (BTreeSet<u32>, BTreeSet<u32>) {
+    let (mut initialized, mut workgroup, mut counters) =
+        (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    let (mut nulls, mut loads, mut chains) = (BTreeSet::new(), BTreeMap::new(), Vec::new());
+    let mut stores = Vec::new();
+    let mut i = 5;
+    while i < words.len() {
+        let (n, code) = ((words[i] >> 16) as usize, words[i] & 0xFFFF);
+        let w = &words[i..(i + n.max(1)).min(words.len())];
+        match code {
+            op::VARIABLE if w.len() >= 4 && w[3] == op::WORKGROUP => {
+                workgroup.insert(w[2]);
+                if w.len() >= 5 {
+                    initialized.insert(w[2]);
+                }
+            }
+            op::VARIABLE if w.len() >= 4 && w[3] == op::FUNCTION => {
+                counters.insert(w[2]);
+            }
+            op::CONSTANT_NULL if w.len() >= 3 => {
+                nulls.insert(w[2]);
+            }
+            op::LOAD if w.len() >= 4 => {
+                loads.insert(w[2], w[3]);
+            }
+            op::ACCESS_CHAIN | op::IN_BOUNDS_ACCESS_CHAIN if w.len() >= 5 => {
+                chains.push((w[2], w[3], w[w.len() - 1]));
+            }
+            op::STORE if w.len() >= 3 => stores.push((w[1], w[2])),
+            _ => {}
+        }
+        i += n.max(1);
+    }
+    let zeroing: BTreeMap<u32, u32> = (chains.iter())
+        .filter(|(id, base, index)| {
+            workgroup.contains(base)
+                && loads.get(index).is_some_and(|p| counters.contains(p))
+                && (stores.iter()).any(|(at, value)| at == id && nulls.contains(value))
+        })
+        .map(|&(id, base, _)| (id, base))
+        .collect();
+    let mut roots = initialized;
+    roots.extend(zeroing.values());
+    (roots, zeroing.into_keys().collect())
+}
+
+/// The access chains of `words` into the program's threadgroup memory ([`program_memory`]),
+/// those of its zeroing aside, with an index that is neither a constant nor bounded: an index is
 /// bounded where it is a GLSL `UMin`, or a constant shift right or a sum with a constant of a
 /// bounded index. Each entry is the chain's result id and the index's.
 pub(super) fn unbounded_chains(words: &[u32]) -> Vec<(u32, u32)> {
     let mut defs: BTreeMap<u32, (u32, Vec<u32>)> = BTreeMap::new();
     let mut glsl = BTreeSet::new();
-    let mut roots = BTreeSet::new();
+    let (roots, zeroing) = program_memory(words);
     let mut chains = Vec::new();
     let mut i = 5;
     while i < words.len() {
@@ -204,9 +257,6 @@ pub(super) fn unbounded_chains(words: &[u32]) -> Vec<(u32, u32)> {
                 if name.starts_with(b"GLSL.std.450") {
                     glsl.insert(w[1]);
                 }
-            }
-            op::VARIABLE if w.len() >= 5 && w[3] == op::WORKGROUP => {
-                roots.insert(w[2]);
             }
             op::ACCESS_CHAIN | op::IN_BOUNDS_ACCESS_CHAIN | op::PTR_ACCESS_CHAIN => {
                 chains.push((w[2], w[3], w[4..].to_vec()));
@@ -262,7 +312,7 @@ pub(super) fn unbounded_chains(words: &[u32]) -> Vec<(u32, u32)> {
     };
     let mut out = Vec::new();
     for (id, base, indices) in &chains {
-        if !roots.contains(&root(*base)) {
+        if !roots.contains(&root(*base)) || zeroing.contains(id) {
             continue;
         }
         for &ix in indices {
@@ -828,8 +878,9 @@ copy:
 }
 "#;
 
-/// The typed accesses of a module into its `Workgroup` arrays of `float`s (the flat typed
-/// objects of the kernels here), read from its words.
+/// The typed accesses of a module into its `Workgroup` arrays of `float`s of the program's
+/// threadgroup memory (the flat typed objects of the kernels here, [`program_memory`]), the
+/// chains its threads zero them through aside, read from its words.
 #[derive(Debug)]
 struct FlatAccesses {
     /// Each such array's length, in id order.
@@ -914,7 +965,7 @@ fn flat_accesses(words: &[u32]) -> FlatAccesses {
             op::CONSTANT if w.len() >= 4 => {
                 consts.insert(w[2], u64::from(w[3]));
             }
-            op::VARIABLE if w.len() >= 5 && w[3] == op::WORKGROUP => {
+            op::VARIABLE if w.len() >= 4 && w[3] == op::WORKGROUP => {
                 vars.insert(w[2], w[1]);
             }
             op::ACCESS_CHAIN | op::IN_BOUNDS_ACCESS_CHAIN => {
@@ -958,7 +1009,8 @@ fn flat_accesses(words: &[u32]) -> FlatAccesses {
     };
     let mut lens = Vec::new();
     let mut of_floats = BTreeSet::new();
-    for (var, ptr) in &vars {
+    let (program, zeroing) = program_memory(words);
+    for (var, ptr) in vars.iter().filter(|(var, _)| program.contains(var)) {
         let Some(&(_, pointee)) = ptrs.get(ptr) else {
             continue;
         };
@@ -978,7 +1030,7 @@ fn flat_accesses(words: &[u32]) -> FlatAccesses {
     };
     let into: Vec<_> = chains
         .iter()
-        .filter(|(_, base, _)| of_floats.contains(base))
+        .filter(|(id, base, _)| of_floats.contains(base) && !zeroing.contains(id))
         .collect();
     let bounded: BTreeSet<(u32, u32)> = into
         .iter()

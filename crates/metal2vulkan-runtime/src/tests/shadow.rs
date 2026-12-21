@@ -651,3 +651,44 @@ fn the_copies_bytes_part_by_read_and_by_moment() {
     );
     assert_eq!(copied.bytes(), 280);
 }
+
+#[test]
+fn seeded_shadow_skips_clean_mipmap_levels_across_passes() {
+    // Simulate a 5-mip Core Animation downsample chain (144 -> 72 -> 36 -> 18 -> 9) where each
+    // pass renders mip `level` while sampling the full 5-mip pyramid.
+    let pyramid = whole(0, 5, 0, 1, [144, 144]);
+    let reads: Vec<(Area, bool)> = pyramid.iter().map(|&area| (area, false)).collect();
+    let mut clean: Vec<Area> = Vec::new();
+    let mut total_copied_texels = 0u64;
+    for level in 1..5u32 {
+        // Opening pass `level` invalidates only `level`.
+        clean.retain(|area| area.level != level);
+        let mut held = Held::seeded(&clean);
+        let planned = held.plan(&reads);
+        // Every pass's first copy is still reported as `FirstInPass`.
+        assert!(planned.iter().all(|c| c.moment == Moment::FirstInPass));
+        // Only levels not already clean (the freshly rendered `level - 1`, `level`, plus initial
+        // levels on pass 1) are planned; mip 0 is copied only on pass 1.
+        let planned_levels: Vec<u32> = planned.iter().map(|c| c.area.level).collect();
+        if level == 1 {
+            assert_eq!(planned_levels, vec![0, 1, 2, 3, 4]);
+        } else {
+            assert_eq!(planned_levels, vec![level - 1, level]);
+        }
+        // Only non-rendered areas are copied (rendered `level` is cleared in shadow).
+        for c in &planned {
+            if c.area.level != level {
+                total_copied_texels += c.area.texels();
+                crate::shadow::keep(&mut clean, c.area);
+            }
+        }
+    }
+    // 144^2 + 36^2 + 18^2 + 9^2 (pass 1) + 72^2 (pass 2) + 36^2 (pass 3) + 18^2 (pass 4)
+    // Wait: levels 2, 3, 4 are already clean from pass 1 until invalidated at their own render pass:
+    // pass 1 copies 0 (144^2), 2 (36^2), 3 (18^2), 4 (9^2); pass 2 copies 1 (72^2);
+    // pass 3 copies 2 (36^2); pass 4 copies 3 (18^2).
+    assert_eq!(
+        total_copied_texels,
+        144 * 144 + 72 * 72 + 36 * 36 * 2 + 18 * 18 * 2 + 9 * 9
+    );
+}

@@ -479,7 +479,10 @@ pub struct LoweringInputs {
     #[cfg_attr(feature = "serde", serde(default))]
     pub addressed_function_tables: bool,
     /// Colors the fragment function's render pipeline has no attachment for, by color index:
-    /// plain Metal discards what the function writes there. The function keeps no output variable
+    /// plain Metal discards what the function writes there. Also the colors whose attachment takes
+    /// an empty write mask in a pipeline that blends a second output, which Metal stores nothing of
+    /// either, and which Vulkan admits no output for past `maxFragmentDualSrcAttachments`
+    /// (`pipeline::color_writes::stored_nowhere`). The function keeps no output variable
     /// at each it writes, its writes stored nowhere, so the pipeline writes no location without a
     /// color attachment (`StageIo::unattached_colors`). `Device::compile_render_pipeline` sets it
     /// for a `Function` fragment stage to the colors it writes without an attachment, but color 0
@@ -685,7 +688,9 @@ pub struct LoweringInputs {
     /// stored and tested is that clamped to `[0, 1]`, as Metal's (an Apple M3 Max). It states
     /// `RuntimeFact::DepthRangeFold`. The two clip distances count against `maxClipDistances`
     /// and `maxCombinedClipAndCullDistances` with the function's own (`Unsupported` with
-    /// `Feature::ClipDistance` past them). It reads one range: a consumer runs a function that
+    /// `Feature::ClipDistance` past them), and need the device's `shaderClipDistance` as the
+    /// function's own do (`Unsupported` with `Feature::ClipDistance` without it). It reads one
+    /// range: a consumer runs a function that
     /// writes `[[viewport_array_index]]` under it only where every viewport set has that range.
     /// A function that stores no position compiles as without it; so does any other stage.
     #[cfg_attr(feature = "serde", serde(default))]
@@ -808,6 +813,20 @@ pub struct LoweringInputs {
     /// `c`. Any other stage, and a colour past the bound, ignores it.
     #[cfg_attr(feature = "serde", serde(default))]
     pub input_attachments: BTreeMap<u32, SampledType>,
+    /// The colors of `input_attachments` the fragment function stores as it read them, through an
+    /// output variable of its own at every return: those it reads by a `[[color(n)]]` parameter
+    /// and returns nothing for (`StageIo::kept_colors`). The texel stored is the one there
+    /// already, so Metal's result stands; what changes is the order of the read. ARM's driver for
+    /// Mali (a Mali-G925, `r54p2`) orders an input attachment's read after the earlier writes of
+    /// the attachments its draw writes too and of no other, whatever barrier or rasterization
+    /// order the subpass states: a draw that read color 0 and wrote color 1 alone read texels from
+    /// before the draws under it, in 2x2 quads. `Device::compile_render_pipeline` lists every
+    /// color of `input_attachments` whose image is of the pixel format's own channels, in a
+    /// pipeline without alpha to coverage, alpha to one, or a logic operation
+    /// (`color_writes::kept_colors`).
+    /// Empty for any other function.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub kept_colors: BTreeSet<u32>,
     /// Whether the colours of `input_attachments` are read through their tile images
     /// (`SPV_EXT_shader_tile_image`): each a `TileImageEXT` variable at `Location(c)` that a
     /// coherent `OpColorAttachmentReadEXT` reads, where without it each is an input attachment.
@@ -852,6 +871,18 @@ pub struct ExtendedUnormColor {
     /// (`lower::stage_io::extended_unorm_color`): `None` for every other format.
     #[cfg_attr(feature = "serde", serde(default))]
     pub plane: Option<u32>,
+    /// Whether a blended `BGR10_XR` output writes the clamped source alpha in its first output's
+    /// alpha lane (`SRC_ALPHA` / `ONE_MINUS_SRC_ALPHA`) instead of synthesizing a dual-source
+    /// second output (`SRC1_ALPHA`), used when the pipeline shape cannot take dual-source
+    /// blending (`pipeline::extended_blend::bgr10_uses_first_alpha`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub first_alpha: bool,
+    /// The attachment's image has red and blue exchanged beyond the format's own holding
+    /// (`metal::format::extended_unorm_exchanged`: `BGR10_XR` in `A2B10G10R10_UNORM_PACK32` on a
+    /// device that renders no `A2R10G10B10_UNORM_PACK32`), so the function writes the two
+    /// exchanged.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub exchanged: bool,
 }
 
 impl ExtendedUnormColor {
@@ -861,7 +892,15 @@ impl ExtendedUnormColor {
             pixel_format,
             blend: None,
             plane: None,
+            first_alpha: false,
+            exchanged: false,
         }
+    }
+
+    /// This write into an image whose red and blue are exchanged
+    /// ([`exchanged`](Self::exchanged)) where `exchanged`.
+    pub fn with_exchanged(self, exchanged: bool) -> ExtendedUnormColor {
+        ExtendedUnormColor { exchanged, ..self }
     }
 
     /// This write with its alpha plane at Vulkan's color attachment `plane`
@@ -877,6 +916,15 @@ impl ExtendedUnormColor {
     pub fn with_blend(self, blend: ExtendedUnormBlend) -> ExtendedUnormColor {
         ExtendedUnormColor {
             blend: Some(blend),
+            ..self
+        }
+    }
+
+    /// This write placing clamped source alpha in its first output's alpha lane
+    /// ([`ExtendedUnormColor::first_alpha`]).
+    pub fn with_first_alpha(self, first_alpha: bool) -> ExtendedUnormColor {
+        ExtendedUnormColor {
+            first_alpha,
             ..self
         }
     }
@@ -1069,6 +1117,14 @@ pub enum ChannelWrite {
         /// The channel has a sign bit.
         signed: bool,
     },
+    /// Blend a 32-bit float channel in the fragment shader over an ordered in-place read where
+    /// the format lacks `COLOR_ATTACHMENT_BLEND`.
+    FloatBlend {
+        source: metal::BlendFactor,
+        destination: metal::BlendFactor,
+        operation: metal::BlendOperation,
+        has_alpha: bool,
+    },
     /// A unorm channel of `bits` bits of a packed 16-bit format (`B5G6R5Unorm`, `A1BGR5Unorm`,
     /// `ABGR4Unorm`, `BGR5A1Unorm`): the value rounded to a half first (to nearest even, a
     /// finite value from 65520 up to infinity), then as [`ChannelWrite::Unorm`]'s: clamped to
@@ -1078,6 +1134,12 @@ pub enum ChannelWrite {
         /// The channel's bits.
         bits: u8,
     },
+}
+
+impl ChannelWrite {
+    pub(crate) fn is_float_blend(self) -> bool {
+        matches!(self, Self::FloatBlend { .. })
+    }
 }
 
 /// What a vertex function compiled for draws of one amplification each writes beyond its own

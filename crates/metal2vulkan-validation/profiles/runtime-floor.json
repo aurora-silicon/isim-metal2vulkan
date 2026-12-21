@@ -27,7 +27,6 @@
       "VkPhysicalDeviceVulkan13Features.privateData"
     ],
     "feature_limits": [
-      "VkPhysicalDeviceProperties.maxClipDistances: 0 -> 8 (shaderClipDistance)",
       "VkPhysicalDeviceProperties.maxDrawIndexedIndexValue: 16777215 -> 4294967295 (fullDrawIndexUint32)",
       "VkPhysicalDeviceProperties.maxInterpolationOffset: 0.0 -> 0.4375 (sampleRateShading)",
       "VkPhysicalDeviceProperties.maxSamplerAnisotropy: 1 -> 16 (samplerAnisotropy)",
@@ -906,7 +905,7 @@
               "VK_SAMPLE_COUNT_1_BIT"
             ],
             "maxSampleMaskWords": 1,
-            "maxClipDistances": 8,
+            "maxClipDistances": 0,
             "maxCullDistances": 0,
             "maxCombinedClipAndCullDistances": 0,
             "discreteQueuePriorities": 2,
@@ -1108,9 +1107,7 @@
       }
     },
     "m2v_runtime_floor": {
-      "extensions": {
-        "VK_EXT_robustness2": 1
-      },
+      "extensions": {},
       "features": {
         "VkPhysicalDeviceFeatures": {
           "shaderInt64": true,
@@ -1128,9 +1125,7 @@
           "depthBiasClamp": true,
           "drawIndirectFirstInstance": true,
           "depthClamp": true,
-          "shaderClipDistance": true,
           "sampleRateShading": true,
-          "vertexPipelineStoresAndAtomics": true,
           "occlusionQueryPrecise": true
         },
         "VkPhysicalDeviceVulkan11Features": {
@@ -1155,7 +1150,6 @@
           "shaderStorageTexelBufferArrayNonUniformIndexing": true,
           "samplerMirrorClampToEdge": true,
           "shaderInt8": true,
-          "storageBuffer8BitAccess": true,
           "scalarBlockLayout": true,
           "uniformBufferStandardLayout": true,
           "vulkanMemoryModel": true,
@@ -1173,10 +1167,6 @@
           "shaderZeroInitializeWorkgroupMemory": true,
           "synchronization2": true,
           "dynamicRendering": true
-        },
-        "VkPhysicalDeviceRobustness2FeaturesEXT": {
-          "nullDescriptor": true,
-          "robustImageAccess2": true
         }
       },
       "properties": {
@@ -1202,8 +1192,8 @@
           "maxDescriptorSetUpdateAfterBindStorageImages": 196608,
           "maxPerStageDescriptorUpdateAfterBindSamplers": 24000,
           "maxDescriptorSetUpdateAfterBindSamplers": 24000,
-          "maxPerStageUpdateAfterBindResources": 393224,
-          "maxUpdateAfterBindDescriptorsInAllPools": 417216
+          "maxPerStageUpdateAfterBindResources": 393225,
+          "maxUpdateAfterBindDescriptorsInAllPools": 417217
         }
       }
     },

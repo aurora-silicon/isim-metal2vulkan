@@ -229,7 +229,8 @@ pub struct ModuleStats {
     pub instructions: u64,
     /// Structured constructs: selection, switch and loop headers.
     pub constructs: u32,
-    /// Loops. The structurizer makes none of its own, so this is the input's own loop count.
+    /// Loops: the input's own, the structurizer makes none, and one for each piece of a kernel's
+    /// threadgroup memory, in which its threads zero it.
     pub loops: u32,
     /// Whether the module is inert: it holds no loop, and no instruction of any of its functions
     /// writes memory other than an invocation's own and its workgroup's (`Function`, `Private`
@@ -1758,6 +1759,16 @@ pub enum PrecisionNote {
     ///
     /// Validation derives no tolerance from it: a difference stays a mismatch for review.
     UnorderedFetchWithinDraw,
+    /// A fragment function in a raster order group on memory it reads and writes runs without the
+    /// fragment interlock, on a device without `fragmentShaderPixelInterlock` whose consumer takes
+    /// the groups unordered ([`DeviceDescription::unordered_raster_order_groups`](crate::device::DeviceDescription)).
+    /// Metal runs the group's accesses of the fragments that cover a pixel in primitive order;
+    /// here the overlapping fragments of one draw may interleave them, so a read-modify-write of
+    /// one may miss another's. Exact for a draw whose primitives do not overlap at a pixel (one
+    /// fullscreen triangle, a rectangle of two triangles, disjoint quads); draws stay ordered.
+    ///
+    /// Validation derives no tolerance from it: a difference stays a mismatch for review.
+    UnorderedRasterOrderGroup,
     /// A render pipeline draws its private logic operation through Vulkan's `logicOp`
     /// ([`GraphicsState::logic_op`](crate::pipeline::GraphicsState::logic_op)), the device's
     /// native form, into an attachment whose codes Metal's operation takes otherwise: an
@@ -2138,7 +2149,7 @@ pub enum PrecisionNote {
     /// source-over, lie more than 32 codes from Metal's (a model of the blend whose count of
     /// differing elements is lavapipe's replay's to within 11 of 32,768).
     /// Premultiplied source-over of a premultiplied extended-range source stays inside it.
-    /// An `RGB10A8_2P_XR10` multiply (`DestinationColor` and `Zero`, added) is outside it for a
+    /// A fixed `RGB10A8_2P_XR10` multiply (`DestinationColor` and `Zero`, added) is outside it for a
     /// mask outside `[0, 1]`: the color output carries the mask's complement, which Vulkan clamps
     /// to `[0, 1]`, where Metal clamps the mask to the values of codes 0 and 1022,
     /// `[-0.7529, 1.2510]`, so a result lies up to 384 codes from Metal's.
@@ -2333,6 +2344,9 @@ impl PrecisionNote {
             }
             PrecisionNote::UnorderedFetchWithinDraw => {
                 "metal2vulkan-degrade-unordered-fetch-within-draw"
+            }
+            PrecisionNote::UnorderedRasterOrderGroup => {
+                "metal2vulkan-degrade-unordered-raster-order-group"
             }
             PrecisionNote::NativeLogicOperation => "metal2vulkan-degrade-native-logic-operation",
             PrecisionNote::CappedLodBias => "metal2vulkan-degrade-capped-lod-bias",

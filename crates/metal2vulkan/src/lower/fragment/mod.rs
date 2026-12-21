@@ -58,7 +58,6 @@ use crate::air::abi::{AbiInt, ParamBinding, ParamRole};
 use crate::air::intrinsics::{AirIntrinsic, Fragment};
 use crate::air::ir::{Callee, Const, Inst, InstId, InstKind, Value};
 use crate::budget::Meter;
-use crate::device::subgroup::OpBits;
 use crate::error::{Attachment, Error, Feature, ImageblockCause, LowerFamily, Unsupported};
 use crate::lower::arith::legal::{form_on, Form};
 use crate::lower::arith::ops;
@@ -146,6 +145,18 @@ impl FamilyStrategy for FragmentStrategy {
     }
 }
 
+/// Channel remapping applied when a color attachment is read in place through its identity-swizzled
+/// input attachment or tile image (`FragmentPlan::in_place_colors`, `input::color_texel`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InPlaceSwizzle {
+    /// Image channels match Metal's RGBA order.
+    Identity,
+    /// `A8Unorm` held in `R8_UNORM`: move image red to alpha `(0, 0, 0, r)`.
+    AlphaInRed,
+    /// `BGRA10_XR` held in `R16G16B16A16_UNORM`: swap red and blue `[2, 1, 0, 3]`.
+    SwapRb,
+}
+
 /// The fragment family's part of the per-function plan (`select::FamilyPlans`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FragmentPlan {
@@ -177,12 +188,10 @@ pub struct FragmentPlan {
     /// plane (`RGB10A8_2P_XR10`), through the second-plane array's element the consumer pushes
     /// for each (`PushField::FetchedPlane`), whose array the texture family declares.
     pub plane_fetches: BTreeSet<u32>,
-    /// The colors of `texture_fetches` the function reads in place through their input
-    /// attachments where bit 31 of the pushed word is set (`LoweringInputs::input_attachments`,
-    /// `color`), each with whether its image holds an `A8Unorm` attachment's alpha in red
-    /// (`LoweringInputs::alpha_in_red_colors`), which the read moves to alpha itself, as the
-    /// element's view's components do.
-    pub in_place_colors: BTreeMap<u32, bool>,
+    /// The colors the function reads in place through their input attachments or tile images
+    /// (`LoweringInputs::input_attachments`, `color`, `extended_unorm_color`), each with the
+    /// channel remapping needed from the identity-swizzled attachment view to Metal's RGBA order.
+    pub in_place_colors: BTreeMap<u32, InPlaceSwizzle>,
     /// Every input attachment the function declares, by color, with its image's numeric class:
     /// those of `in_place_colors` and those its in-place texture slots may read
     /// (`TexturePlan::in_place`), whose variables the texture family declares (`input`).
@@ -282,7 +291,7 @@ pub fn finish(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<(), Error> {
     }
     coverage::finish(cx)?;
     let interlock = if rog::declared(cx) {
-        Some(rog::mode(cx)?)
+        rog::mode(cx)?
     } else {
         None
     };
@@ -299,10 +308,7 @@ pub fn finish(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<(), Error> {
     }
     if !quad_exits.is_empty() {
         // The exits' quad swaps are quad operations of the simd family's class.
-        let simd = &mut cx.families.simd;
-        simd.direct_ops = simd.direct_ops.union(OpBits::QUAD);
-        simd.cluster_ops = simd.cluster_ops.union(OpBits::QUAD);
-        simd.groups = true;
+        cx.families.simd.require_quad_swaps();
     }
     // The requirement is the feature alone: a Vulkan 1.3 device has it in core, and below 1.3
     // the description lists it only with its extension.

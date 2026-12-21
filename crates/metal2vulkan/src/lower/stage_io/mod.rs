@@ -393,6 +393,10 @@ pub struct StageIoPlan {
     /// The color outputs a fragment function compiled under `LoweringInputs::zeroed_colors`
     /// stores zero to at every return, one per such color.
     pub zeroed: Vec<Link>,
+    /// The color outputs a fragment function compiled under `LoweringInputs::kept_colors` stores
+    /// the texel it reads to at every return, by color: those it reads in place and returns
+    /// nothing for.
+    pub kept: Vec<(u32, Link)>,
     /// The varying objects a vertex function compiled under `LoweringInputs::widened_varyings`
     /// declares wider than it writes them: [`store`] writes the value's lanes and 0 in every lane
     /// past them.
@@ -423,10 +427,14 @@ pub struct StageIoPlan {
     /// as the raw texel Metal stores (`extended_color::encode`), with the form each is held in
     /// (and, a bfloat one's rounding).
     pub extended: BTreeMap<u32, crate::pipeline::lower_inputs::ExtendedRangeColor>,
-    /// The `BGR10_XR` and `BGRA10_XR` attachments whose `float` or `half` output each return
-    /// stores as the codes' fractions, or the corrected source of their blend
+    /// The `BGR10_XR`, `BGRA10_XR` and `RGB10A8_2P_XR10` attachments whose `float` or `half`
+    /// output each return stores as the codes' fractions, or the corrected source of their blend
     /// (`extended_unorm_color::encode`).
     pub extended_unorm: BTreeMap<u32, crate::pipeline::lower_inputs::ExtendedUnormColor>,
+    /// The `RGB10A8_2P_XR10`, `BGR10_XR` and `BGRA10_XR` attachments whose blend is computed in
+    /// the fragment shader over in-place input attachment or coherent tile image reads
+    /// (`extended_unorm_color::ShaderBlend`), leaving Vulkan's color-plane blend off.
+    pub extended_unorm_shader_blends: BTreeMap<u32, extended_unorm_color::ShaderBlend>,
     /// The word attachments whose `float` or `half` output each return stores as the word Metal
     /// stores (`word_color::encode`), with each word's layout.
     pub words_written: BTreeMap<u32, crate::metal::format::WordAttachment>,
@@ -2025,6 +2033,12 @@ pub fn emit_return(
         let zero = ops::splat(fb, link.form, 0)?;
         store(cx, fb, link, zero)?;
     }
+    // The colors it reads in place and returns nothing for, each stored as it is.
+    let kept = cx.plan.families.stage_io.kept.clone();
+    for (color, link) in &kept {
+        let texel = crate::lower::fragment::input::kept_texel(cx, fb, *color)?;
+        store(cx, fb, link, texel)?;
+    }
     if let Some(i) = point {
         let g = global(cx, i)?;
         let p = fb.module().global_value(g)?;
@@ -2336,7 +2350,9 @@ fn output_part(
         ) {
             (Some(w), _, _) => word_color::encode(fb, w, (o.link.form, part))?,
             (None, Some(e), _) => extended_color::encode(fb, e, o.link.form, part)?,
-            (None, None, Some(e)) => extended_unorm_color::encode(fb, e, o.link.form, part)?,
+            (None, None, Some(e)) => {
+                extended_unorm_color::encode(cx, fb, color, e, o.link.form, part)?
+            }
             (None, None, None) => color_write::round(cx, fb, color, o.link.form, part)?,
         },
         None => part,

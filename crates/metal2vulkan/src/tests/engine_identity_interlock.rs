@@ -13,6 +13,11 @@
 //!   fragment stage notes `UnorderedFetchWithinDraw`. Its modules are word for
 //!   word the same with and without the feature, so the interlock chose nothing of its form.
 //!
+//! - `rog_buffer` on the profile without the feature whose consumer takes the groups unordered
+//!   (`DeviceDescription::unordered_raster_order_groups`) compiles with no interlock, its modules
+//!   L3-valid and its fragment stage noting `UnorderedRasterOrderGroup`; with the feature the
+//!   choice changes nothing, the interlock ordering the group.
+//!
 //! `llvm-as` assembles the fixtures; a missing tool skips visibly. No GPU is used.
 
 use crate::budget::Budget;
@@ -47,7 +52,13 @@ fn library(ll: &str) -> Option<Library> {
 /// Lavapipe's profile under the identity domains without rasterization-order color attachment
 /// access, with `fragmentShaderPixelInterlock` where `interlock`.
 fn device(interlock: bool) -> Device {
+    device_taking(interlock, false)
+}
+
+/// [`device`], whose consumer takes raster order groups unordered where `unordered`.
+fn device_taking(interlock: bool, unordered: bool) -> Device {
     let mut desc = description("lavapipe").unwrap_or_else(|e| panic!("{e}"));
+    desc.unordered_raster_order_groups = unordered;
     desc.features
         .remove(&VkFeature::RasterizationOrderColorAttachmentAccess);
     if !interlock {
@@ -171,5 +182,45 @@ fn the_pixel_interlock_orders_a_raster_order_group_on_memory_alone_under_the_ide
         words(&read_with),
         words(&read_without),
         "fetch_ordered's modules with and without the interlock"
+    );
+}
+
+#[test]
+fn a_consumer_that_takes_raster_order_groups_unordered_compiles_them_without_the_interlock() {
+    let (Some(examples), Some(groups)) = (
+        library("../examples/runtime_examples.ll"),
+        library("fragment_rog.ll"),
+    ) else {
+        return;
+    };
+    let without = device_taking(false, true);
+    let p = pipeline(&without, &examples, &groups, "rog_buffer")
+        .unwrap_or_else(|e| panic!("rog_buffer taken unordered: {e}"));
+    let m = fragment(&p);
+    assert!(
+        !interlocks(&m.spirv),
+        "rog_buffer taken unordered: no interlock"
+    );
+    assert!(
+        (m.precision_notes).contains(&PrecisionNote::UnorderedRasterOrderGroup),
+        "rog_buffer taken unordered: {:?}",
+        m.precision_notes
+    );
+    for m in &p.stages {
+        check_words_valid(&m.spirv, &p.requirements, without.profile())
+            .unwrap_or_else(|e| panic!("rog_buffer taken unordered: {:?}: {e}", m.stage));
+    }
+
+    // With the interlock the choice changes nothing: the interlock orders the group.
+    let with = device_taking(true, true);
+    assert!(!with.profile().fragment().unordered_raster_order);
+    let ordered = pipeline(&with, &examples, &groups, "rog_buffer")
+        .unwrap_or_else(|e| panic!("rog_buffer with the interlock: {e}"));
+    assert!(
+        interlocks(&fragment(&ordered).spirv),
+        "rog_buffer runs in the interlock"
+    );
+    assert!(
+        !(fragment(&ordered).precision_notes).contains(&PrecisionNote::UnorderedRasterOrderGroup)
     );
 }

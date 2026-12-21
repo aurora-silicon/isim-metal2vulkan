@@ -127,10 +127,10 @@ use metal2vulkan::metal::{
     BindingAccess, PrimitiveTopologyClass, TessellationControlPointIndexType, TextureUsage,
 };
 use metal2vulkan::pipeline::{
-    specialize, Axis, BufferKind, CombinedSampler, MeshPipelineDescriptor, NumberedSampler,
-    PrecisionNote, PushField, PushLoc, RenderPipeline, RenderPipelineDescriptor,
-    RenderPipelineKeys, RuntimeFact, SamplerRef, SlotClass, SlotInterface, SlotRef, SpecKey, Stage,
-    StageEntries, StageSource, VertexStride,
+    specialize, Axis, BufferKind, CombinedSampler, DescriptorSetLayout, GraphicsState,
+    MeshPipelineDescriptor, NumberedSampler, PrecisionNote, PushField, PushLoc, RenderPipeline,
+    RenderPipelineDescriptor, RenderPipelineKeys, RuntimeFact, SamplerRef, SlotClass,
+    SlotInterface, SlotRef, SpecKey, Stage, StageEntries, StageSource, VertexStride,
 };
 use metal2vulkan::Budget;
 use std::ffi::CString;
@@ -178,6 +178,16 @@ impl RenderPipelineState {
                 (f.library()).map_or(f.bitcode().len(), |library| library.bytes().len())
             })
         })
+    }
+
+    /// For the tests: whether the colour blend state for `color` of the own-inputs form
+    /// (`inputs` true) or the no-inputs form (`inputs` false) enables Vulkan blending.
+    pub(crate) fn blend_enabled(&self, inputs: bool, color: usize) -> Option<bool> {
+        self.inner
+            .compiled
+            .blends_of(inputs)
+            .get(color)
+            .map(|state| state.blend_enable == vk::TRUE)
     }
 }
 
@@ -294,17 +304,21 @@ impl OffsetLayout {
         for i in 1..starts.len() {
             starts[i] += starts[i - 1];
         }
+        Self {
+            starts,
+            uses: uses.into_iter().map(|(_, used)| used).collect(),
+            writable: Self::writable_slots(buffers),
+        }
+    }
+
+    fn writable_slots(buffers: &[(usize, u32, Access)]) -> [u32; TABLES] {
         let mut writable = [0; TABLES];
         for &(table, slot, access) in buffers {
             if access.writes() && slot < BUFFER_SLOTS {
                 writable[table] |= 1 << slot;
             }
         }
-        Self {
-            starts,
-            uses: uses.into_iter().map(|(_, used)| used).collect(),
-            writable,
-        }
+        writable
     }
 
     fn index(table: usize, slot: u32) -> usize {
@@ -391,11 +405,10 @@ pub(crate) struct Draws {
     /// `RGB10A8_2P_XR10` attachment whose plane the pass renders in the feedback layout
     /// (`crate::render_encoder`).
     pub(crate) planes_fetched: Vec<u32>,
-    /// The colours of `fetched` the fragment function reads through its input attachment where
-    /// the word a draw pushes for it says so (`StageInterface::in_place_colors`), sorted: on a
-    /// device without the attachment feedback loop, a draw reads such a colour in place where the
-    /// pass renders it as its own input (`crate::render_pass::own_input`).
-    pub(crate) in_place_colors: Vec<u32>,
+    /// Bit i for each colour i of `fetched` the fragment function can read through its input
+    /// attachment (`StageInterface::in_place_colors`). A draw reads such a colour in place
+    /// where the pass renders it as its own input (`crate::render_pass::own_input`).
+    pub(crate) in_place_colors: u8,
     /// The slots of `own_pixel` whose texel reads read the input attachment of the colour their
     /// resource ID's word names where it says so (`StageInterface::in_place_textures`), sorted: on
     /// a device without the attachment feedback loop, a draw reads such a slot's texture in place
@@ -425,6 +438,13 @@ pub(crate) struct Draws {
     /// (`VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE`), and each draw binds its vertex buffers
     /// with their strides (`vkCmdBindVertexBuffers2`).
     pub(crate) strides: bool,
+    /// Whether a stage before the fragments may read a texture, through a slot or a handle: it
+    /// uses a descriptor of an image or a texel buffer. Where none does, no draw of the content
+    /// waits for a texture before its vertices run (`crate::unseen`).
+    pub(crate) vertex_textures: bool,
+    /// Whether a stage before the fragments may write memory or a texture: one does at a slot of
+    /// its own, or a function does through something else.
+    pub(crate) vertex_writes: bool,
     /// Whether a function reads through an address that is not one of its slots.
     pub(crate) reads_unbound: bool,
     /// Whether a function may read, sample or gather a `float` colour texture through a handle
@@ -441,6 +461,10 @@ pub(crate) struct Draws {
     /// (`crate::pipeline::reads_input_attachments`): the content's pipelines are made with the
     /// device's layout of them, and a draw of it binds its pass's set 3 first.
     pub(crate) inputs: bool,
+    /// Whether this content only compiles with input attachments (e.g. an `RGB10A8_2P_XR10`
+    /// alpha-plane framebuffer fetch on a device without `VK_EXT_attachment_feedback_loop_layout`)
+    /// and therefore has no `bare` no-inputs variant: draws of a no-inputs pass are refused.
+    pub(crate) needs_own_inputs: bool,
     /// Whether a function writes through an address that is not one of its slots.
     pub(crate) writes_unbound: bool,
     /// Whether a function may reach a texture through its storage image through something other
@@ -465,6 +489,9 @@ pub(crate) struct Draws {
     /// Whether a draw must be at base instance 0: a binding has a divisor other than 1 and the
     /// device does not report `supportsNonZeroFirstInstance` (VUID-vkCmdDraw-pNext-09461).
     pub(crate) first_instance_zero: bool,
+    /// Whether a binding steps by other than one instance (a divisor other than 1): its
+    /// attribute's index counts from the draw's base instance.
+    pub(crate) divided: bool,
     /// Whether the vertex function is post-tessellation: the content draws patches alone, through
     /// its patch-class `VkPipeline`, and reads the encoder's tessellation factor buffer.
     pub(crate) patches: bool,
@@ -478,6 +505,12 @@ pub(crate) struct Draws {
     /// (`GraphicsState::writes_viewport_index`): its primitives reach every viewport the encoder
     /// set, where any other function's reach viewport 0.
     pub(crate) selects_viewport: bool,
+    /// The fragment function reads the primitive's index within the draw.
+    pub(crate) reads_primitive_id: bool,
+    /// The fragment function reads the `FrontFacing` SPIR-V builtin (`[[front_facing]]`).
+    pub(crate) reads_front_facing: bool,
+    /// A vertex function reads a draw base, which may be its `[[base_vertex]]`.
+    pub(crate) reads_draw_bases: bool,
     /// The push offset of the bit the fragment function keeps its fragments for
     /// (`PushField::StencilBit`), where its stencil output is drawn by bits
     /// (`RuntimeFact::StencilBitDraws`): each draw takes the draws of
@@ -927,6 +960,9 @@ struct Bare {
     /// The second translation's stage modules, and its words twin's where the content has one
     /// (empty where it has none); `None` where the content's own modules serve.
     modules: Option<(Vec<Module>, Vec<Module>)>,
+    /// The second translation's colour blend attachment states; `None` where the content's own
+    /// fixed-function blend states serve (`Fixed::blends`).
+    blends: Option<Vec<vk::PipelineColorBlendAttachmentState>>,
     cells: Cells,
     /// The words twin's `VkPipeline`s of this form, where the content has a words twin.
     word_cells: Cells,
@@ -947,7 +983,13 @@ impl Bare {
         content: &Content,
     ) -> Result<(Vec<Module>, Vec<Module>), Error> {
         let mesh = content.mesh;
-        let (of_bare, _) = draws(bare, window, content.made_for.0, mesh.is_some())?;
+        let occupancy = !core
+            .translator
+            .profile()
+            .enabled()
+            .features
+            .contains(&metal2vulkan::device::VkFeature::NullDescriptor);
+        let (of_bare, _) = draws(bare, window, content.made_for.0, mesh.is_some(), occupancy)?;
         let agree = !of_bare.inputs
             && of_bare.buffers == own.buffers
             && of_bare.textures == own.textures
@@ -1597,9 +1639,15 @@ fn draws(
     (nonzero_first_instance, window): (bool, u32),
     arrays: u8,
     mesh: bool,
+    occupancy: bool,
 ) -> Result<(Draws, Numbering), Error> {
     let translated = &pipeline.interface;
-    if !pipeline.layout.sets.iter().all(of_the_device) {
+    if !pipeline
+        .layout
+        .sets
+        .iter()
+        .all(|set| of_the_device(set, occupancy))
+    {
         return Err(draw_input(DrawInputCause::DescriptorSet));
     }
     let table = |stage| match (stage, mesh) {
@@ -1955,27 +2003,33 @@ fn draws(
         .collect::<Vec<_>>();
     let strides = (bindings.iter()).any(|b| matches!(b.stride, BindingStride::PerBind { .. }));
     let divided = (pipeline.vertex_input.bindings.iter()).any(|binding| binding.divisor != 1);
+    let reads_front_facing = fragment_reads_front_facing(&pipeline.stages);
     // Only a fragment stage states them.
-    let mut own_pixel: Vec<u32> = (pipeline.stages.iter())
-        .flat_map(|stage| stage.own_pixel_textures.iter().copied())
-        .collect();
-    own_pixel.sort_unstable();
-    own_pixel.dedup();
     let sorted = |of: fn(&metal2vulkan::pipeline::StageModule) -> &Vec<u32>| {
         let mut all: Vec<u32> = (pipeline.stages.iter()).flat_map(of).copied().collect();
         all.sort_unstable();
         all.dedup();
         all
     };
-    let in_place_colors = sorted(|stage| &stage.in_place_colors);
+    let own_pixel = sorted(|stage| &stage.own_pixel_textures);
     let in_place_textures = sorted(|stage| &stage.in_place_textures);
     queried.sort_unstable();
+    const { assert!(metal2vulkan::pipeline::IN_PLACE_COLORS <= u8::BITS) }
+    let mut in_place_colors = 0;
+    for &color in pipeline.stages.iter().flat_map(|s| &s.in_place_colors) {
+        in_place_colors |= 1u8
+            .checked_shl(color)
+            .ok_or_else(|| draw_input(DrawInputCause::PushField))?;
+    }
     fetched.sort_unstable();
     fetched.dedup();
     planes_fetched.sort_unstable();
     planes_fetched.dedup();
     let offsets = (blocks == [None; TABLES])
         .then(|| Box::new(OffsetLayout::new(&fields, &bindings, &buffers)));
+    let vertex_writes = translated.writes_unbound_resources
+        || (buffers.iter().chain(&textures))
+            .any(|&(table, _, access)| table != FRAGMENT && access.writes());
     let draws = Draws {
         buffers,
         textures,
@@ -1995,10 +2049,13 @@ fn draws(
         levels,
         bindings,
         strides,
+        vertex_textures: vertex_textures(&pipeline.layout.sets),
+        vertex_writes,
         reads_unbound: translated.reads_unbound_resources,
         handle_float_images: translated.handle_float_images,
         planes: reads_second_planes(&pipeline.layout.sets),
         inputs: reads_input_attachments(&pipeline.layout.sets),
+        needs_own_inputs: false,
         writes_unbound: translated.writes_unbound_resources,
         unbound_storage: translated.unbound_storage_textures,
         reaches_unbound: translated.reaches_unbound_handles,
@@ -2008,12 +2065,19 @@ fn draws(
         offsets,
         blocks,
         first_instance_zero: divided && !nonzero_first_instance,
+        divided,
         patches: pipeline.graphics.tessellation.is_some(),
         control_point_index_type: (pipeline.graphics.tessellation.as_ref())
             .map_or(TessellationControlPointIndexType::None, |t| {
                 t.control_point_index_type
             }),
         selects_viewport: pipeline.graphics.writes_viewport_index,
+        reads_primitive_id: pipeline.graphics.reads_primitive_id,
+        reads_front_facing,
+        reads_draw_bases: pipeline
+            .dependencies
+            .iter()
+            .any(|d| d.fact == RuntimeFact::BaseVertexInstance),
         stencil_bit,
         split_reads: SplitReads {
             primitive_id: pipeline.graphics.reads_primitive_id,
@@ -2022,6 +2086,43 @@ fn draws(
         },
     };
     Ok((draws, (numbered, constexprs)))
+}
+
+/// Whether any fragment stage's SPIR-V module decorates an input with `BuiltIn FrontFacing`.
+fn fragment_reads_front_facing(stages: &[metal2vulkan::pipeline::StageModule]) -> bool {
+    const OP_FUNCTION: u32 = 54;
+    const OP_DECORATE: u32 = 71;
+    const OP_MEMBER_DECORATE: u32 = 72;
+    const DECORATION_BUILTIN: u32 = 11;
+    const BUILTIN_FRONT_FACING: u32 = 17;
+    stages
+        .iter()
+        .filter(|s| s.stage == metal2vulkan::vk::ShaderStage::FRAGMENT)
+        .any(|s| {
+            let words = &s.spirv;
+            let mut i = 5usize; // SPIR-V 5-word header
+            while i < words.len() {
+                let head = words[i];
+                let count = (head >> 16) as usize;
+                let op = head & 0xffff;
+                if count == 0 || i + count > words.len() || op == OP_FUNCTION {
+                    break;
+                }
+                if (op == OP_DECORATE
+                    && count >= 4
+                    && words[i + 2] == DECORATION_BUILTIN
+                    && words[i + 3] == BUILTIN_FRONT_FACING)
+                    || (op == OP_MEMBER_DECORATE
+                        && count >= 5
+                        && words[i + 3] == DECORATION_BUILTIN
+                        && words[i + 4] == BUILTIN_FRONT_FACING)
+                {
+                    return true;
+                }
+                i += count;
+            }
+            false
+        })
 }
 
 /// The stride source of `pipeline`'s fixed-function vertex binding `binding`, whose stride is set
@@ -2039,6 +2140,21 @@ fn per_bind(pipeline: &RenderPipeline, binding: u32) -> BindingStride {
         end = end.max(attribute.offset.saturating_add(size));
     }
     BindingStride::PerBind { alignment, end }
+}
+
+/// Whether a stage of a pipeline of `sets` before the fragments uses a descriptor of an image or
+/// a texel buffer, the only way of the translator's to a texel ([`Draws::vertex_textures`]). A
+/// tessellation pipeline's control stage, which the layout does not see, reads buffers alone.
+fn vertex_textures(sets: &[DescriptorSetLayout]) -> bool {
+    let buffers = [
+        metal2vulkan::vk::DescriptorType::SAMPLER,
+        metal2vulkan::vk::DescriptorType::UNIFORM_BUFFER,
+        metal2vulkan::vk::DescriptorType::STORAGE_BUFFER,
+    ];
+    (sets.iter().flat_map(|set| &set.bindings)).any(|binding| {
+        let fragment = metal2vulkan::vk::ShaderStageFlags::FRAGMENT;
+        binding.stages.as_raw() & !fragment.as_raw() != 0 && !buffers.contains(&binding.ty)
+    })
 }
 
 /// What the descriptor asks that the runtime does not build. Its tessellation state is not
@@ -2147,6 +2263,30 @@ impl Fixed {
         }
     }
 
+    /// The Vulkan colour blend attachment states of `graphics`.
+    fn blends(graphics: &GraphicsState) -> Vec<vk::PipelineColorBlendAttachmentState> {
+        let factor =
+            |factor: metal2vulkan::vk::BlendFactor| vk::BlendFactor::from_raw(factor.as_raw());
+        let op = |op: metal2vulkan::vk::BlendOp| vk::BlendOp::from_raw(op.as_raw());
+        (graphics.color_blend_attachments().into_iter())
+            .map(|(mask, blend)| {
+                let state = vk::PipelineColorBlendAttachmentState::default()
+                    .color_write_mask(vk::ColorComponentFlags::from_raw(mask.as_raw()));
+                match blend {
+                    Some(blend) => state
+                        .blend_enable(true)
+                        .src_color_blend_factor(factor(blend.src_color))
+                        .dst_color_blend_factor(factor(blend.dst_color))
+                        .color_blend_op(op(blend.color_op))
+                        .src_alpha_blend_factor(factor(blend.src_alpha))
+                        .dst_alpha_blend_factor(factor(blend.dst_alpha))
+                        .alpha_blend_op(op(blend.alpha_op)),
+                    None => state,
+                }
+            })
+            .collect()
+    }
+
     /// The fixed-function state the translator states for `pipeline`.
     fn of(pipeline: &RenderPipeline) -> Fixed {
         let g = &pipeline.graphics;
@@ -2177,26 +2317,7 @@ impl Fixed {
                 offset: attribute.offset,
             })
             .collect();
-        let factor =
-            |factor: metal2vulkan::vk::BlendFactor| vk::BlendFactor::from_raw(factor.as_raw());
-        let op = |op: metal2vulkan::vk::BlendOp| vk::BlendOp::from_raw(op.as_raw());
-        let blends = (g.color_blend_attachments().into_iter())
-            .map(|(mask, blend)| {
-                let state = vk::PipelineColorBlendAttachmentState::default()
-                    .color_write_mask(vk::ColorComponentFlags::from_raw(mask.as_raw()));
-                match blend {
-                    Some(blend) => state
-                        .blend_enable(true)
-                        .src_color_blend_factor(factor(blend.src_color))
-                        .dst_color_blend_factor(factor(blend.dst_color))
-                        .color_blend_op(op(blend.color_op))
-                        .src_alpha_blend_factor(factor(blend.src_alpha))
-                        .dst_alpha_blend_factor(factor(blend.dst_alpha))
-                        .alpha_blend_op(op(blend.alpha_op)),
-                    None => state,
-                }
-            })
-            .collect();
+        let blends = Fixed::blends(g);
         let colors = (g.color_attachments.iter())
             .map(|attachment| {
                 attachment
@@ -2295,7 +2416,7 @@ fn lowered_content(
     let entries = &core.entries;
     let mut variant = VariantKey::new();
     variant.depth_range_fold = fold;
-    variant.input_attachments = inputs && !core.feedback_loop;
+    variant.input_attachments = inputs && core.render_pass_inputs;
     variant.tile_image_attachments = core.tile_image_color_read;
     let mut keys = translating(core, TranslatorCall::Render, || {
         (core.translator).render_variant_key(descriptor, &variant, budget, entries)
@@ -2417,6 +2538,83 @@ struct Content {
     mesh: Option<MeshThreads>,
 }
 
+/// Whether `error` is the translator refusing a `bare` (no-inputs) lowering because the fragment
+/// shader requires in-place input attachments (an `RGB10A8_2P_XR10` alpha-plane framebuffer fetch
+/// without `VK_EXT_attachment_feedback_loop_layout`, or a shader-emulated extended-range blend
+/// that requires in-place input attachments): the own-inputs lowering already succeeded through set
+/// 3's input attachments, so the content keeps its own-inputs form alone (`Draws::needs_own_inputs`).
+fn is_in_place_only_refusal(error: &Error) -> bool {
+    let Error::Translation { error: inner, .. } = error else {
+        return false;
+    };
+    if matches!(
+        inner,
+        metal2vulkan::error::Error::NeedsInput(
+            metal2vulkan::error::RuntimeInput::OrderedColorInput
+        )
+    ) {
+        return true;
+    }
+    let metal2vulkan::error::Error::Unsupported(u) = inner else {
+        return false;
+    };
+    (u.feature == metal2vulkan::error::Feature::FramebufferFetch
+        && u.needs
+            == metal2vulkan::error::Needs::AnyOf(vec![vec![
+                metal2vulkan::error::Capability::Feature(
+                    metal2vulkan::device::VkFeature::AttachmentFeedbackLoopLayout,
+                ),
+            ]]))
+        || (u.feature == metal2vulkan::error::Feature::Format
+            && u.needs == metal2vulkan::error::Needs::NotImplemented
+            && matches!(
+                u.cause,
+                None | Some(metal2vulkan::error::Cause::Format(
+                    metal2vulkan::error::FormatCause::TwoPlaneBlend
+                ))
+            ))
+}
+
+// The ordered input variant already linked. Without that input, BGR10_XR and
+// BGRA10_XR fall back to fixed-function blending at link time and may need a
+// second output (SRC1_COLOR, SRC1_ALPHA).
+// Keep the ordered variant alone, just as for an input-only lowering.
+fn bare_needs_dual_source(error: &metal2vulkan::error::Error) -> bool {
+    use metal2vulkan::device::VkFeature;
+    use metal2vulkan::error::{Capability, Feature, Needs};
+    let metal2vulkan::error::Error::Unsupported(u) = error else {
+        return false;
+    };
+    use metal2vulkan::metal::PixelFormat;
+    let extended = matches!(
+        u.attachment_format,
+        Some(PixelFormat::BGR10XR | PixelFormat::BGRA10XR)
+    );
+    extended
+        && u.feature == Feature::DualSourceBlending
+        && u.needs == Needs::AnyOf(vec![vec![Capability::Feature(VkFeature::DualSrcBlend)]])
+}
+
+#[test]
+fn bare_dual_source_is_specific_to_the_extended_range_unorm_formats() {
+    use metal2vulkan::device::VkFeature;
+    use metal2vulkan::error::{Capability, Feature, Unsupported};
+    use metal2vulkan::metal::PixelFormat;
+    let mut refusal = Unsupported::needs(
+        Feature::DualSourceBlending,
+        Capability::Feature(VkFeature::DualSrcBlend),
+    );
+    assert!(!bare_needs_dual_source(&refusal.clone().into()));
+    refusal.attachment_format = Some(PixelFormat::RGBA16Float);
+    assert!(!bare_needs_dual_source(&refusal.clone().into()));
+    refusal.attachment_format = Some(PixelFormat::BGRA10XR);
+    assert!(bare_needs_dual_source(&refusal.clone().into()));
+    refusal.attachment_format = Some(PixelFormat::BGR10XR);
+    assert!(bare_needs_dual_source(&refusal.clone().into()));
+    refusal.feature = Feature::Format;
+    assert!(!bare_needs_dual_source(&refusal.into()));
+}
+
 impl RenderCompiled {
     /// The translation of `lowered`, a descriptor whose `Function` stages are lowered
     /// ([`lower_stages`], [`recorded`]) for `content` ([`content`](Self::content)), its fragment
@@ -2437,14 +2635,21 @@ impl RenderCompiled {
             translator.compile_render_pipeline(lowered, budget)
         })
         .map_err(Error::translation)?;
-        let bare = match !core.feedback_loop && reads_input_attachments(&pipeline.layout.sets) {
-            true => {
-                let bare = bare()?;
-                let compiled = translating(core, of, || {
-                    translator.compile_render_pipeline(&bare, budget)
-                });
-                Some(compiled.map_err(Error::translation)?)
-            }
+        let bare = match core.render_pass_inputs && reads_input_attachments(&pipeline.layout.sets) {
+            true => match bare() {
+                Ok(bare) => {
+                    let compiled = translating(core, of, || {
+                        translator.compile_render_pipeline(&bare, budget)
+                    });
+                    match compiled {
+                        Ok(pipeline) => Some(pipeline),
+                        Err(error) if bare_needs_dual_source(&error) => None,
+                        Err(error) => return Err(Error::translation(error)),
+                    }
+                }
+                Err(error) if is_in_place_only_refusal(&error) => None,
+                Err(error) => return Err(error),
+            },
             false => None,
         };
         // Metal makes no pipeline of a vertex function that writes `[[point_size]]` under the line
@@ -2546,8 +2751,18 @@ impl RenderCompiled {
             .supports_non_zero_first_instance;
         let window = translator.profile().push_window();
         let window = (nonzero_first_instance, window);
-        let (draws, (numbered, constexprs)) =
-            draws(pipeline, window, content.made_for.0, mesh.is_some())?;
+        let occupancy = !translator
+            .profile()
+            .enabled()
+            .features
+            .contains(&metal2vulkan::device::VkFeature::NullDescriptor);
+        let (mut draws, (numbered, constexprs)) = draws(
+            pipeline,
+            window,
+            content.made_for.0,
+            mesh.is_some(),
+            occupancy,
+        )?;
         // Set 2 is in a pipeline's layout only on a device that holds its layout, whose profile
         // makes such a texture.
         if draws.planes && core.planes_layout.is_none() {
@@ -2619,27 +2834,46 @@ impl RenderCompiled {
             ..Fixed::of(pipeline)
         };
         let made = (|| {
-            if core.feedback_loop {
+            if !core.render_pass_inputs {
                 return Ok((None, None));
             }
             let passes = &core.render_passes;
             let pass = passes.compat(core, &fixed.form(), true)?;
             let bare_pass = passes.compat(core, &fixed.form(), false)?;
             let twin = words.is_some();
-            let modules = match (draws.inputs, bare) {
-                (false, _) => None,
-                (true, Some(bare)) => {
-                    Some(Bare::modules(core, bare, &draws, (window, twin), &content)?)
+            let bare = match (draws.inputs, bare) {
+                (true, None) => {
+                    // The fragment stage requires in-place input attachments (no `bare` variant
+                    // exists without `VK_EXT_attachment_feedback_loop_layout`); draws on a
+                    // no-inputs pass are refused at encode time.
+                    draws.needs_own_inputs = true;
+                    None
                 }
-                (true, None) => return Err(draw_input(DrawInputCause::DescriptorSet)),
+                (inputs_used, bare_pipe) => {
+                    let (modules, blends) = match (inputs_used, bare_pipe) {
+                        (false, _) => (None, None),
+                        (true, Some(bare_pipe)) => (
+                            Some(Bare::modules(
+                                core,
+                                bare_pipe,
+                                &draws,
+                                (window, twin),
+                                &content,
+                            )?),
+                            Some(Fixed::blends(&bare_pipe.graphics)),
+                        ),
+                        (true, None) => unreachable!(),
+                    };
+                    Some(Box::new(Bare {
+                        pass: bare_pass,
+                        modules,
+                        blends,
+                        cells: Cells::default(),
+                        word_cells: Cells::default(),
+                    }))
+                }
             };
-            let bare = Bare {
-                pass: bare_pass,
-                modules,
-                cells: Cells::default(),
-                word_cells: Cells::default(),
-            };
-            Ok((Some(pass), Some(Box::new(bare))))
+            Ok((Some(pass), bare))
         })();
         let (pass, bare) = match made {
             Ok(made) => made,
@@ -2870,6 +3104,16 @@ impl RenderCompiled {
                 None => own,
             },
             _ => own,
+        }
+    }
+
+    /// The colour blend attachment states of the own inputs form where `inputs`, else of the no
+    /// inputs form ([`Bare::blends`], falling back to [`Fixed::blends`] where the bare form
+    /// shares the own inputs form's blend state).
+    fn blends_of(&self, inputs: bool) -> &[vk::PipelineColorBlendAttachmentState] {
+        match (&self.bare, inputs) {
+            (Some(bare), false) => bare.blends.as_deref().unwrap_or(&self.fixed.blends),
+            _ => &self.fixed.blends,
         }
     }
 
@@ -3242,7 +3486,7 @@ impl RenderCompiled {
             .push_next(&mut linked)
             .layout(self.layout(inputs));
         if let (Some(pass), _) = self.form(inputs) {
-            info = info.render_pass(pass.handle()).subpass(0);
+            info = info.render_pass(pass.handle()).subpass(pass.subpass());
         }
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         lock(&self.handed).push(vk::ShaderStageFlags::empty());
@@ -3392,7 +3636,8 @@ impl RenderCompiled {
             multisample = multisample.push_next(&mut locations);
         }
         let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default();
-        let mut blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&fixed.blends);
+        let mut blend =
+            vk::PipelineColorBlendStateCreateInfo::default().attachments(self.blends_of(inputs));
         if let Some(op) = fixed.logic_op {
             blend = blend.logic_op_enable(true).logic_op(op);
         }
@@ -3463,7 +3708,7 @@ impl RenderCompiled {
                         vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT,
                     );
                 }
-                info.render_pass(pass.handle()).subpass(0)
+                info.render_pass(pass.handle()).subpass(pass.subpass())
             }
             None => info.push_next(&mut rendering),
         };
@@ -3497,24 +3742,50 @@ impl RenderCompiled {
                 vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT,
             ),
         });
-        if subset.is_empty() {
-            return made_through_cache(core, "vkCreateGraphicsPipelines", |cache, feedback| {
+        // What the driver is asked to compile, said where it fails, or for every pipeline where
+        // the modules' words are kept (`M2V_DUMP_SPIRV`, a directory).
+        let described = || {
+            use ash::vk::Handle as _;
+            let modules: Vec<String> = (stages.iter())
+                .map(|s| format!("{:x}:{:#x}", s.module.as_raw(), s.stage.as_raw()))
+                .collect();
+            let colors: Vec<i32> = fixed.colors.iter().map(|f| f.as_raw()).collect();
+            format!(
+                "modules {modules:?} colors {colors:?} depth {} stencil {} samples {} topology {} pass {} inputs {reads_inputs}",
+                fixed.depth.as_raw(),
+                fixed.stencil.as_raw(),
+                fixed.samples.as_raw(),
+                topology.as_raw(),
+                pass.is_some(),
+            )
+        };
+        let kept = std::env::var_os("M2V_DUMP_SPIRV").is_some();
+        if kept {
+            eprintln!("metal2vulkan: pipeline: {}", described());
+        }
+        let made = if subset.is_empty() {
+            made_through_cache(core, "vkCreateGraphicsPipelines", |cache, feedback| {
                 let info = info.push_next(feedback);
                 // SAFETY: the modules, the layout and the cache are the device's; each module
                 // holds its constants fixed; the formats are the attachments' the translator maps
                 // for the device, for the features device creation enabled; the feedback is
                 // Vulkan 1.3's.
                 unsafe { core.device.create_graphics_pipelines(cache, &[info], None) }
-            });
+            })
+        } else {
+            let mut library = vk::GraphicsPipelineLibraryCreateInfoEXT::default().flags(subset);
+            let info = (info.flags(vk::PipelineCreateFlags::LIBRARY_KHR)).push_next(&mut library);
+            created_through_cache(core, "vkCreateGraphicsPipelines", |cache, feedback| {
+                let info = info.push_next(feedback);
+                // SAFETY: as for a whole pipeline; device creation enabled graphics pipeline
+                // libraries (`Core::pipeline_libraries`), whose subset this is.
+                unsafe { core.device.create_graphics_pipelines(cache, &[info], None) }
+            })
+        };
+        if made.is_err() {
+            eprintln!("metal2vulkan: pipeline not made: {}", described());
         }
-        let mut library = vk::GraphicsPipelineLibraryCreateInfoEXT::default().flags(subset);
-        let info = (info.flags(vk::PipelineCreateFlags::LIBRARY_KHR)).push_next(&mut library);
-        created_through_cache(core, "vkCreateGraphicsPipelines", |cache, feedback| {
-            let info = info.push_next(feedback);
-            // SAFETY: as for a whole pipeline; device creation enabled graphics pipeline
-            // libraries (`Core::pipeline_libraries`), whose subset this is.
-            unsafe { core.device.create_graphics_pipelines(cache, &[info], None) }
-        })
+        made
     }
 }
 
@@ -3573,6 +3844,13 @@ fn stage_module(
     // translator's are, for the features device creation enabled.
     let module = unsafe { core.device.create_shader_module(&info, None) }
         .map_err(Error::vulkan("vkCreateShaderModule"))?;
+    // The module's words, by its handle, where a directory is named to keep them in.
+    if let Some(dir) = std::env::var_os("M2V_DUMP_SPIRV") {
+        use ash::vk::Handle as _;
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let name = format!("{:x}.spv", module.as_raw());
+        let _ = std::fs::write(std::path::Path::new(&dir).join(name), bytes);
+    }
     Ok(Module {
         module,
         entry,
@@ -3977,6 +4255,29 @@ impl RenderPipelineState {
     /// ([`RenderCommandEncoder::execute_commands_in_buffer`](crate::RenderCommandEncoder::execute_commands_in_buffer)).
     pub fn support_indirect_command_buffers(&self) -> bool {
         self.inner.compiled.indirect
+    }
+
+    /// No Metal counterpart: whether draws with this pipeline statically read a colour attachment
+    /// in place (framebuffer fetch or own-pixel colour input), independent of dynamically bound
+    /// fragment textures.
+    pub fn uses_own_inputs(&self) -> bool {
+        let draws = &self.inner.compiled.draws;
+        !draws.fetched.is_empty() || draws.needs_own_inputs || draws.in_place_colors != 0
+    }
+
+    /// No Metal counterpart: bitmasks `(vertex, fragment)` of buffer slots (`0..31`) that draws
+    /// with this pipeline may write. Returns `(u32::MAX, u32::MAX)` if any shader writes through
+    /// an unbound address (`writes_unbound`).
+    pub fn writable_buffer_masks(&self) -> (u32, u32) {
+        let draws = &self.inner.compiled.draws;
+        if draws.writes_unbound {
+            return (u32::MAX, u32::MAX);
+        }
+        let masks = draws.offsets.as_ref().map_or_else(
+            || OffsetLayout::writable_slots(&draws.buffers),
+            |layout| layout.writable,
+        );
+        (masks[VERTEX], masks[FRAGMENT])
     }
 
     /// `maxTotalThreadsPerObjectThreadgroup`: a mesh state's object stage's maximum by Metal's

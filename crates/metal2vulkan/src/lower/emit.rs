@@ -34,7 +34,7 @@
 //! the emitter and surfaced by [`emit_module`] in place of the builder error that aborted the walk.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
 use crate::air::ir::{Body, InstId, InstKind, Value, ValueId, ValueIndex};
@@ -55,7 +55,9 @@ use crate::spirv::builder::constructs::{ArmEnd, ArmFn};
 use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::dead::{remove_dead_keeping, Offer};
 use crate::spirv::error::{BResult, BuildError, Dangling};
-use crate::spirv::ids::{BlockId as SBlockId, DemoteTy, GlobalId, TypeId, Value as SValue, VarId};
+use crate::spirv::ids::{
+    BlockId as SBlockId, DemoteTy, FuncId, GlobalId, TypeId, Value as SValue, VarId,
+};
 use crate::spirv::ir::{
     BinOp, ConstBits, Constant, ConvOp, ExecMode, ExecModel, MemAccess, PushMember, Type,
     TypedModule, ValueOrigin,
@@ -215,6 +217,9 @@ pub struct EmitCx<'a> {
     /// The sampling routines the function's samples call, each defined at its first call
     /// (`sampler::routine`).
     pub(crate) sampling: crate::lower::sampler::routine::Routines,
+    /// The extended-range decode routines the function's sites call, by shape, each defined at
+    /// its first call (`texture::extended_unorm::decoded`).
+    pub(crate) decodes: HashMap<crate::lower::texture::extended_unorm::Routine, FuncId>,
     /// The quad votes and lanes the open SPIR-V block's fragment quad operations made, which its
     /// later ones share (`simd::QuadSeen`).
     pub(crate) quad: Rc<RefCell<crate::lower::simd::QuadSeen>>,
@@ -249,15 +254,9 @@ enum Invariant {
     BlockLine(u32),
     /// A value of a buffer slot's address ([`SlotMemo`]).
     Slot(SlotMemo),
-    /// Value `part` of texture slot `texture`'s extended-range decode for a site of lanes `lanes`
-    /// (`width` of them) ([`EmitCx::extended_decode`]), made from its word in the function's first
-    /// block.
-    Extended {
-        texture: u32,
-        lanes: u32,
-        width: u8,
-        part: u8,
-    },
+    /// Whether the word of the texture slot it holds names an extended-range format held as UNORM
+    /// codes ([`EmitCx::extended_slot`]), made in the function's first block.
+    Extended(u32),
     /// Value `part` of the pixel-coordinate scaling of texture slot `texture` sampled through
     /// runtime sampler slot `sampler` ([`EmitCx::pixel_pair`]), for sites of `lanes` plane lanes
     /// where the value has lanes, made in the function's first block.
@@ -304,6 +303,7 @@ impl<'a> EmitCx<'a> {
             merged: BTreeSet::new(),
             fault: None,
             sampling: Default::default(),
+            decodes: HashMap::new(),
             quad: Default::default(),
         }
     }
@@ -668,32 +668,23 @@ impl<'a> EmitCx<'a> {
         Ok((before, limit))
     }
 
-    /// Texture slot `texture`'s extended-range decode for a site whose value is `width` lanes of
-    /// kind `lanes` (`lower::texture::extended_unorm::Decode`, as its `count` parts): `make`'s
-    /// values, made once in the function's first block from the slot's word, a push field
-    /// [`EmitCx::load_push_fields`] loads there, and constants, so they dominate every site and
-    /// each site of the binding adds its arithmetic and one select, no test of its own.
-    pub(crate) fn extended_decode(
+    /// Whether texture slot `texture`'s word names an extended-range format held as UNORM codes
+    /// (`lower::texture::extended_unorm`), as `make` tests it: made once in the function's first
+    /// block from the word, a push field [`EmitCx::load_push_fields`] loads there, and constants,
+    /// so it dominates every site of the slot and each branches on it.
+    pub(crate) fn extended_slot(
         &mut self,
         fb: &mut FunctionBuilder<'_>,
-        (texture, lanes, width, count): (u32, u32, u8, u8),
-        make: impl FnOnce(&mut Self, &mut FunctionBuilder<'_>) -> BResult<Vec<SValue>>,
-    ) -> BResult<Vec<SValue>> {
-        let key = |part: u8| Invariant::Extended {
-            texture,
-            lanes,
-            width,
-            part,
-        };
-        let recalled: Option<Vec<SValue>> = (0..count).map(|p| self.recall(fb, key(p))).collect();
-        if let Some(parts) = recalled {
-            return Ok(parts);
+        texture: u32,
+        make: impl FnOnce(&mut Self, &mut FunctionBuilder<'_>) -> BResult<SValue>,
+    ) -> BResult<SValue> {
+        let key = Invariant::Extended(texture);
+        if let Some(named) = self.recall(fb, key) {
+            return Ok(named);
         }
-        let made = fb.in_entry_block(|fb| make(self, fb))?;
-        for (part, &v) in (0u8..).zip(&made) {
-            self.remember_at_entry(fb, key(part), v);
-        }
-        Ok(made)
+        let named = fb.in_entry_block(|fb| make(self, fb))?;
+        self.remember_at_entry(fb, key, named);
+        Ok(named)
     }
 
     /// Value `part` of the pixel-coordinate scaling of texture slot `texture` sampled through
@@ -1013,6 +1004,7 @@ impl<'a> Emitter<'a> {
                 merged: BTreeSet::new(),
                 fault: None,
                 sampling: Default::default(),
+                decodes: HashMap::new(),
                 quad: Default::default(),
             },
             vars: None,
@@ -1677,6 +1669,8 @@ pub fn emit_module(e: &Entry, plan: &Plan, m: &mut Meter) -> Result<Emitted, Err
                 .begin_hooks(&fb)
                 // The push fields, the floor's tail folded into them (`EmitCx::fold_tail`).
                 .and_then(|()| em.cx.load_push_fields(&mut fb))
+                // A kernel's threadgroup memory starts at zero, which its threads write first.
+                .and_then(|()| access::local::emit_entry(&mut em.cx, &mut fb))
                 .and_then(|()| dispatch::emit_entry(&mut em.cx, &mut fb))
                 // What the invocation draws before any hook reads an index.
                 .and_then(|()| stage_io::emit_draw_entry(&mut em.cx, &mut fb))

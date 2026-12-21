@@ -461,12 +461,12 @@ fn fetch_inputs(colors: &[Option<ColorAttachmentDescriptor>], p: &DeviceProfile)
     inputs.color_writes = crate::pipeline::color_writes::color_writes(
         0..colors.len() as u32,
         colors,
-        (false, Default::default()),
+        (false, false, Default::default()),
         p,
     );
     inputs.extended_range_colors =
         crate::pipeline::color_writes::extended_range_colors(colors, Default::default());
-    inputs.extended_unorm_colors = crate::pipeline::color_writes::extended_unorm_colors(colors);
+    inputs.extended_unorm_colors = crate::pipeline::color_writes::extended_unorm_colors(colors, p);
     inputs
 }
 
@@ -649,6 +649,164 @@ fn a_fetched_extended_range_attachment_is_refused() {
         }
         other => panic!("{stem}: the guest's pipeline: {:?}", other.map(|_| ())),
     }
+}
+
+/// On a profile without `AttachmentFeedbackLoopLayout` (`moltenvk-m3`), an `RGB10A8_2P_XR10`
+/// alpha-plane framebuffer fetch (`exf_fetch_blend`) still refuses without input attachments, but
+/// succeeds when `LoweringInputs::input_attachments` includes both color 0 and its second plane
+/// (below `IN_PLACE_COLORS`): the fragment declares two `SubpassData` images (color 0 and its
+/// alpha plane at slot 3), pushes no `FetchedPlane`, and validates under `spirv-val`.
+#[test]
+fn a_fetched_two_plane_attachment_reads_its_alpha_plane_through_input_attachments() {
+    use crate::pipeline::sym::PushField;
+    let Some(blend) = fixture("exf_fetch_blend") else {
+        return;
+    };
+    let stem = "moltenvk-m3";
+    let p = profile(stem).expect("profile");
+    assert!(!(p.fields().enabled.features).contains(&VkFeature::AttachmentFeedbackLoopLayout));
+    // [RGB10A8_2P_XR10, RGBA16Float, R32Float] -> alpha plane sits at Vulkan attachment 3 < 4.
+    let attachments = vec![
+        Some(ColorAttachmentDescriptor::new(PixelFormat::RGB10A82PXR10)),
+        Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA16Float)),
+        Some(ColorAttachmentDescriptor::new(PixelFormat::R32Float)),
+    ];
+    let mut inputs = fetch_inputs(&attachments, &p);
+    inputs.input_attachments =
+        crate::pipeline::color_writes::input_attachments(&attachments, false, &p);
+    assert!(
+        inputs.input_attachments.contains_key(&0) && inputs.input_attachments.contains_key(&3),
+        "{stem}: expected input attachments 0 and 3, got {:?}",
+        inputs.input_attachments
+    );
+    let a = compile_with(&blend, "exf_fetch_blend", &p, &inputs)
+        .unwrap_or_else(|e| panic!("{stem}: {e}"));
+    assert_eq!(a.interface.in_place_colors, [0u32], "{stem}");
+    assert!(
+        a.precision.contains(&PrecisionNote::ExtendedRangeFetch),
+        "{stem}: missing ExtendedRangeFetch note"
+    );
+    let fields: Vec<PushField> = (a.interface.push.fields.iter()).map(|f| f.field).collect();
+    assert!(
+        !fields
+            .iter()
+            .any(|f| matches!(f, PushField::FetchedPlane { .. })),
+        "{stem}: own-inputs two-plane fetch should not push FetchedPlane: {fields:?}"
+    );
+    let (_, words) = link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{stem}: {e}"));
+    assert_eq!(
+        subpass_images(&words),
+        1,
+        "{stem}: shared SubpassData float image type"
+    );
+    let has_input = |slot| {
+        a.interface
+            .descriptors
+            .iter()
+            .any(|d| d.slot.kind == crate::pipeline::sym::ResourceKind::InputAttachment(slot))
+    };
+    assert!(
+        has_input(0) && has_input(3),
+        "{stem}: expected InputAttachment(0) and InputAttachment(3) in {:?}",
+        a.interface.descriptors
+    );
+}
+
+/// On a device exposing both `AttachmentFeedbackLoopLayout` and
+/// `RasterizationOrderColorAttachmentAccess` without coherent tile images (e.g. Mesa Turnip):
+/// - with four color attachments (`[RGB10A8_2P_XR10, RGBA16Float, R32Float, RGBA8Unorm]`), the
+///   alpha plane sits at Vulkan slot 4 (past `IN_PLACE_COLORS`), so `exf_fetch_blend` falls back
+///   to `FetchedPlane` through the feedback loop instead of refusing;
+/// - with three color attachments (alpha plane at slot 3), the own-inputs lowering reads both
+///   planes in place (`InputAttachment(0)` and `InputAttachment(3)`) while keeping `FetchedPlane`
+///   so its push fields agree with the `bare` no-inputs variant.
+#[test]
+fn two_plane_alpha_fetch_falls_back_to_feedback_loop_past_input_slot_3() {
+    use crate::device::{Device, VkExtension};
+    use crate::pipeline::sym::{PushField, ResourceKind};
+    let Some(blend) = fixture("exf_fetch_blend") else {
+        return;
+    };
+    let mut desc = crate::pipeline::testing::description("lavapipe").expect("lavapipe");
+    desc.extensions
+        .insert(VkExtension::ExtAttachmentFeedbackLoopLayout);
+    desc.features
+        .insert(VkFeature::AttachmentFeedbackLoopLayout);
+    desc.extensions
+        .insert(VkExtension::ExtRasterizationOrderAttachmentAccess);
+    desc.features
+        .insert(VkFeature::RasterizationOrderColorAttachmentAccess);
+    desc.features
+        .remove(&VkFeature::ShaderTileImageColorReadAccess);
+    let device = Device::from_queries(desc).expect("device");
+    let p = device.profile();
+
+    // 4 color attachments: alpha plane occupies Vulkan attachment 4 (>= IN_PLACE_COLORS).
+    let four = vec![
+        Some(ColorAttachmentDescriptor::new(PixelFormat::RGB10A82PXR10)),
+        Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA16Float)),
+        Some(ColorAttachmentDescriptor::new(PixelFormat::R32Float)),
+        Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm)),
+    ];
+    let mut inputs = fetch_inputs(&four, p);
+    inputs.input_attachments = crate::pipeline::color_writes::input_attachments(&four, false, p);
+    assert!(
+        inputs.input_attachments.contains_key(&0) && !inputs.input_attachments.contains_key(&4),
+        "slot 4 sits past IN_PLACE_COLORS: {:?}",
+        inputs.input_attachments
+    );
+    let a = compile_with(&blend, "exf_fetch_blend", p, &inputs)
+        .expect("4-color two-plane alpha fetch must fall back to feedback loop");
+    assert!(
+        a.interface.in_place_colors.is_empty(),
+        "slot-4 alpha plane cannot read in place"
+    );
+    assert!(
+        a.interface
+            .push
+            .fields
+            .iter()
+            .any(|f| matches!(f.field, PushField::FetchedPlane { color: 0 })),
+        "falls back to FetchedPlane"
+    );
+    link_and_validate(&a, p).expect("4-color fallback spirv-val");
+
+    // 3 color attachments: alpha plane occupies Vulkan attachment 3 (< IN_PLACE_COLORS).
+    let three = vec![
+        Some(ColorAttachmentDescriptor::new(PixelFormat::RGB10A82PXR10)),
+        Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA16Float)),
+        Some(ColorAttachmentDescriptor::new(PixelFormat::R32Float)),
+    ];
+    let mut own_inputs = fetch_inputs(&three, p);
+    own_inputs.input_attachments =
+        crate::pipeline::color_writes::input_attachments(&three, false, p);
+    let own = compile_with(&blend, "exf_fetch_blend", p, &own_inputs)
+        .expect("3-color own-inputs two-plane fetch");
+    assert_eq!(own.interface.in_place_colors, [0u32]);
+    let has_input = |slot| {
+        own.interface
+            .descriptors
+            .iter()
+            .any(|d| d.slot.kind == ResourceKind::InputAttachment(slot))
+    };
+    assert!(has_input(0) && has_input(3));
+    assert!(own
+        .interface
+        .push
+        .fields
+        .iter()
+        .any(|f| matches!(f.field, PushField::FetchedPlane { color: 0 })));
+    link_and_validate(&own, p).expect("3-color own-inputs spirv-val");
+
+    let bare_inputs = fetch_inputs(&three, p);
+    let bare = compile_with(&blend, "exf_fetch_blend", p, &bare_inputs)
+        .expect("3-color bare two-plane fetch");
+    assert!(bare.interface.in_place_colors.is_empty());
+    assert_eq!(
+        own.interface.push.fields.len(),
+        bare.interface.push.fields.len()
+    );
+    link_and_validate(&bare, p).expect("3-color bare spirv-val");
 }
 
 /// A read of an `RGB10A8_2P_XR10` color 0 whose function may use its alpha lane
@@ -1308,9 +1466,9 @@ fn every_access_inside_the_interlock_is_coherent() {
         }
     }
     // Every kind is checked under each model that can hold it (`GLSL450` has no coherent device
-    // address, and a render stage no bound buffer).
+    // address). A fragment may read the descriptor occupancy buffer.
     assert!(
-        seen[0][0] == 0 && seen[0][1] == 0 && seen[0][2] > 0,
+        seen[0][0] > 0 && seen[0][1] == 0 && seen[0][2] > 0,
         "{seen:?}"
     );
     assert!(seen[1][1] > 0 && seen[1][2] > 0, "{seen:?}");
@@ -1532,6 +1690,125 @@ fn own_pixel_reads_take_their_colours_input_where_the_word_says_so() {
             let (_, words) = link_and_validate(&b, &p).unwrap_or_else(|e| panic!("{what}: {e}"));
             assert_eq!(subpass_images(&words), 0, "{what}: plain");
         }
+    }
+}
+
+/// A module of two fragment functions over colors 0 and 1 of the four-lane `scalar` type the
+/// source names `name`: `save` reads color 0 and returns it as color 1 alone, and `pass` returns
+/// it as both.
+fn saving_module(scalar: &str, name: &str) -> String {
+    let lanes = format!("<4 x {scalar}>");
+    format!(
+        r#"target datalayout = "e-p:64:64-i1:8:8-i8:8-i16:16-i32:32-i64:64-v128:128:128"
+target triple = "air64_v28-apple-macosx26.0.0"
+
+define <{{ {lanes} }}> @save({lanes} %below) memory(none) {{
+  %a = insertvalue <{{ {lanes} }}> poison, {lanes} %below, 0
+  ret <{{ {lanes} }}> %a
+}}
+
+define <{{ {lanes}, {lanes} }}> @pass({lanes} %below) memory(none) {{
+  %a = insertvalue <{{ {lanes}, {lanes} }}> poison, {lanes} %below, 0
+  %b = insertvalue <{{ {lanes}, {lanes} }}> %a, {lanes} %below, 1
+  ret <{{ {lanes}, {lanes} }}> %b
+}}
+
+!air.fragment = !{{!0, !1}}
+!air.version = !{{!7}}
+!air.language_version = !{{!8}}
+!air.compile_options = !{{!9}}
+!0 = !{{ptr @save, !2, !5}}
+!1 = !{{ptr @pass, !3, !5}}
+!2 = !{{!4}}
+!3 = !{{!10, !4}}
+!4 = !{{!"air.render_target", i32 1, i32 0, !"air.arg_type_name", !"{name}"}}
+!5 = !{{!6}}
+!6 = !{{i32 0, !"air.render_target", i32 0, !"air.arg_type_name", !"{name}", !"air.arg_name", !"below"}}
+!7 = !{{i32 2, i32 8, i32 0}}
+!8 = !{{!"Metal", i32 4, i32 0, i32 0}}
+!9 = !{{!"air.compile.framebuffer_fetch_enable"}}
+!10 = !{{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"{name}"}}"#
+    )
+}
+
+/// A color a fragment function reads in place and returns nothing for is stored as it was read
+/// (`LoweringInputs::kept_colors`), so that a driver that orders an input attachment's read after
+/// the writes of the attachments its draw writes alone orders this one: the interface names the
+/// color, and the pipeline gives its attachment every channel and no blend, under Metal's mask of
+/// none and Metal's blend too. A function that returns the color, one compiled without input
+/// attachments and an attachment held as another format's codes keep none.
+#[test]
+fn a_color_read_in_place_and_not_returned_is_stored_as_it_was_read() {
+    use crate::cache::VariantKey;
+    use crate::metal::{BlendFactor, ColorWriteMask};
+    use crate::pipeline::testing::llvm_assemble_text;
+    use crate::spirv::testing::check_words_valid;
+    use crate::vk::ColorComponentFlags;
+    let mut in_place = VariantKey::new();
+    in_place.input_attachments = true;
+    let Some(examples) = assemble(&engine_dir().join("../examples/runtime_examples.ll")) else {
+        return;
+    };
+    for (scalar, name, format, kept) in [
+        ("float", "float4", PixelFormat::BGRA8Unorm, true),
+        ("i32", "uint4", PixelFormat::RGBA32Uint, true),
+        ("i32", "int4", PixelFormat::RGBA16Sint, true),
+        ("float", "float4", PixelFormat::BGR10XR, false),
+    ] {
+        let mut to_ones = 0;
+        let module = match llvm_assemble_text(&saving_module(scalar, name)) {
+            Ok(bitcode) => bitcode,
+            Err(AssembleError::Missing(why)) => {
+                eprintln!("SKIPPED: {why}");
+                return;
+            }
+            Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}: {why}"),
+        };
+        for stem in ["lavapipe", "intel-irisxe-anv"] {
+            let device = committed_device(stem);
+            let compile = |function: &str, variant: &VariantKey, to_one: bool| {
+                let vertex = library_function(&examples, "colored_vertex");
+                let mut d = RenderPipelineDescriptor::new(StageSource::Function(vertex));
+                let fragment = library_function(&module, function);
+                d.fragment = Some(StageSource::Function(fragment));
+                let mut below = ColorAttachmentDescriptor::new(format);
+                if scalar == "float" {
+                    below.blending_enabled = true;
+                    below.source_rgb_blend_factor = BlendFactor::One;
+                    below.destination_rgb_blend_factor = BlendFactor::One;
+                }
+                below.write_mask = ColorWriteMask::NONE;
+                d.color_attachments[0] = Some(below);
+                d.color_attachments[1] = Some(ColorAttachmentDescriptor::new(format));
+                d.alpha_to_one = to_one;
+                let p = (device.compile_render_variant(&d, variant, &Budget::standard()))
+                    .unwrap_or_else(|e| panic!("{stem}: {name} {function}: {e:?}"));
+                for m in &p.stages {
+                    check_words_valid(&m.spirv, &p.requirements, device.profile())
+                        .unwrap_or_else(|e| panic!("{stem}: {name} {function}: {e}"));
+                }
+                p.graphics.color_attachments[0].expect("color 0's state")
+            };
+            let what = format!("{stem}: {name}");
+            let state = compile("save", &in_place, false);
+            let all = ColorComponentFlags::known_bits();
+            match kept {
+                true => assert_eq!((state.write_mask, state.blend), (all, None), "{what}"),
+                false => assert!(state.write_mask.is_empty(), "{what}"),
+            }
+            let plain = compile("save", &VariantKey::new(), false);
+            assert!(plain.write_mask.is_empty(), "{what}: without inputs");
+            let returned = compile("pass", &in_place, false);
+            assert!(returned.write_mask.is_empty(), "{what}: returned");
+            // Alpha to one stores 1 over the alpha of every output, the texel read among them.
+            let features = &device.profile().fields().enabled.features;
+            if features.contains(&VkFeature::AlphaToOne) {
+                let to_one = compile("save", &in_place, true);
+                assert!(to_one.write_mask.is_empty(), "{what}: alpha to one");
+                to_ones += 1;
+            }
+        }
+        assert!(to_ones > 0, "{name}: no device with alpha to one");
     }
 }
 

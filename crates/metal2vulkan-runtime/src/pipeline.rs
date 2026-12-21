@@ -1881,8 +1881,21 @@ pub(crate) fn created_through_cache(
 ) -> Result<vk::Pipeline, Error> {
     let creation = cache::creation(core);
     let cache = creation.handle();
-    let made = timed_creation(core, |feedback| create(cache, feedback));
+    // A driver whose compiler faults over the shader (Android's run in this process) fails the
+    // one pipeline, not the process.
+    let made =
+        crate::driver_guard::guarded(|| timed_creation(core, |feedback| create(cache, feedback)));
     drop(creation);
+    let made = match made {
+        Ok(made) => made,
+        Err(signal) => {
+            eprintln!("metal2vulkan: the driver ended {call} with signal {signal}: the pipeline is not made");
+            return Err(Error::Vulkan {
+                call,
+                result: vk::Result::ERROR_UNKNOWN,
+            });
+        }
+    };
     Ok(made.map_err(|(_, result)| Error::Vulkan { call, result })?[0])
 }
 
@@ -1927,6 +1940,7 @@ pub(crate) fn interface(
     pipeline: &ComputePipeline,
     required_size: Option<[u32; 3]>,
     window: u32,
+    occupancy: bool,
 ) -> Result<Interface, KernelInputKind> {
     let translated = &pipeline.interface;
     let stage = &pipeline.stage;
@@ -1949,7 +1963,7 @@ pub(crate) fn interface(
         (
             views.is_none()
                 || !(pipeline.layout.sets.iter())
-                    .all(|set| robust && set.set == 0 || of_the_device(set)),
+                    .all(|set| robust && set.set == 0 || of_the_device(set, occupancy)),
             KernelInputKind::DescriptorSet,
         ),
         (
@@ -2417,12 +2431,28 @@ pub(crate) fn kernel_robustness(
 /// `Core::inputs_layout`), which only a device without the attachment feedback loop holds: a
 /// content of a pipeline whose fragment function reads one is lowered only there
 /// (`VariantKey::input_attachments`).
-pub(crate) fn of_the_device(set: &DescriptorSetLayout) -> bool {
+pub(crate) fn is_set1_binding(
+    binding: u32,
+    ty: vk::DescriptorType,
+    count: u32,
+    occupancy: bool,
+) -> bool {
+    BINDINGS.contains(&(binding, ty, count))
+        || (occupancy
+            && (binding, ty, count)
+                == (
+                    metal2vulkan::pipeline::OCCUPANCY_BINDING,
+                    vk::DescriptorType::STORAGE_BUFFER,
+                    1,
+                ))
+}
+
+pub(crate) fn of_the_device(set: &DescriptorSetLayout, occupancy: bool) -> bool {
     match set.set {
         1 => set.bindings.iter().all(|binding| {
             let ty: vk::DescriptorType = binding.ty.into();
             binding.source == BindingSource::IdentityArray
-                && BINDINGS.contains(&(binding.binding, ty, binding.count))
+                && is_set1_binding(binding.binding, ty, binding.count, occupancy)
         }),
         SECOND_PLANE_SET => set.bindings.iter().all(|binding| {
             let ty: vk::DescriptorType = binding.ty.into();
@@ -3118,14 +3148,17 @@ impl Compiled {
         need: Need<'_>,
     ) -> Option<(&Kernel, Module, [u32; 3], Lengths)> {
         let interface = &self.whole.interface;
-        if size_checked(interface, size).is_err() || !interface.has_effects {
+        let direct = dispatch.direct(size);
+        if size_checked(interface, &self.form, direct.is_some(), size).is_err()
+            || !interface.has_effects
+        {
             return None;
         }
         if interface.imageblock.is_some() && imageblock_checked(set.imageblock).is_err() {
             return None;
         }
         let max = self.core.limits.max_shared_memory;
-        let (choice, module, kernel) = decide(self, dispatch.direct(size), size, max, need).ok()?;
+        let (choice, module, kernel) = decide(self, direct, size, max, need).ok()?;
         if (choice.direct).is_some_and(|(_, groups, _)| groups.contains(&0)) {
             return None;
         }
@@ -3168,7 +3201,13 @@ impl Kernel {
         required_size: Option<[u32; 3]>,
     ) -> Result<Kernel, KernelInputKind> {
         let window = core.translator.profile().push_window();
-        let interface = interface(&pipeline, required_size, window)?;
+        let occupancy = !core
+            .translator
+            .profile()
+            .enabled()
+            .features
+            .contains(&metal2vulkan::device::VkFeature::NullDescriptor);
+        let interface = interface(&pipeline, required_size, window, occupancy)?;
         // Set 2 is in a pipeline's layout only on a device that holds its layout, whose profile
         // makes such a texture.
         if interface.planes && core.planes_layout.is_none() {

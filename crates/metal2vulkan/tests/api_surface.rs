@@ -311,6 +311,13 @@ surface! {
         fn heap_sampler_capacity;
         fn heap_unused_while_pending;
         const SECOND_PLANE_SET;
+        const OCCUPANCY_BINDING;
+        const OCCUPANCY_SAMPLED_WORD_BASE;
+        const OCCUPANCY_STORAGE_WORD_BASE;
+        const OCCUPANCY_UNIFORM_TEXEL_WORD_BASE;
+        const OCCUPANCY_STORAGE_TEXEL_WORD_BASE;
+        const OCCUPANCY_SECOND_PLANE_WORD_BASE;
+        const OCCUPANCY_WORDS;
         const INPUT_ATTACHMENT_SET;
         const IN_PLACE_COLORS;
         const IN_PLACE;
@@ -599,6 +606,7 @@ surface! {
         fn ycbcr_pass_refused;
         fn ycbcr_clear;
         fn extended_unorm_clear;
+        fn extended_unorm_exchanged;
         fn normalized_color;
         fn second_plane;
         fn second_plane_clear;

@@ -477,6 +477,10 @@ pub fn function_key(
     if inputs.tile_image_attachments {
         h.bytes(b"tile-image-attachments");
     }
+    if !inputs.kept_colors.is_empty() {
+        h.bytes(b"kept-colors")
+            .bytes(format!("{:?}", inputs.kept_colors).as_bytes());
+    }
     // Appended only when set: a function compiled without the rows form keeps its key.
     if inputs.texture_rows {
         h.bytes(b"texture-rows");

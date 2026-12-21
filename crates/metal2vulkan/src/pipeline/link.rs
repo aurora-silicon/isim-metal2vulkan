@@ -20,8 +20,8 @@
 //!   heap set serves every command buffer.
 //! - **Input attachments.** Set 3 exists exactly when the fragment stage reads an input attachment
 //!   (`ResourceKind::InputAttachment`, `VariantKey::input_attachments`): binding `c` colour `c`'s,
-//!   of input attachment index `c` ([`INPUT_ATTACHMENT_SET`]). Set 2 is then the second-plane
-//!   array, or empty where no stage reads one.
+//!   of input attachment index `c` ([`INPUT_ATTACHMENT_SET`]). Sets 1 and 2 are then held empty
+//!   where no stage reads a heap array or a second plane.
 //! - **Specialization ids** are numbered densely in [`SpecKey`] order over the pipeline; a key two
 //!   stages declare gets one id.
 //! - **Locations** ([`varyings`]) from each stage's stage-IO contract: attributes densely by index,
@@ -516,12 +516,12 @@ fn render_state(
     let mut gs = graphics::graphics_state(r, (geometry, fs), vi, ts, p)?;
     // The color writes the fragment rounds against this pipeline's attachments, once the
     // descriptor's checks of its outputs passed.
-    crate::pipeline::color_writes::check(
-        fragment,
-        &r.color_attachments,
-        (r.alpha_to_coverage, r.texture_write_rounding_mode),
-        p,
-    )?;
+    let modes = (
+        r.alpha_to_coverage,
+        r.alpha_to_one,
+        r.texture_write_rounding_mode,
+    );
+    crate::pipeline::color_writes::check(fragment, &r.color_attachments, modes, p)?;
     gs.color_outputs = color_outputs(fs)?;
     gs.interpolates_at_sample =
         fragment.is_some_and(|f| graphics::interpolates_at_sample(&f.module.words));
@@ -537,12 +537,12 @@ fn conversion_notes(
     fragment: Option<&FunctionArtifact>,
     p: &DeviceProfile,
 ) -> Vec<PrecisionNote> {
-    crate::pipeline::color_writes::conversion_notes(
-        fragment,
-        &r.color_attachments,
-        (r.alpha_to_coverage, r.texture_write_rounding_mode),
-        p,
-    )
+    let modes = (
+        r.alpha_to_coverage,
+        r.alpha_to_one,
+        r.texture_write_rounding_mode,
+    );
+    crate::pipeline::color_writes::conversion_notes(fragment, &r.color_attachments, modes, p)
 }
 
 /// The color attachments fragment stage `fs` writes (`GraphicsState::color_outputs`), bit `n`
@@ -785,8 +785,10 @@ fn layout(
                 )));
             }
             if let ResourceKind::Heap(class) = d.slot.kind {
-                // A heap array's count is link's (the contract states 0).
-                if d.count != 0 {
+                // A heap array's count is link's (the contract states 0); the occupancy buffer is
+                // one storage buffer descriptor (count 1).
+                let expected = u32::from(class == HandleClass::Occupancy);
+                if d.count != expected {
                     return Err(Error::Internal(InternalError::new(
                         InternalKind::Invariant,
                         format!("heap binding {:?} with count {}", d.slot, d.count),
@@ -864,7 +866,7 @@ fn layout(
     let planes_set = second_plane_set(&heap, table, p)?;
     let heap_set = match heap.is_empty() {
         true => None,
-        false => Some(identity_set(&heap, table)?),
+        false => Some(identity_set(&heap, table, p)?),
     };
     if planes_set.is_some() && heap_set.is_none() {
         return Err(Error::Internal(InternalError::new(
@@ -873,16 +875,10 @@ fn layout(
         )));
     }
     let input_set = input_attachment_set(&inputs, table);
-    if input_set.is_some() && heap_set.is_none() {
-        return Err(Error::Internal(InternalError::new(
-            InternalKind::Invariant,
-            "input attachments without set 1's arrays".to_owned(),
-        )));
-    }
     let limits = &p.fields().limits;
     // One set, two with the heap, three with the second planes, four with the input attachments
-    // (set 2 then held empty where no stage reads a second plane): `maxBoundDescriptorSets` is at
-    // least 4 on every Vulkan device; checked anyway.
+    // (sets 1 and 2 then held empty where no stage reads a heap array or a second plane):
+    // `maxBoundDescriptorSets` is at least 4 on every Vulkan device; checked anyway.
     let sets = match input_set.is_some() {
         true => INPUT_ATTACHMENT_SET + 1,
         false => 1 + u32::from(heap_set.is_some()) + u32::from(planes_set.is_some()),
@@ -919,6 +915,14 @@ fn layout(
         bindings,
         flags: vk::DescriptorSetLayoutCreateFlags::empty(),
     }];
+    let heap_set = match (heap_set, input_set.is_some()) {
+        (None, true) => Some(DescriptorSetLayout {
+            set: 1,
+            bindings: Vec::new(),
+            flags: vk::DescriptorSetLayoutCreateFlags::empty(),
+        }),
+        (heap, _) => heap,
+    };
     sets.extend(heap_set);
     let planes_set = match (planes_set, input_set.is_some()) {
         (None, true) => Some(DescriptorSetLayout {
@@ -969,8 +973,8 @@ pub const SECOND_PLANE_SET: u32 = 2;
 /// a render pass object that takes its colour attachments as input attachments too
 /// (`VariantKey::input_attachments`): binding `c` colour `c`'s input attachment, of input
 /// attachment index `c`, below [`IN_PLACE_COLORS`]. Only a layout whose fragment function reads
-/// one has it, after set 2, which such a layout holds empty where its stages read no second
-/// plane.
+/// one has it, after sets 1 and 2, which such a layout holds empty where its stages read no heap
+/// array or second plane.
 pub const INPUT_ATTACHMENT_SET: u32 = 3;
 
 /// The colour attachments a render pass object takes as input attachments of their own index
@@ -1042,12 +1046,29 @@ pub(crate) const IDENTITY_SAMPLERS: u32 = 4_000;
 /// type's binding, as the variables of one set and binding may be (Vulkan's "DescriptorSet and
 /// Binding Assignment"). Bindings 2, 3 and 4 are the sampler arrays of the three uses, each element
 /// the device's sampler of that use made of the sampler whose resource ID holds its index: plain
-/// (2), with depth comparison (3), and for an integer texture (4), every filter nearest. Every
-/// stage sees every array, partially bound, updated after binding and while unused elements are
-/// pending: the floor's features. A second-plane class is set 2's ([`second_plane_set`]).
+/// Set 1's binding of the live-slot occupancy bitset on devices without `nullDescriptor`.
+pub const OCCUPANCY_BINDING: u32 = 7;
+/// Base `u32` word offset in the occupancy buffer for set 1 binding 0 (`SAMPLED_IMAGE`, 131,072 bits).
+pub const OCCUPANCY_SAMPLED_WORD_BASE: u32 = 0;
+/// Base `u32` word offset in the occupancy buffer for set 1 binding 1 (`STORAGE_IMAGE`, 131,072 bits).
+pub const OCCUPANCY_STORAGE_WORD_BASE: u32 = 4096;
+/// Base `u32` word offset in the occupancy buffer for set 1 binding 5 (`UNIFORM_TEXEL_BUFFER`, 65,536 bits).
+pub const OCCUPANCY_UNIFORM_TEXEL_WORD_BASE: u32 = 8192;
+/// Base `u32` word offset in the occupancy buffer for set 1 binding 6 (`STORAGE_TEXEL_BUFFER`, 65,536 bits).
+pub const OCCUPANCY_STORAGE_TEXEL_WORD_BASE: u32 = 10240;
+/// Base `u32` word offset in the occupancy buffer for set 2 binding 0 (`SECOND_PLANE`, 65,536 bits).
+pub const OCCUPANCY_SECOND_PLANE_WORD_BASE: u32 = 12288;
+/// Total `u32` words in the occupancy bitset buffer (64 KiB).
+pub const OCCUPANCY_WORDS: u32 = 16384;
+
+/// Set 1's bindings under the identity domains: the sampled- and storage-texture arrays (bindings
+/// 0 and 1), the uniform and storage texel-buffer arrays (bindings 5 and 6) and the three sampler
+/// arrays: plain (2), with depth comparison (3), and for an integer texture (4), every filter
+/// nearest. On a device without `nullDescriptor`, binding 7 carries the live-slot occupancy bitset.
 fn identity_set(
     heap: &BTreeMap<HandleClass, HeapDecl>,
     table: &mut LinkTable,
+    p: &DeviceProfile,
 ) -> Result<DescriptorSetLayout, Error> {
     for (class, h) in heap {
         let binding = match (h.ty, class) {
@@ -1056,6 +1077,7 @@ fn identity_set(
             (vk::DescriptorType::STORAGE_IMAGE, _) => 1,
             (vk::DescriptorType::UNIFORM_TEXEL_BUFFER, _) => 5,
             (vk::DescriptorType::STORAGE_TEXEL_BUFFER, _) => 6,
+            (vk::DescriptorType::STORAGE_BUFFER, HandleClass::Occupancy) => OCCUPANCY_BINDING,
             (
                 vk::DescriptorType::SAMPLER,
                 HandleClass::Sampler {
@@ -1095,25 +1117,37 @@ fn identity_set(
         flags,
         variables: 0,
     };
+    let mut bindings = vec![
+        array(0, vk::DescriptorType::SAMPLED_IMAGE, IDENTITY_TEXTURES),
+        array(1, vk::DescriptorType::STORAGE_IMAGE, IDENTITY_TEXTURES),
+        array(2, vk::DescriptorType::SAMPLER, IDENTITY_SAMPLERS),
+        array(3, vk::DescriptorType::SAMPLER, IDENTITY_SAMPLERS),
+        array(4, vk::DescriptorType::SAMPLER, IDENTITY_SAMPLERS),
+        array(
+            5,
+            vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
+            IDENTITY_TEXTURES,
+        ),
+        array(
+            6,
+            vk::DescriptorType::STORAGE_TEXEL_BUFFER,
+            IDENTITY_TEXTURES,
+        ),
+    ];
+    if !p.fields().descriptors.null_descriptor {
+        bindings.push(DescriptorBinding {
+            binding: OCCUPANCY_BINDING,
+            ty: vk::DescriptorType::STORAGE_BUFFER,
+            count: 1,
+            stages: vk::ShaderStageFlags::ALL,
+            source: BindingSource::IdentityArray,
+            flags: vk::DescriptorBindingFlags::empty(),
+            variables: 0,
+        });
+    }
     Ok(DescriptorSetLayout {
         set: 1,
-        bindings: vec![
-            array(0, vk::DescriptorType::SAMPLED_IMAGE, IDENTITY_TEXTURES),
-            array(1, vk::DescriptorType::STORAGE_IMAGE, IDENTITY_TEXTURES),
-            array(2, vk::DescriptorType::SAMPLER, IDENTITY_SAMPLERS),
-            array(3, vk::DescriptorType::SAMPLER, IDENTITY_SAMPLERS),
-            array(4, vk::DescriptorType::SAMPLER, IDENTITY_SAMPLERS),
-            array(
-                5,
-                vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
-                IDENTITY_TEXTURES,
-            ),
-            array(
-                6,
-                vk::DescriptorType::STORAGE_TEXEL_BUFFER,
-                IDENTITY_TEXTURES,
-            ),
-        ],
+        bindings,
         flags: vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL,
     })
 }

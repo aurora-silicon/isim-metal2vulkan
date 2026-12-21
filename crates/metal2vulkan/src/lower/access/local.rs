@@ -30,7 +30,7 @@
 //!   never null, so its unsigned or equality compare with the null constant is a constant; a
 //!   private pointer that may be null compares its offset with 0, below every object as Metal's
 //!   null is below every address;
-//! - a `phi` whose constant incoming values are all null takes offset 0 from each;
+//! - a `phi` takes a threadgroup global's planned offset, or 0 for a private null;
 //! - a non-atomic load or store of a scalar or 2–4-lane vector is one word-composed leaf
 //!   (`memory::leaf`) in the arena's word memory (`memory::arena::ArenaMem`), or, in a typed
 //!   object, an `OpLoad`/`OpStore` of the held form through an access chain whose dynamic indices
@@ -101,7 +101,7 @@
 //! Not lowered here (`Unsupported{Lowering(Access), NotImplemented}`): pointers into these homes
 //! stored anywhere else or converted to integers, a compare of pointers into different homes or
 //! of a threadgroup or typed pointer that may be null, a signed compare with null, a phi with a
-//! constant pointer operand other than a private pointer's null, a `select` on a constant
+//! constant pointer operand other than a private pointer's null or a threadgroup arena global, a `select` on a constant
 //! condition, and aggregate accesses.
 //!
 //! **An integer threadgroup address** (`inttoptr` of an integer literal) names a byte of Metal's
@@ -124,6 +124,7 @@ use crate::device::requirements::VkFeature;
 use crate::error::{AccessCause, Capability, Error, Feature, Limit, LowerFamily, Unsupported};
 use crate::lower::emit::EmitCx;
 use crate::lower::select::{Plan, SelectCx};
+use crate::lower::sync::barrier::{memory_model, semantics};
 use crate::memory::alloca::{self, DynLevel, Init, Shape, Step, Strides, TypedPath, TypedTy};
 use crate::memory::arena::{self, Arena, ArenaDecl, ArenaMem, TgDecl, TgShape, TgWords};
 use crate::memory::contain;
@@ -133,13 +134,14 @@ use crate::memory::plan::{ArenaObject, FlatShared};
 use crate::memory::provenance::{map_entry_bytes, ConstForm, OffsetRange, PrivForm, Repr, Root};
 use crate::pipeline::facts::RuntimeFact;
 use crate::pipeline::sym::Stage;
-use crate::spirv::builder::constructs::{ArmEnd, ArmFn};
+use crate::spirv::builder::constructs::{ArmEnd, ArmFn, LoopFn, LoopSpec};
 use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::error::BResult;
 use crate::spirv::ids::{DemoteTy, GlobalId, Value as SValue};
 use crate::spirv::ir::{
-    BinOp, ConstBits, Constant, GlslOp, MemAccess, StorageClass, Type as SType,
+    BinOp, ConstBits, Constant, GlslOp, IoDir, MemAccess, Scope, StorageClass, Type as SType,
 };
+use crate::spv::BuiltIn;
 
 use super::emit::index_u32;
 use super::tile::{KeptCells, KeptMem};
@@ -503,6 +505,8 @@ pub struct TypedObject {
 /// The arenas and typed objects a function uses, fixed while selecting.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LocalPlan {
+    /// Byte offsets of threadgroup globals used as incoming phi constants.
+    pub phi_offsets: BTreeMap<ConstId, u32>,
     /// The threadgroup arena's shape, when a threadgroup pointer is used.
     pub tg: Option<TgShape>,
     /// The private arena's byte size, when a pointer into it is used.
@@ -517,10 +521,13 @@ pub struct LocalPlan {
     pub typed: Vec<TypedObject>,
     /// Each typed object's position in `typed`, so a use finds it in one search, not a scan.
     pub positions: BTreeMap<Home, u32>,
-    /// Whether the threadgroup arena's array and every typed threadgroup object are declared with
-    /// a null initializer, so the function's threadgroup memory reads zero until it writes it
-    /// ([`zero_threadgroup`]).
+    /// Whether the threadgroup arena's array and every typed threadgroup object start at zero, so
+    /// the function's threadgroup memory reads zero until it writes it ([`zero_threadgroup`]): by a
+    /// null initializer, unless `zeroed_by_threads`.
     pub zeroed: bool,
+    /// With `zeroed`: the threadgroup's own threads write the zeros as it starts ([`emit_entry`]),
+    /// and its memory is declared with no initializer. A kernel's, a tile function's apart.
+    pub zeroed_by_threads: bool,
 }
 
 impl LocalPlan {
@@ -742,8 +749,9 @@ fn count_and_init(
     Ok((count, init))
 }
 
-/// Record that the function's threadgroup memory, a `Workgroup` variable, is declared with a null
-/// initializer, so it starts at zero: `Unsupported{ZeroedThreadgroupMemory}` on a profile without
+/// Record that the function's threadgroup memory, a `Workgroup` variable, starts at zero, by a null
+/// initializer or, a kernel's, by its threads' writes ([`emit_entry`]):
+/// `Unsupported{ZeroedThreadgroupMemory}` on a profile without
 /// `shaderZeroInitializeWorkgroupMemory`, which Vulkan requires of any initializer there.
 fn zero_threadgroup(cx: &mut SelectCx<'_>) -> Result<(), Error> {
     let feature = VkFeature::ShaderZeroInitializeWorkgroupMemory;
@@ -754,7 +762,9 @@ fn zero_threadgroup(cx: &mut SelectCx<'_>) -> Result<(), Error> {
         )
         .into());
     }
-    cx.families.access.local.zeroed = true;
+    let by_threads = cx.stage == Stage::Kernel && !super::tile::is_tile(cx);
+    let local = &mut cx.families.access.local;
+    (local.zeroed, local.zeroed_by_threads) = (true, by_threads);
     Ok(())
 }
 
@@ -1162,20 +1172,19 @@ fn arena_null(cx: &SelectCx<'_>, arena: Arena) -> bool {
 }
 
 /// The lowered representation of an arena or typed-object pointer `v`
-/// (`DemoteTy::ArenaOffset`), `None` for any other pointer. A phi with a constant incoming
-/// pointer is refused (its copy would need the constant materialized in the incoming block),
-/// but for the null pointer into an arena that keeps its first word for it, whose copy stores
-/// offset 0.
+/// (`DemoteTy::ArenaOffset`), `None` for any other pointer. Constant incoming pointers must be representable
+/// by a planned threadgroup global offset or the reserved private null offset.
 pub fn lowered_pointer(cx: &SelectCx<'_>, v: Value) -> Result<Option<DemoteTy>, Error> {
     let Some(home) = home_of(cx, v) else {
         return Ok(None);
     };
     if let Some(i) = super::phis::incoming(cx, v)? {
-        let null_only = match home {
+        let accepted = match home {
+            Home::Arena(Arena::Threadgroup) => i.tg_globals_only,
             Home::Arena(arena) => arena_null(cx, arena) && !i.not_null,
             _ => false,
         };
-        if i.constant && !null_only {
+        if i.constant && !accepted {
             return Err(refuse(AccessCause::ConstantOperand));
         }
     }
@@ -1265,16 +1274,123 @@ fn declare_typed(mb: &mut ModuleBuilder, o: &TypedObject, zeroed: bool) -> BResu
     mb.plain_global(class, ty, init)
 }
 
+/// The entry hook of `lower::emit` for a kernel whose threads zero its threadgroup memory
+/// (`LocalPlan::zeroed_by_threads`), ahead of every other: each thread writes its share of the
+/// zeros ([`zero_share`]) and waits for the threadgroup's other threads.
+///
+/// Every thread of the workgroup runs it, the ones that return before the function's body among
+/// them (a partial threadgroup's, `dispatch::emit_entry`), so every word is written, and its
+/// barrier stands in the entry function's own straight line. A null initializer means the same
+/// zeros, which a driver writes at its own cost: ARM's for Mali takes about 140 us of a shader
+/// core for the 11 KiB of one threadgroup of 400 threads (a Mali-G925, `r54p2`), many times what
+/// the kernel takes, where the threads' own writes take a few.
+pub fn emit_entry(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<()> {
+    if !cx.plan.families.access.local.zeroed_by_threads {
+        return Ok(());
+    }
+    let decl: &crate::lower::emit::Declared = cx.decl;
+    let local = &decl.families.access.local;
+    let arena = local.tg.as_ref().and_then(|tg| tg.decl.global);
+    let shared = |(home, global): &(Home, GlobalId)| match home {
+        Home::Shared(_) => Some(*global),
+        _ => None,
+    };
+    let objects: Vec<GlobalId> = (arena.into_iter())
+        .chain(local.typed.iter().filter_map(shared))
+        .collect();
+    let Some(kernel) = decl.families.dispatch.kernel.as_ref() else {
+        return Err(cx.fail("a kernel's threadgroup memory without its declarations"));
+    };
+    let u32_ = fb.module().ty(SType::Int {
+        width: 32,
+        signed: false,
+    })?;
+    let index = (fb.module()).builtin(BuiltIn::LocalInvocationIndex, IoDir::Input, u32_)?;
+    let index = fb.module().global_value(index)?;
+    let thread = fb.load(index, MemAccess::default())?;
+    let size = kernel.running_threads(fb)?;
+    let mut threads = fb.composite_extract(size, &[0])?;
+    for axis in 1..3 {
+        let side = fb.composite_extract(size, &[axis])?;
+        threads = fb.binary(BinOp::IMul, threads, side)?;
+    }
+    for object in objects {
+        zero_share(cx, fb, object, (thread, threads))?;
+    }
+    let flags = crate::air::intrinsics::MemFlags {
+        threadgroup: true,
+        ..Default::default()
+    };
+    let order = crate::spirv::ir::MemoryOrder::AcquireRelease;
+    let sem = semantics(flags, order, memory_model(cx.plan));
+    fb.control_barrier(Scope::Workgroup, Scope::Workgroup, sem)
+}
+
+/// Write thread `thread`'s share of the zeros of `Workgroup` array `object` in a threadgroup of
+/// `threads` threads: its elements `thread`, `thread + threads` and so on, or, of an array of one
+/// array, that one's.
+fn zero_share<'c>(
+    cx: &mut EmitCx<'c>,
+    fb: &mut FunctionBuilder<'_>,
+    object: GlobalId,
+    (thread, threads): (SValue, SValue),
+) -> BResult<()> {
+    let array = |fb: &mut FunctionBuilder<'_>, ty| -> BResult<Option<_>> {
+        Ok(match *fb.module().types().get(ty)? {
+            SType::Array { elem, len, .. } => Some((elem, len)),
+            _ => None,
+        })
+    };
+    let ty = fb.module().global(object)?.pointee;
+    let Some((elem, len)) = array(fb, ty)? else {
+        return Err(cx.fail("threadgroup memory that is not an array"));
+    };
+    let inner = match cx.plan.families.access.local.typed.is_empty() {
+        true => None,
+        false => array(fb, elem)?,
+    };
+    let (elem, len) = inner.unwrap_or((elem, len));
+    let first = k32(fb, 0)?;
+    let zero = fb.module().constant(Constant::Null { ty: elem })?;
+    let zero = fb.module().const_value(zero)?;
+    let len = fb.module().const_value(len)?;
+    let base = fb.module().global_value(object)?;
+    let coherence = crate::lower::sync::memory_model::coherence(cx.plan);
+    let u32_ = fb.value_ty(thread)?;
+    let next = fb.local_var(u32_, None)?;
+    let next = fb.var_ptr(next)?;
+    fb.store(next, thread, MemAccess::default())?;
+    let body: LoopFn<'_, EmitCx<'c>> = Box::new(move |fb, cx, lc| {
+        let at = fb.load(next, MemAccess::default())?;
+        let done = fb.binary(BinOp::UGreaterThanEqual, at, len)?;
+        let exit: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, _| {
+            lc.break_(fb)?;
+            Ok(ArmEnd::Exits)
+        });
+        fb.if_(cx, done, exit, None)?;
+        let element = match inner {
+            Some(_) => fb.access_chain(base, &[first, at])?,
+            None => fb.access_chain(base, &[at])?,
+        };
+        let access = coherence.access(fb, MemAccess::default(), true)?;
+        fb.store(element, zero, access)?;
+        let after = fb.binary(BinOp::IAdd, at, threads)?;
+        fb.store(next, after, MemAccess::default())
+    });
+    fb.loop_(cx, LoopSpec::default(), body)
+}
+
 /// Declare the arenas and typed objects the plan uses.
 pub fn declare(mb: &mut ModuleBuilder, plan: &Plan) -> BResult<LocalDecl> {
     let p = &plan.families.access.local;
+    let null = p.zeroed && !p.zeroed_by_threads;
     let mut typed = Vec::with_capacity(p.typed.len());
     for o in &p.typed {
-        typed.push((o.home, declare_typed(mb, o, p.zeroed)?));
+        typed.push((o.home, declare_typed(mb, o, null)?));
     }
     Ok(LocalDecl {
         tg: match &p.tg {
-            Some(shape) => Some(arena::declare_threadgroup(mb, shape, p.zeroed)?),
+            Some(shape) => Some(arena::declare_threadgroup(mb, shape, null)?),
             None => None,
         },
         private: match p.private {

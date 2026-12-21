@@ -318,6 +318,74 @@ mod on_device {
     /// `OverCause::HostMemoryRestore`. Two reads by a blit, each in a command buffer of its own:
     /// in place, neither copies; copied, each copies the texels' bytes in once and nothing back,
     /// under `OverCause::HostMemory`. The texture counts in
+    /// Whether `device`'s external image query offers a 2D linear or explicit
+    /// `DRM_FORMAT_MOD_LINEAR` image of `format` for host memory's handle
+    /// (`VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT`), importable without a dedicated
+    /// allocation.
+    fn host_linear_importable(device: &crate::Device, format: ash::vk::Format) -> bool {
+        use ash::vk;
+        let core = device.core();
+        let handle = vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT;
+        let usage = vk::ImageUsageFlags::SAMPLED
+            | vk::ImageUsageFlags::TRANSFER_SRC
+            | vk::ImageUsageFlags::TRANSFER_DST;
+        let check_external = |answer: &vk::ExternalImageFormatProperties| {
+            let memory = answer.external_memory_properties;
+            let features = memory.external_memory_features;
+            features.contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
+                && !features.contains(vk::ExternalMemoryFeatureFlags::DEDICATED_ONLY)
+                && memory.compatible_handle_types.contains(handle)
+        };
+        let mut external = vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(handle);
+        let linear = vk::PhysicalDeviceImageFormatInfo2::default()
+            .format(format)
+            .ty(vk::ImageType::TYPE_2D)
+            .tiling(vk::ImageTiling::LINEAR)
+            .usage(usage)
+            .push_next(&mut external);
+        let mut answer = vk::ExternalImageFormatProperties::default();
+        let mut properties = vk::ImageFormatProperties2::default().push_next(&mut answer);
+        // SAFETY: the physical device is the instance's, which is Vulkan 1.3, and the device
+        // enabled external host memory (the caller checked `device.core().imports.host`).
+        let linear_ok = unsafe {
+            (core.instance.vk()).get_physical_device_image_format_properties2(
+                core.physical,
+                &linear,
+                &mut properties,
+            )
+        }
+        .is_ok();
+        if linear_ok && check_external(&answer) {
+            return true;
+        }
+        if !core.exports.modifiers || crate::surface::mod_linear_features(core, format).is_none() {
+            return false;
+        }
+        let mut modifier = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
+            .drm_format_modifier(0)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let mut external = vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(handle);
+        let explicit = vk::PhysicalDeviceImageFormatInfo2::default()
+            .format(format)
+            .ty(vk::ImageType::TYPE_2D)
+            .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+            .usage(usage)
+            .push_next(&mut external)
+            .push_next(&mut modifier);
+        let mut answer = vk::ExternalImageFormatProperties::default();
+        let mut properties = vk::ImageFormatProperties2::default().push_next(&mut answer);
+        // SAFETY: as above, and `core.exports.modifiers` holds.
+        let explicit_ok = unsafe {
+            (core.instance.vk()).get_physical_device_image_format_properties2(
+                core.physical,
+                &explicit,
+                &mut properties,
+            )
+        }
+        .is_ok();
+        explicit_ok && check_external(&answer)
+    }
+
     /// `Metrics::textures_in_place_over_imports` where it is in place alone.
     #[test]
     fn each_device_takes_a_texture_over_host_memory_in_place_by_its_device_type() {
@@ -327,6 +395,10 @@ mod on_device {
                 return;
             };
             let unified = device.has_unified_memory();
+            let offers = host_linear_importable(&device, ash::vk::Format::R8G8B8A8_UNORM);
+            if cfg!(m2v_cpu_icd) {
+                assert!(offers, "{name}: lavapipe offers the linear image");
+            }
             let answer = (device.minimum_linear_texture_alignment(PixelFormat::RGBA8Unorm))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let pitch = ROW.next_multiple_of(answer);
@@ -350,6 +422,28 @@ mod on_device {
             let mut d =
                 TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, WIDTH, HEIGHT);
             d.usage = TextureUsage::SHADER_READ;
+            let copy_cause = (buffer.texture_copy_cause(&d, 0, pitch))
+                .unwrap_or_else(|error| panic!("{name}: texture_copy_cause: {error}"));
+            if !unified || !offers {
+                assert_eq!(
+                    copy_cause,
+                    Some(OverCause::HostMemory),
+                    "{name}: unified {unified}, offers {offers} predicts HostMemory copy"
+                );
+            } else {
+                assert_ne!(
+                    copy_cause,
+                    Some(OverCause::HostMemory),
+                    "{name}: unified and offered does not fail external host-memory check"
+                );
+                if cfg!(m2v_cpu_icd) {
+                    assert_eq!(
+                        copy_cause, None,
+                        "{name}: lavapipe lays the texture in place"
+                    );
+                }
+            }
+            let expect_in_place = copy_cause.is_none();
             let texture = (buffer.new_texture(&d, Some(first), 0, pitch))
                 .unwrap_or_else(|error| panic!("{name}: a texture over host memory: {error}"));
             let in_place = texture.copied_over().is_none();
@@ -374,22 +468,28 @@ mod on_device {
                 ));
             }
             println!(
-                "host_by_type: {name}: unified memory {unified}: in place {in_place}; \
-                 textures_in_place_over_imports +{counted}; restore copies at the make \
-                 {restored}; per read, host-memory copies (count, bytes), restore copies and all \
-                 copies: {reads:?}"
+                "host_by_type: {name}: unified memory {unified}, offers linear host image {offers}, \
+                 copy_cause {copy_cause:?}: in place {in_place}; textures_in_place_over_imports \
+                 +{counted}; restore copies at the make {restored}; per read, host-memory copies \
+                 (count, bytes), restore copies and all copies: {reads:?}"
             );
             assert_eq!(
                 (in_place, counted, restored),
-                (unified, u64::from(unified), 2 * u64::from(unified)),
-                "{name}: unified memory {unified}: in place, counted and restored so"
+                (
+                    expect_in_place,
+                    u64::from(expect_in_place),
+                    2 * u64::from(expect_in_place)
+                ),
+                "{name}: unified memory {unified}, offers {offers}, cause {copy_cause:?}: in place, \
+                 counted and restored so"
             );
             // Host memory's copies, the restore pair's and all.
-            let want = match unified {
+            let host_count = u64::from(copy_cause == Some(OverCause::HostMemory));
+            let want = match expect_in_place {
                 // The restore pair at the make, nothing at a use.
                 true => [(0, 0, 0), (0, 0, 0)],
                 // The copy in at each use, its texels' bytes, and none back.
-                false => [(1, 0, 1), (1, 0, 1)],
+                false => [(host_count, 0, 1), (host_count, 0, 1)],
             };
             for (round, (((count, bytes), restores, all), want)) in
                 reads.iter().zip(want).enumerate()
@@ -397,9 +497,10 @@ mod on_device {
                 assert_eq!(
                     (*count, *restores, *all),
                     want,
-                    "{name}: unified memory {unified}: read {round}'s copies"
+                    "{name}: unified memory {unified}, offers {offers}, cause {copy_cause:?}: read \
+                     {round}'s copies"
                 );
-                if !unified {
+                if host_count == 1 {
                     assert_eq!(*bytes, out_len, "{name}: read {round} copies its texels");
                 }
             }
@@ -525,6 +626,10 @@ mod on_device {
                 return;
             };
             let unified = device.has_unified_memory();
+            let offers = host_linear_importable(&device, ash::vk::Format::R8G8B8A8_UNORM);
+            if cfg!(m2v_cpu_icd) {
+                assert!(offers, "{name}: lavapipe offers the linear image");
+            }
             let answer = (device.minimum_linear_texture_alignment(PixelFormat::RGBA8Unorm))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let pitch = ROW.next_multiple_of(answer);
@@ -550,6 +655,17 @@ mod on_device {
             let mut d =
                 TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, WIDTH, HEIGHT);
             d.usage = TextureUsage::SHADER_READ;
+            let copy_cause = (buffer.texture_copy_cause(&d, 0, pitch))
+                .unwrap_or_else(|error| panic!("{name}: texture_copy_cause: {error}"));
+            if !unified || !offers {
+                assert_eq!(copy_cause, Some(OverCause::HostMemory));
+            } else {
+                assert_ne!(copy_cause, Some(OverCause::HostMemory));
+                if cfg!(m2v_cpu_icd) {
+                    assert_eq!(copy_cause, None);
+                }
+            }
+            let expect_in_place = copy_cause.is_none();
             // A commit on the other queue of a fill of a buffer of its own.
             let commit_other = |value: u8| {
                 let command_buffer = other_queue.command_buffer().expect("a command buffer");
@@ -574,16 +690,15 @@ mod on_device {
                     false => buffer.new_texture(&d, Some(index), 0, pitch),
                     true => buffer.new_texture_in_place(&d, Some(index), 0, pitch),
                 };
-                if in_place_alone && !unified {
+                if in_place_alone && !expect_in_place {
                     let refused = make(index).err();
                     assert!(
                         matches!(
                             refused,
-                            Some(Error::Refused(Refusal::TextureNotInPlace {
-                                cause: OverCause::HostMemory
-                            }))
+                            Some(Error::Refused(Refusal::TextureNotInPlace { cause }))
+                                if Some(cause) == copy_cause
                         ),
-                        "{name}: {call} off unified memory: {refused:?}"
+                        "{name}: {call} when not in place ({copy_cause:?}): {refused:?}"
                     );
                     index += 1;
                     continue;
@@ -596,8 +711,8 @@ mod on_device {
                 let made = counters.metrics();
                 let in_place = texture.copied_over().is_none();
                 assert_eq!(
-                    in_place, unified,
-                    "{name}: {call}: in place on unified memory"
+                    in_place, expect_in_place,
+                    "{name}: {call}: in place when unified ({unified}) and offered ({offers})"
                 );
                 assert_eq!(
                     restore_pair(&before, &made).0,
@@ -909,6 +1024,10 @@ mod on_device {
                 return;
             };
             let unified = device.has_unified_memory();
+            let offers = host_linear_importable(&device, ash::vk::Format::B8G8R8A8_UNORM);
+            if cfg!(m2v_cpu_icd) {
+                assert!(offers, "{name}: lavapipe offers the linear image");
+            }
             let counters = device.counters();
             let first = IndexClass::Texture.range().start;
             (device.grant_indices(IndexClass::Texture, first, 48)).expect("a grant");
@@ -929,6 +1048,17 @@ mod on_device {
             let mut frame =
                 TextureDescriptor::new(TextureType::Type2D, PixelFormat::BGRA8Unorm, width, height);
             frame.usage = TextureUsage::SHADER_READ;
+            let copy_cause = (buffer.texture_copy_cause(&frame, 0, pitch))
+                .unwrap_or_else(|error| panic!("{name}: texture_copy_cause: {error}"));
+            if !unified || !offers {
+                assert_eq!(copy_cause, Some(OverCause::HostMemory));
+            } else {
+                assert_ne!(copy_cause, Some(OverCause::HostMemory));
+                if cfg!(m2v_cpu_icd) {
+                    assert_eq!(copy_cause, None);
+                }
+            }
+            let expect_in_place = copy_cause.is_none();
             let gate = Mutex::new(());
             let told = Handshake::default();
 
@@ -962,14 +1092,14 @@ mod on_device {
                 (made, stamped, held, lost(base, stamped), kept)
             };
 
-            if !unified {
+            if !expect_in_place {
                 let mut fence = Gate::new(&gate, None);
                 let (made, stamped, _, lost, kept) = under_writer(index, Some(&mut fence));
                 index += 1;
                 let texture = made.unwrap_or_else(|error| panic!("{name}: a fenced make: {error}"));
                 assert!(
                     texture.copied_over().is_some(),
-                    "{name}: off unified memory, the counted copy"
+                    "{name}: when not in place, the counted copy"
                 );
                 assert_eq!(
                     (fence.befores, fence.afters, lost),
@@ -988,18 +1118,20 @@ mod on_device {
                 assert!(
                     matches!(
                         refused,
-                        Some(Error::Refused(Refusal::TextureNotInPlace {
-                            cause: OverCause::HostMemory
-                        }))
+                        Some(Error::Refused(Refusal::TextureNotInPlace { cause }))
+                            if Some(cause) == copy_cause
                     ),
-                    "{name}: in place alone off unified memory: {refused:?}"
+                    "{name}: in place alone when not in place ({copy_cause:?}): {refused:?}"
                 );
                 assert_eq!(
                     (fence.befores, fence.afters),
                     (0, 0),
                     "{name}: a refusal as not in place calls no fence"
                 );
-                println!("host_fence: {name}: unified memory false: the counted copy, no fence");
+                println!(
+                    "host_fence: {name}: unified memory {unified}, offers linear host image \
+                     {offers}: the counted copy, no fence"
+                );
                 drop(buffer);
                 drop(import);
                 wait_until(&device, "the release", || released.load(Ordering::SeqCst));
@@ -1156,6 +1288,9 @@ mod on_device {
                 ),
             ];
             for (over, descriptor, rows, shape) in sizes {
+                let in_place = (over.texture_copy_cause(descriptor, 0, rows))
+                    .unwrap_or_else(|error| panic!("{name}: {shape} copy_cause: {error}"))
+                    .is_none();
                 let mut timed = Gate::new(&gate, None);
                 let mut makes = Vec::new();
                 let before = counters.metrics();
@@ -1171,17 +1306,29 @@ mod on_device {
                 let (pairs, _) = restore_pair(&before, &counters.metrics());
                 assert_eq!(
                     (timed.befores, timed.afters, pairs),
-                    (16, 16, 32),
-                    "{name}: {shape}: sixteen fenced makes, each one restore pair"
+                    (
+                        16 * u32::from(in_place),
+                        16 * u32::from(in_place),
+                        32 * u64::from(in_place),
+                    ),
+                    "{name}: {shape}: sixteen fenced makes, each one restore pair when in place"
                 );
                 let mut spans = timed.spans;
                 spans.sort_unstable();
                 makes.sort_unstable();
-                println!(
-                    "host_fence: {name}: a fenced make of {shape} over host memory, 16 times: \
-                     span median {} us, largest {} us; make median {} us, largest {} us",
-                    spans[8], spans[15], makes[8], makes[15]
-                );
+                if spans.len() >= 16 {
+                    println!(
+                        "host_fence: {name}: a fenced make of {shape} over host memory, 16 times: \
+                         span median {} us, largest {} us; make median {} us, largest {} us",
+                        spans[8], spans[15], makes[8], makes[15]
+                    );
+                } else {
+                    println!(
+                        "host_fence: {name}: a fenced make of {shape} over host memory, 16 times \
+                         (copied): make median {} us, largest {} us",
+                        makes[8], makes[15]
+                    );
+                }
             }
             drop((small_buffer, small_import, buffer, import));
             wait_until(&device, "the releases", || {
@@ -1189,6 +1336,84 @@ mod on_device {
             });
             free(mapping);
             free(small_mapping);
+        });
+    }
+
+    /// A short logical buffer inside a larger host-memory import with sentinel bytes immediately
+    /// following the logical buffer: `Buffer::texture_copy_cause` agrees with `Buffer::new_texture`,
+    /// an image whose memory requirements extend past the logical buffer falls back to copying
+    /// (`OverCause::ImageMemory`), and the sentinel bytes past the logical buffer remain untouched.
+    #[test]
+    fn each_device_keeps_host_restore_within_a_short_logical_buffer() {
+        each_device_in_both_forms(Label::HostShortBuffer, |name, _, device| {
+            let Some(&(_, alignment)) = device.core().imports.host.as_ref() else {
+                println!("host_short_buffer: {name}: imports no host memory; skipped");
+                return;
+            };
+            let answer = (device.minimum_linear_texture_alignment(PixelFormat::RGBA8Unorm))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let pitch = ROW.next_multiple_of(answer);
+            let short_len = pitch * u64::from(HEIGHT);
+            let import_len = (short_len + alignment.max(4096)).next_multiple_of(alignment);
+            let (pointer, mapping) = host_memory(import_len, alignment);
+            // Fill logical buffer rows and stamp sentinel bytes immediately after `short_len`.
+            const SENTINEL: u8 = 0xA5;
+            // SAFETY: `pointer` covers `import_len` writable host bytes.
+            unsafe {
+                std::ptr::write_bytes(
+                    pointer.as_ptr().add(short_len as usize),
+                    SENTINEL,
+                    (import_len - short_len) as usize,
+                );
+            }
+            for row in 0..u64::from(HEIGHT) {
+                write_row(pointer, pitch, row, 0x30 + row as u8);
+            }
+            let (release, released) = releasing();
+            // SAFETY: the host allocation lives until after `released` is set.
+            let (import, _) = unsafe { device.import_host_memory(pointer, import_len, release) }
+                .unwrap_or_else(|error| panic!("{name}: an import: {error}"));
+            let buffer =
+                (device.new_buffer(import.id, 0, short_len, None)).expect("a short buffer");
+            let first = IndexClass::Texture.range().start;
+            (device.grant_indices(IndexClass::Texture, first, 1)).expect("a grant");
+            let out_len = ROW * u64::from(HEIGHT);
+            let out_block = (device.take_block(MemoryClass::Shared, out_len))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let out = (device.new_buffer(out_block.id, 0, out_len, None)).expect("a buffer");
+            let queue = device.new_command_queue(4).expect("a queue");
+            let mut d =
+                TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, WIDTH, HEIGHT);
+            d.usage = TextureUsage::SHADER_READ;
+            let predicted = (buffer.texture_copy_cause(&d, 0, pitch))
+                .unwrap_or_else(|error| panic!("{name}: texture_copy_cause: {error}"));
+            let texture = (buffer.new_texture(&d, Some(first), 0, pitch))
+                .unwrap_or_else(|error| panic!("{name}: new_texture: {error}"));
+            let actual = texture.copied_over().map(|(_, copy)| copy.kind.cause);
+            assert_eq!(
+                actual, predicted,
+                "{name}: short logical buffer prediction matches created form"
+            );
+            let got = read(name, &queue, &texture, &out);
+            assert!(
+                got == texels(pointer, pitch),
+                "{name}: texture holds logical buffer texels"
+            );
+            // SAFETY: `pointer` covers `import_len` readable host bytes.
+            let tail = unsafe {
+                std::slice::from_raw_parts(
+                    pointer.as_ptr().add(short_len as usize),
+                    (import_len - short_len) as usize,
+                )
+            };
+            assert!(
+                tail.iter().all(|&b| b == SENTINEL),
+                "{name}: sentinel bytes immediately following the short logical buffer were \
+                 untouched"
+            );
+            drop((queue, texture, out, out_block, buffer, import));
+            wait_until(&device, "the release", || released.load(Ordering::SeqCst));
+            free(mapping);
         });
     }
 }

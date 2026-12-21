@@ -26,7 +26,7 @@ use crate::pipeline::{
 use crate::record::Reach;
 use crate::ring::{Placed, CHUNK};
 use crate::sampler::SamplerState;
-use crate::texture::{Region, StorageGap, Texture, TextureObject};
+use crate::texture::{DeclaredHeaps, Region, StorageGap, Texture, TextureObject};
 use ash::vk;
 use metal2vulkan::metal::format::{integer_channels_word, BICUBIC_TEXELS_UNBOUND};
 use metal2vulkan::metal::TextureUsage;
@@ -306,6 +306,7 @@ pub struct ComputeCommandEncoder {
     imageblock: [u32; 2],
     /// `use_resource` declarations.
     declared: Vec<Declared>,
+    heaps: DeclaredHeaps,
     /// A `use_resource` declaration writes a Shared buffer.
     declared_shared_write: bool,
     /// What the first texture a `use_resource` declaration writes lacks for it: no storage
@@ -568,6 +569,7 @@ impl CommandBuffer {
             threadgroup_lengths: Vec::new(),
             imageblock: [1, 1],
             declared: Vec::new(),
+            heaps: DeclaredHeaps::default(),
             declared_shared_write: false,
             declared_unstored_write: None,
             last: None,
@@ -1053,6 +1055,10 @@ impl ComputeCommandEncoder {
                 if !texture.is_of(building.device.core()) {
                     return Err(Error::Refused(Refusal::OtherDevice));
                 }
+                // An indirect read has no slot at which to specialize the shader.
+                if texture.sampled_codes().is_some() {
+                    return Err(texture.conversion_gap());
+                }
                 // A texture of `Memoryless` storage: plain Metal fails the command buffer.
                 if texture.memoryless() {
                     building.invalid_resource();
@@ -1129,11 +1135,12 @@ impl ComputeCommandEncoder {
     pub fn use_heap(&mut self, heap: BlockId) -> Result<(), Error> {
         let building = self.building();
         let block = building.device.block(heap)?;
-        building.keep_block(&block);
+        building.declare_heap(&block);
         let unmoved = crate::alias::unmoved(building.device.core(), heap);
         if !unmoved.is_empty() {
             building.places(unmoved.iter().map(|place| (Some(place), Access::Read)))?;
         }
+        self.heaps.insert(block);
         Ok(())
     }
 
@@ -1308,7 +1315,8 @@ impl ComputeCommandEncoder {
         let state = &pipeline.inner;
         let inner = &state.compiled;
         let max = inner.whole.interface.max_total_threads;
-        size_checked(&inner.whole.interface, size)?;
+        let direct = matches!(grid, Grid::Direct(..));
+        size_checked(&inner.whole.interface, &inner.form, direct, size)?;
         // A kernel that uses a texture slot holding a texture of `Memoryless` storage: plain
         // Metal fails the command buffer, and the dispatch records nothing.
         if self.memoryless != 0
@@ -1322,6 +1330,9 @@ impl ComputeCommandEncoder {
         // one lives on the device, and so for a texture held in two planes: a change of either
         // decides the content again.
         let float_handles = inner.whole.interface.handle_float_images;
+        if float_handles {
+            self.heaps.check_float_handles()?;
+        }
         let handles = float_handles && self.core.counters.live(Gauge::ChromaTextures) > 0;
         let plane_handles = float_handles && self.core.counters.live(Gauge::TwoPlaneTextures) > 0;
         if (handles, plane_handles) != (self.facts.chroma.handles, self.facts.chroma.plane_handles)
@@ -1397,14 +1408,24 @@ impl ComputeCommandEncoder {
                     Some(Some(texture)) if stored => match texture.alias() {
                         Some(alias) => {
                             aliases.push((slot, alias.form));
-                            first =
-                                first.or(texture.storage_gap(true, false).map(|gap| (slot, gap)));
+                            first = first.or_else(|| {
+                                texture
+                                    .storage_gap(true, false)
+                                    .map(|gap| element(slot, gap))
+                            });
                             None
                         }
                         None => {
                             texture.storage_gap(formatless && access.writes(), formatless && read)
                         }
                     },
+                    Some(Some(texture)) => {
+                        if let Some(codes) = texture.sampled_codes() {
+                            aliases.push((slot, codes));
+                            first.get_or_insert_with(|| texture.conversion_gap());
+                        }
+                        None
+                    }
                     _ => None,
                 };
                 if let Some(gap) = unstored {
@@ -1443,7 +1464,7 @@ impl ComputeCommandEncoder {
             // without rows runs, and its slots keep the copies.
             let mut rows = self.rows_slots(interface);
             let aliases = Aliases {
-                slots: [first.map_or(Vec::new(), |_| aliases), Vec::new()],
+                slots: [first.as_ref().map_or(Vec::new(), |_| aliases), Vec::new()],
             };
             let needed = |rows: u128| first.is_some() || words != 0 || chroma.any() || rows != 0;
             let mut found = match needed(rows) {
@@ -1478,7 +1499,7 @@ impl ComputeCommandEncoder {
                             }));
                         }
                         match first {
-                            Some((slot, gap)) => return Err(element(slot, gap)),
+                            Some(error) => return Err(error),
                             None => None,
                         }
                     }
@@ -1761,6 +1782,15 @@ impl ComputeCommandEncoder {
                     }
                 }
             }
+            if !building.shadow_clean_empty() {
+                for &(slot, access) in &interface.textures {
+                    if let (true, Some(Some(texture))) =
+                        (access.writes(), self.textures.get(slot as usize))
+                    {
+                        building.shadow_invalidate_image(texture.hazard_id());
+                    }
+                }
+            }
             let wrote = building.dispatch_hazards(self.serial, interface, &accesses)?;
             let written = accesses.overs(interface, true, true);
             building.overs_after(written, interface.writes_unbound);
@@ -1970,14 +2000,22 @@ impl ComputeCommandEncoder {
 
 /// The length `set` gives threadgroup memory index `index`, 0 where it gives none.
 /// Metal's check of a dispatch's threadgroup `size` against a state's whole module `interface`,
-/// then the device's.
-pub(crate) fn size_checked(interface: &Interface, size: [u32; 3]) -> Result<(), Error> {
+/// then the device's, where the dispatch runs in workgroups of that size: a direct one (`direct`)
+/// of a kernel that does not observe its threadgroups ([`Form::Square`], [`Form::Tiled`]) runs in
+/// the runtime's own, of `GRID_TILE_THREADS`, whatever the size ([`choose`]).
+pub(crate) fn size_checked(
+    interface: &Interface,
+    form: &Form,
+    direct: bool,
+    size: [u32; 3],
+) -> Result<(), Error> {
     let max = interface.max_total_threads;
     let total = size.iter().map(|&axis| u64::from(axis)).product::<u64>();
     if total == 0 || total > u64::from(interface.metal_max_total_threads) {
         return Err(Error::Refused(Refusal::ThreadgroupSize { size, max }));
     }
-    if total > u64::from(max) {
+    let own_size = !direct || matches!(form, Form::Sized { .. });
+    if own_size && total > u64::from(max) {
         return Err(Error::Limit(Limit::ThreadgroupThreads { size, max }));
     }
     Ok(())
@@ -2852,8 +2890,47 @@ impl Building {
         }
         if wrote {
             self.wrote();
+            self.unseen_dispatch(interface, accesses);
+            // Only buffer writes (bound buffer slots, declared buffer resources, or unbound BDA
+            // stores) can race with subsequent BDA vertex reads on Qualcomm proprietary drivers.
+            // Texture-only compute passes (e.g. CoreAnimation blur/backdrop/compositing) do not
+            // need a full vkQueueWaitIdle drain.
+            let wrote_buffer = interface.writes_unbound
+                || interface.buffers.iter().any(|&(slot, access)| {
+                    access.writes()
+                        && matches!(accesses.slots.get(slot as usize), Some(Slot::Buffer { .. }))
+                })
+                || accesses
+                    .declared
+                    .iter()
+                    .any(|(_, access, texture, ..)| access.writes() && texture.is_none());
+            if wrote_buffer {
+                self.note_compute_write();
+            }
         }
         wrote
+    }
+
+    /// Keeps what a dispatch of a kernel of `interface` writes for the next render pass's first
+    /// barrier (`crate::unseen`): the textures at its slots by name, and anything else, a resource
+    /// declared beside them or one reached through an address among it, as memory.
+    fn unseen_dispatch(&mut self, interface: &Interface, accesses: &Accesses<'_>) {
+        let memory = interface.writes_unbound
+            || (interface.buffers.iter()).any(|(_, access)| access.writes())
+            || (accesses.declared.iter()).any(|(_, access, ..)| access.writes());
+        if memory {
+            self.unseen.memory();
+            return;
+        }
+        for &(slot, _) in interface.textures.iter().filter(|(_, a)| a.writes()) {
+            let Some(Some(texture)) = accesses.textures.get(slot as usize) else {
+                continue;
+            };
+            match texture.bytes_alone() {
+                Some(placed) => self.unseen.texture(texture.hazard_id(), placed),
+                None => self.unseen.memory(),
+            }
+        }
     }
 
     /// Binds `pipeline` where it is not bound, and set 2 where `planes` (its layout's, the
@@ -2894,6 +2971,16 @@ impl Building {
             if !push.is_empty() && self.push_needed(push) {
                 device.cmd_push_constants(command, core.layout, PUSH_STAGES, 0, push);
             }
+            if let Some(trace) = self.pass_trace() {
+                trace.dispatch(
+                    device,
+                    command,
+                    match *launch {
+                        Launch::Direct(groups) => Some(groups),
+                        Launch::Indirect(..) => None,
+                    },
+                );
+            }
             match *launch {
                 Launch::Direct(groups) => {
                     device.cmd_dispatch(command, groups[0], groups[1], groups[2]);
@@ -2902,6 +2989,9 @@ impl Building {
                     let (reached, at) = buffer.device_range();
                     device.cmd_dispatch_indirect(command, reached, at + offset);
                 }
+            }
+            if let Some(trace) = self.pass_trace() {
+                trace.end(device, command);
             }
         }
         Ok(())

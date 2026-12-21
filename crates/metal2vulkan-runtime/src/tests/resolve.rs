@@ -879,6 +879,13 @@ mod on_device {
                         let encoder = (command_buffer.render_command_encoder(&walk))
                             .unwrap_or_else(|e| panic!("{name}: {kind} at {pitch}: {e}"));
                         encoder.end_encoding();
+                        // The copy from the resolve image comes after the barrier that moved it.
+                        assert!(
+                            !through
+                                || command_buffer.wrote_memory_for_test().expect("a recording"),
+                            "{name}: {kind} at {pitch}: {form}, the copied bytes are kept for the \
+                             vertex stages after the pass"
+                        );
                         read(command_buffer, &over);
                         if managed {
                             let mut blit = command_buffer.blit_command_encoder().expect("a blit");
@@ -1257,6 +1264,26 @@ mod on_device {
         storing.raster_sample_count = 4;
         storing.rasterization_enabled = false;
         each_device(Label::Memoryless, |name, _, device| {
+            if !device
+                .core()
+                .translator
+                .profile()
+                .enabled()
+                .features
+                .contains(&metal2vulkan::device::VkFeature::VertexPipelineStoresAndAtomics)
+            {
+                assert!(
+                    matches!(
+                        device.new_render_pipeline_state(
+                            &storing,
+                            crate::tests::no_constexpr_samplers
+                        ),
+                        Err(Error::Translation { .. })
+                    ),
+                    "{name}: expected vertex-store refusal without vertexPipelineStoresAndAtomics"
+                );
+                return;
+            }
             let plain = state(name, &device, &plain);
             let storing = state(name, &device, &storing);
             let mut td = TextureDescriptor::new(

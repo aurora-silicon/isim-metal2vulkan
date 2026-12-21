@@ -24,6 +24,7 @@
 //! - The begin's twin that loads every attachment is made at the encoder's first early end of its
 //!   rendering, not as the pass begins.
 
+use crate::pass::DiscardMask;
 use crate::render_pass::{Form, Kept, Shape, KEPT};
 use ash::vk;
 
@@ -64,10 +65,10 @@ fn the_own_inputs_form_takes_each_colour_below_four_as_its_own_input() {
     let (_, inputs) = own.references();
     assert!(inputs == Some(vec![each(A), None, each(B), each(A)]));
     assert!(own.inputs_are_colors());
-    // Two colours and a plane: the plane is no input.
+    // Two colours and a plane: the plane below `IN_PLACE_COLORS` is its own input too.
     let (_, inputs) =
         Shape::of(&form(&[A, B, vk::Format::R8_UNORM], 1, NONE, NONE), true).references();
-    assert!(inputs == Some(vec![each(A), each(B)]));
+    assert!(inputs == Some(vec![each(A), each(B), each(vk::Format::R8_UNORM)]));
     // No colour: no input, the form still its own.
     let (_, inputs) = Shape::of(&form(&[], 0, D, NONE), true).references();
     assert!(inputs == Some(Vec::new()));
@@ -77,6 +78,95 @@ fn the_own_inputs_form_takes_each_colour_below_four_as_its_own_input() {
 fn the_no_inputs_form_takes_no_input() {
     let (_, inputs) = Shape::of(&form(&[A, B], 0, D, D), false).references();
     assert!(inputs.is_none());
+}
+
+#[test]
+fn compatibility_and_active_render_passes_share_self_dependency() {
+    let colour = form(&[A, B], 0, D, D);
+    let depth_only = form(&[], 0, D, NONE);
+
+    // Without feedback_loop: only own-inputs carries the INPUT_ATTACHMENT_READ self-dependency.
+    assert!(
+        Shape::of(&colour, true).self_dependency(false)
+            == Some((
+                vk::AccessFlags::INPUT_ATTACHMENT_READ,
+                vk::DependencyFlags::BY_REGION,
+            ))
+    );
+    assert!(Shape::of(&colour, false).self_dependency(false).is_none());
+    assert!(
+        Shape::of(&depth_only, true).self_dependency(false)
+            == Some((
+                vk::AccessFlags::INPUT_ATTACHMENT_READ,
+                vk::DependencyFlags::BY_REGION,
+            ))
+    );
+    assert!(Shape::of(&depth_only, false)
+        .self_dependency(false)
+        .is_none());
+
+    // With feedback_loop on mixed-capability devices: compatibility and active shapes emit the
+    // exact same feedback-capable self-dependency so `feedback_moves` preserves compatibility
+    // (`VUID-vkCmdDraw-renderPass-02684`).
+    let own = Shape::of(&colour, true);
+    let want_own = Some((
+        vk::AccessFlags::INPUT_ATTACHMENT_READ | vk::AccessFlags::SHADER_READ,
+        vk::DependencyFlags::BY_REGION | vk::DependencyFlags::FEEDBACK_LOOP_EXT,
+    ));
+    assert!(own.self_dependency(true) == want_own);
+    assert!(own.resumed().self_dependency(true) == want_own);
+    assert!(
+        own.discarding(DiscardMask {
+            colors: 0b1,
+            depth: false,
+            stencil: false,
+        })
+        .self_dependency(true)
+            == want_own
+    );
+
+    let bare = Shape::of(&colour, false);
+    let want_bare = Some((
+        vk::AccessFlags::SHADER_READ,
+        vk::DependencyFlags::BY_REGION | vk::DependencyFlags::FEEDBACK_LOOP_EXT,
+    ));
+    assert!(bare.self_dependency(true) == want_bare);
+    assert!(bare.resumed().self_dependency(true) == want_bare);
+
+    // Depth-only passes have no colour attachments and take no feedback-loop dependency.
+    assert!(Shape::of(&depth_only, false)
+        .self_dependency(true)
+        .is_none());
+    assert!(
+        Shape::of(&depth_only, true).self_dependency(true)
+            == Some((
+                vk::AccessFlags::INPUT_ATTACHMENT_READ,
+                vk::DependencyFlags::BY_REGION,
+            ))
+    );
+}
+
+#[test]
+fn single_sample_colour_own_inputs_takes_two_subpasses() {
+    let one = |colors: &[vk::Format]| Form {
+        colors: colors.to_vec(),
+        planes: 0,
+        depth: D,
+        stencil: D,
+        samples: vk::SampleCountFlags::TYPE_1,
+    };
+    let single = Shape::of(&one(&[A]), true);
+    assert!(single.two_subpasses());
+    assert!(single.resumed().two_subpasses());
+    let multi = Shape::of(&one(&[A, B]), true);
+    assert!(multi.two_subpasses());
+    assert!(multi.resumed().two_subpasses());
+    assert!(Shape::of(&one(&[A, NONE, B]), true).two_subpasses());
+    assert!(!Shape::of(&one(&[]), true).two_subpasses());
+    assert!(!Shape::of(&one(&[A]), false).two_subpasses());
+    assert!(!Shape::of(&one(&[A, B]), false).two_subpasses());
+    assert!(!Shape::of(&form(&[A], 0, D, D), true).two_subpasses());
+    assert!(!Shape::of(&form(&[A, B], 0, D, D), true).two_subpasses());
 }
 
 #[test]
@@ -94,6 +184,101 @@ fn one_depth_and_stencil_attachment() {
     assert!(only == [Some((stencil, FOUR))]);
     let ([_, _, depth], _) = Shape::of(&form(&[], 0, D, NONE), false).references();
     assert!(depth == [Some((D, FOUR))]);
+}
+
+#[test]
+fn optional_stores_only_change_the_selected_colour_descriptions() {
+    let mut form = form(&[A, NONE, B, A], 0, NONE, NONE);
+    form.samples = vk::SampleCountFlags::TYPE_1;
+    let store = vk::AttachmentStoreOp::STORE;
+    let skip = vk::AttachmentStoreOp::DONT_CARE;
+    for inputs in [false, true] {
+        let initial = Shape::of(&form, inputs);
+        let final_pass = initial.discarding(DiscardMask {
+            colors: 0b1100,
+            depth: false,
+            stencil: false,
+        });
+        assert!(initial != final_pass);
+        assert!(initial.references() == final_pass.references());
+        assert!(initial.loads() == final_pass.loads());
+        assert!(initial.two_subpasses() == final_pass.two_subpasses());
+        assert!(initial.stores() == [store; 3]);
+        assert!(initial.resumed().stores() == [store; 3]);
+        assert!(final_pass.stores() == [store, skip, skip]);
+    }
+}
+
+#[test]
+fn optional_stores_for_multisample_resolve_keep_the_resolve_store() {
+    let form = form(&[A], 0, NONE, NONE);
+    let store = vk::AttachmentStoreOp::STORE;
+    let skip = vk::AttachmentStoreOp::DONT_CARE;
+    for inputs in [false, true] {
+        let initial = Shape::of(&form, inputs).with_resolve(0);
+        let final_pass = initial.discarding(DiscardMask {
+            colors: 0b1,
+            depth: false,
+            stencil: false,
+        });
+        assert!(initial != final_pass);
+        assert!(initial.references() == final_pass.references());
+        assert!(initial.loads() == final_pass.loads());
+        assert!(!initial.two_subpasses());
+        assert!(!final_pass.two_subpasses());
+        assert!(initial.stores() == [store, store]);
+        assert!(initial.resumed().stores() == [store, store]);
+        assert!(final_pass.stores() == [skip, store]);
+    }
+}
+
+#[test]
+fn optional_stores_update_depth_and_stencil_independently() {
+    let mut form = form(&[A, B], 0, D, D);
+    form.samples = vk::SampleCountFlags::TYPE_1;
+    let store = vk::AttachmentStoreOp::STORE;
+    let skip = vk::AttachmentStoreOp::DONT_CARE;
+    for inputs in [false, true] {
+        let initial = Shape::of(&form, inputs);
+        assert!(initial.stores() == [store, store, store]);
+        assert!(initial.stencil_stores() == [skip, skip, store]);
+
+        let depth_only = initial.discarding(DiscardMask {
+            colors: 0,
+            depth: true,
+            stencil: false,
+        });
+        assert!(initial != depth_only);
+        assert!(initial.references() == depth_only.references());
+        assert!(initial.loads() == depth_only.loads());
+        assert!(initial.two_subpasses() == depth_only.two_subpasses());
+        assert!(depth_only.stores() == [store, store, skip]);
+        assert!(depth_only.stencil_stores() == [skip, skip, store]);
+
+        let stencil_only = initial.discarding(DiscardMask {
+            colors: 0,
+            depth: false,
+            stencil: true,
+        });
+        assert!(initial != stencil_only);
+        assert!(initial.references() == stencil_only.references());
+        assert!(initial.loads() == stencil_only.loads());
+        assert!(initial.two_subpasses() == stencil_only.two_subpasses());
+        assert!(stencil_only.stores() == [store, store, store]);
+        assert!(stencil_only.stencil_stores() == [skip, skip, skip]);
+
+        let color_and_both = initial.discarding(DiscardMask {
+            colors: 0b10,
+            depth: true,
+            stencil: true,
+        });
+        assert!(initial != color_and_both);
+        assert!(initial.references() == color_and_both.references());
+        assert!(initial.loads() == color_and_both.loads());
+        assert!(initial.two_subpasses() == color_and_both.two_subpasses());
+        assert!(color_and_both.stores() == [store, skip, skip]);
+        assert!(color_and_both.stencil_stores() == [skip, skip, skip]);
+    }
 }
 
 #[test]
@@ -219,7 +404,7 @@ mod on_device {
         let d = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
         let test = Label::RenderPassObjects;
         each_device(test, |name, _, device| {
-            let looped = device.core().feedback_loop;
+            let looped = !device.core().render_pass_inputs;
             let counters = device.counters();
             let drawn = state(name, &device, &d);
             let mut buffers = Buffers::new(&device);
@@ -292,7 +477,7 @@ mod on_device {
     fn every_device_without_the_loop_makes_one_framebuffer_for_two_hundred_passes_over_one_target()
     {
         each_device(Label::FramebuffersKept, |name, _, device| {
-            let looped = device.core().feedback_loop;
+            let looped = !device.core().render_pass_inputs;
             let counters = device.counters();
             let queue = device.new_command_queue(4).expect("a queue");
             let target = color(&device);
@@ -331,7 +516,7 @@ mod on_device {
     #[test]
     fn every_device_without_the_loop_makes_a_framebuffer_for_a_new_view_on_a_freed_handle() {
         each_device(Label::FramebuffersFreedHandles, |name, _, device| {
-            let looped = device.core().feedback_loop;
+            let looped = !device.core().render_pass_inputs;
             let counters = device.counters();
             let queue = device.new_command_queue(4).expect("a queue");
             let views = counters.gauges().attachment_views;
@@ -382,7 +567,7 @@ mod on_device {
     #[test]
     fn every_device_without_the_loop_keeps_64_framebuffers_and_one_in_flight_past_them() {
         each_device(Label::FramebuffersPastBound, |name, _, device| {
-            let looped = device.core().feedback_loop;
+            let looped = !device.core().render_pass_inputs;
             let counters = device.counters();
             let gauge = || counters.gauges().framebuffers;
             let queue = device.new_command_queue(4).expect("a queue");
@@ -495,7 +680,7 @@ mod on_device {
             Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
         storing.rasterization_enabled = false;
         each_device(Label::RenderPassTwin, |name, _, device| {
-            let looped = device.core().feedback_loop;
+            let looped = !device.core().render_pass_inputs;
             let counters = device.counters();
             let plain = state(name, &device, &plain);
             let storing = state(name, &device, &storing);
@@ -548,6 +733,323 @@ mod on_device {
             drop((
                 plain, storing, buffers, positions, colors, out, target, queue,
             ));
+        });
+    }
+
+    /// On `adreno_two_subpasses`, inline single-sample colour passes defer choosing the
+    /// two-subpass `own_inputs` form until a draw actually reads an attachment in place:
+    /// - a plain non-fetching pass stays in single-subpass `no_inputs` with 0 interrupts,
+    /// - a pass whose first draw reads in place opens directly in `own_inputs` with 0 interrupts,
+    /// - a mixed pass (non-fetching draw 0 followed by an in-place read draw 1) upgrades cleanly
+    ///   and preserves exact pixel values.
+    #[test]
+    fn lazy_own_inputs_skips_two_subpasses_when_unused_and_upgrades_on_demand() {
+        let Some(library) = examples() else {
+            return;
+        };
+        let plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        let own = descriptor(&library, "own_pixel_fragment", PixelFormat::RGBA8Unorm);
+        each_device(Label::LazyOwnInputs, |name, _, device| {
+            let adreno = device.core().adreno_two_subpasses;
+            let looped = device.core().feedback_loop;
+            let uses_passes = device.core().render_pass_inputs;
+            (device.grant_indices(crate::IndexClass::Texture, 4096, 1))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let plain_state = state(name, &device, &plain);
+            let own_state = state(name, &device, &own);
+            let mut buffers = Buffers::new(&device);
+            let whole = [-1.0f32, -1.0, 3.0, -1.0, -1.0, 3.0];
+            let positions = buffers.of(
+                &device,
+                &crate::tests::draw::on_device::floats(&[whole; 3].concat()),
+            );
+            let colors: Vec<f32> = [BLUE, [0.0, 1.0, 0.0, 0.0], BLUE]
+                .iter()
+                .flat_map(|c| [*c; 3].concat())
+                .collect();
+            let colors = buffers.of(&device, &crate::tests::draw::on_device::floats(&colors));
+            let color =
+                crate::tests::draw::on_device::readable(&device, PixelFormat::RGBA8Unorm, 1, 4096);
+            let uses_own = uses_passes && color.takes_input();
+            let queue = device.new_command_queue(4).expect("a queue");
+            let counters = device.counters();
+            let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
+
+            // 1. Plain non-fetching pass: stays `no_inputs` on Adreno, 0 interrupts.
+            let before = counters.metrics();
+            let cb = queue.command_buffer().expect("cb");
+            let mut enc = cb.render_command_encoder(&pass(&color, None)).expect("enc");
+            draw(enc.set_render_pipeline_state(&plain_state));
+            draw(enc.set_vertex_buffer(Some(&positions), 0, 0));
+            draw(enc.set_vertex_buffer(Some(&colors), 0, 1));
+            draw(enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+            if adreno {
+                assert!(
+                    !enc.is_own_inputs(),
+                    "{name}: plain pass stays single-subpass"
+                );
+            }
+            enc.end_encoding();
+            run(name, &cb);
+            let after = counters.metrics();
+            assert_eq!(
+                after.rendering_interrupts - before.rendering_interrupts,
+                0,
+                "{name}: plain pass interrupts"
+            );
+            assert_eq!(read(&color, 4), texels(|_, _| BLUE), "{name}: plain pixels");
+
+            // 2. Mixed pass: draw 0 plain (BLUE) -> draw 1 in-place read (+GREEN) upgrades cleanly.
+            let cb = queue.command_buffer().expect("cb");
+            let mut enc = cb.render_command_encoder(&pass(&color, None)).expect("enc");
+            draw(enc.set_vertex_buffer(Some(&positions), 0, 0));
+            draw(enc.set_vertex_buffer(Some(&colors), 0, 1));
+            draw(enc.set_render_pipeline_state(&plain_state));
+            draw(enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+            if adreno {
+                assert!(
+                    !enc.is_own_inputs(),
+                    "{name}: mixed pass starts single-subpass on draw 0"
+                );
+            }
+            draw(enc.memory_barrier());
+            draw(enc.set_fragment_texture(Some(&color), 0));
+            draw(enc.set_render_pipeline_state(&own_state));
+            draw(enc.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
+            if uses_own {
+                assert!(
+                    enc.is_own_inputs(),
+                    "{name}: mixed pass upgrades to own_inputs for draw 1"
+                );
+            }
+            enc.end_encoding();
+            run(name, &cb);
+            assert_eq!(
+                read(&color, 4),
+                texels(|_, _| [0.0, 1.0, 1.0, 1.0]),
+                "{name}: mixed pass pixels (BLUE + GREEN)"
+            );
+
+            // 3. Draw-0 in-place read: opens directly in `own_inputs` with 0 interrupts.
+            // On feedback-loop devices, `feedback_moves` opens the cleared pass before moving the
+            // attachment into the feedback layout, which counts 1 interruption.
+            let before = counters.metrics();
+            let cb = queue.command_buffer().expect("cb");
+            let mut enc = cb.render_command_encoder(&pass(&color, None)).expect("enc");
+            draw(enc.set_vertex_buffer(Some(&positions), 0, 0));
+            draw(enc.set_vertex_buffer(Some(&colors), 0, 1));
+            draw(enc.set_fragment_texture(Some(&color), 0));
+            draw(enc.set_render_pipeline_state(&own_state));
+            draw(enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+            if uses_own {
+                assert!(
+                    enc.is_own_inputs(),
+                    "{name}: draw-0 fetch opens directly in own_inputs"
+                );
+            }
+            enc.end_encoding();
+            run(name, &cb);
+            let after = counters.metrics();
+            if uses_own {
+                assert_eq!(
+                    after.rendering_interrupts - before.rendering_interrupts,
+                    0,
+                    "{name}: draw-0 fetch interrupts"
+                );
+            } else if looped {
+                assert_eq!(
+                    after.rendering_interrupts - before.rendering_interrupts,
+                    1,
+                    "{name}: draw-0 cleared feedback-loop fetch interrupts"
+                );
+            }
+            assert_eq!(
+                read(&color, 4),
+                texels(|_, _| BLUE),
+                "{name}: draw-0 fetch pixels"
+            );
+
+            // Case 4: mixed pass with prefer_own_inputs = true opens directly in own_inputs with
+            // zero mid-pass upgrade interrupts on devices using own-input render passes.
+            let before = counters.metrics();
+            let cb = queue.command_buffer().expect("cb");
+            let mut desc = pass(&color, None);
+            desc.prefer_own_inputs = true;
+            let mut enc = cb
+                .render_command_encoder(&desc)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            if uses_own {
+                assert!(
+                    enc.is_own_inputs(),
+                    "{name}: prefer_own_inputs opens directly in own_inputs"
+                );
+            }
+            draw(enc.set_vertex_buffer(Some(&positions), 0, 0));
+            draw(enc.set_vertex_buffer(Some(&colors), 0, 1));
+            draw(enc.set_render_pipeline_state(&plain_state));
+            draw(enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+            draw(enc.memory_barrier());
+            draw(enc.set_fragment_texture(Some(&color), 0));
+            draw(enc.set_render_pipeline_state(&own_state));
+            draw(enc.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
+            enc.end_encoding();
+            run(name, &cb);
+            let after = counters.metrics();
+            if uses_own {
+                assert_eq!(
+                    after.rendering_interrupts - before.rendering_interrupts,
+                    0,
+                    "{name}: prefer_own_inputs mixed pass interrupts"
+                );
+            }
+            assert_eq!(
+                read(&color, 4),
+                texels(|_, _| [0.0, 1.0, 1.0, 1.0]),
+                "{name}: prefer_own_inputs mixed pass pixels (BLUE + GREEN)"
+            );
+
+            // Case 5: drawless Clear+Store pass materializes on end_encoding with 0 interrupts.
+            let before = counters.metrics();
+            let cb = queue.command_buffer().expect("cb");
+            let mut clear_desc = pass(&color, None);
+            clear_desc.color_attachments[0].clear_color = ClearColor {
+                red: 1.0,
+                green: 0.0,
+                blue: 0.0,
+                alpha: 1.0,
+            };
+            let enc = cb
+                .render_command_encoder(&clear_desc)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            enc.end_encoding();
+            run(name, &cb);
+            let after = counters.metrics();
+            assert_eq!(
+                after.rendering_interrupts - before.rendering_interrupts,
+                0,
+                "{name}: drawless Clear+Store interrupts"
+            );
+            assert_eq!(
+                read(&color, 4),
+                texels(|_, _| [1.0, 0.0, 0.0, 1.0]),
+                "{name}: drawless Clear+Store pixels (RED)"
+            );
+
+            // Case 6: uses_own_inputs() distinguishes plain vs static framebuffer-fetch pipelines.
+            assert!(
+                !plain_state.uses_own_inputs(),
+                "{name}: plain pipeline does not use own inputs"
+            );
+            if let Some(engine) = crate::tests::draw::on_device::library(
+                &metal2vulkan_devtools::engine_dir().join("fragment_fetch.ll"),
+            ) {
+                let mut fd = descriptor(&library, "colored_fragment", PixelFormat::RGBA16Float);
+                fd.fragment = Some(metal2vulkan::pipeline::StageSource::Function(
+                    crate::FunctionDescriptor::new(
+                        engine.function("fetch_ordered").expect("fetch_ordered"),
+                    ),
+                ));
+                let fetch_state = state(name, &device, &fd);
+                assert!(
+                    fetch_state.uses_own_inputs(),
+                    "{name}: static framebuffer-fetch pipeline reports uses_own_inputs()"
+                );
+            }
+
+            // Case 7: a pass with discardable memoryless scratch still defers `own_inputs` on
+            // Adreno and keeps deferred stores (`stores_deferred()`) without opening an eager
+            // secondary; a mixed pass with memoryless scratch upgrades cleanly.
+            let mut scratch_td = crate::TextureDescriptor::new(
+                crate::TextureType::Type2D,
+                PixelFormat::RGBA8Unorm,
+                SIDE,
+                SIDE,
+            );
+            scratch_td.usage = TextureUsage::RENDER_TARGET;
+            scratch_td.storage_mode = crate::StorageMode::Memoryless;
+            let scratch = device
+                .new_texture_for_views(&scratch_td)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let mut plain_s = plain.clone();
+            plain_s.color_attachments[1] = Some(crate::ColorAttachmentDescriptor::new(
+                PixelFormat::RGBA8Unorm,
+            ));
+            let plain_s_state = state(name, &device, &plain_s);
+            let mut own_s = own.clone();
+            own_s.color_attachments[1] = Some(crate::ColorAttachmentDescriptor::new(
+                PixelFormat::RGBA8Unorm,
+            ));
+            let own_s_state = state(name, &device, &own_s);
+            let mut scratch_pass = pass(&color, None);
+            scratch_pass.color_attachments[1].texture = Some(scratch);
+            scratch_pass.color_attachments[1].load_action = crate::LoadAction::Clear;
+            scratch_pass.color_attachments[1].store_action = crate::StoreAction::DontCare;
+
+            let before = counters.metrics();
+            let cb = queue.command_buffer().expect("cb");
+            let mut enc = cb.render_command_encoder(&scratch_pass).expect("enc");
+            assert!(
+                enc.stores_deferred(),
+                "{name}: memoryless scratch pass defers stores before draw"
+            );
+            draw(enc.set_render_pipeline_state(&plain_s_state));
+            draw(enc.set_vertex_buffer(Some(&positions), 0, 0));
+            draw(enc.set_vertex_buffer(Some(&colors), 0, 1));
+            draw(enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+            if adreno {
+                assert!(
+                    !enc.is_own_inputs(),
+                    "{name}: memoryless scratch plain pass stays single-subpass"
+                );
+            }
+            assert!(
+                enc.stores_deferred(),
+                "{name}: memoryless scratch plain pass keeps deferred stores after draw"
+            );
+            enc.end_encoding();
+            run(name, &cb);
+            let after = counters.metrics();
+            assert_eq!(
+                after.rendering_interrupts - before.rendering_interrupts,
+                0,
+                "{name}: memoryless scratch plain pass interrupts"
+            );
+            assert_eq!(
+                read(&color, 4),
+                texels(|_, _| BLUE),
+                "{name}: memoryless scratch plain pass pixels"
+            );
+
+            let cb = queue.command_buffer().expect("cb");
+            let mut enc = cb.render_command_encoder(&scratch_pass).expect("enc");
+            draw(enc.set_vertex_buffer(Some(&positions), 0, 0));
+            draw(enc.set_vertex_buffer(Some(&colors), 0, 1));
+            draw(enc.set_render_pipeline_state(&plain_s_state));
+            draw(enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+            let was_own = enc.is_own_inputs();
+            draw(enc.memory_barrier());
+            draw(enc.set_fragment_texture(Some(&color), 0));
+            draw(enc.set_render_pipeline_state(&own_s_state));
+            draw(enc.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
+            if uses_own {
+                assert!(
+                    enc.is_own_inputs(),
+                    "{name}: memoryless scratch mixed pass uses own_inputs"
+                );
+                if !was_own {
+                    assert!(
+                        !enc.stores_deferred(),
+                        "{name}: upgraded pass drops deferred stores"
+                    );
+                }
+            }
+            enc.end_encoding();
+            run(name, &cb);
+            assert_eq!(
+                read(&color, 4),
+                texels(|_, _| [0.0, 1.0, 1.0, 1.0]),
+                "{name}: memoryless scratch mixed pass pixels (BLUE + GREEN)"
+            );
         });
     }
 }

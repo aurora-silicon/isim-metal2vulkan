@@ -839,7 +839,7 @@ codec_enum! {
     SampledType { Float, Sint, Uint, Uint64 }
     ImageAccess { Sampled, Storage }
     StorageFormatClass { NotStorage, Unknown, Format(f0) }
-    HandleClass { Image(f0), SecondPlane(f0), Sampler { compare, integer }, FunctionTable }
+    HandleClass { Image(f0), SecondPlane(f0), Sampler { compare, integer }, FunctionTable, Occupancy }
     SyntheticBinding {
         Imageblock, FunctionTableDirectory, TileMemory, FunctionTableSnapshot,
     }
@@ -1134,7 +1134,7 @@ codec_struct! {
         position_depth, coverage_loop, color_writes, rounded_colors, primitive_inputs,
         early_fragment_tests, extended_range_colors, extended_unorm_colors, unattached_colors,
         sample_mask,
-        rotated_colors, rotated_factors, rotated_blends, decoded_fetches,
+        rotated_colors, rotated_factors, rotated_blends, decoded_fetches, kept_colors,
         texture_write_rounding, uniform_outputs, uniform_inputs, instanced_attributes,
         half_blend_colors, half_fast_colors, float_blend_colors, zero_indices,
         word_colors, alpha_in_red_colors, alpha_test, depth_compares,
@@ -1144,7 +1144,7 @@ codec_struct! {
     DepthCompares { samplers, clamped }
     WordField { shift, bits }
     ExtendedRangeColor { form, blended, nearest_even }
-    ExtendedUnormColor { pixel_format, blend, plane }
+    ExtendedUnormColor { pixel_format, blend, plane, first_alpha, exchanged }
     ExtendedUnormBlend {
         source_rgb, destination_rgb, rgb_operation, source_alpha, destination_alpha,
         alpha_operation,
@@ -1178,7 +1178,7 @@ codec_enum! {
     ChannelWrite {
         Unorm { bits }, Snorm { bits, blended }, Srgb, FloatTowardZero { mantissa, signed }, Device,
         FloatNearestEven { mantissa, signed }, BlendedNearestEven { mantissa, signed },
-        HalfUnorm { bits },
+        HalfUnorm { bits }, FloatBlend { source, destination, operation, has_alpha },
     }
     ExtendedRange {
         Bgr10 { srgb }, Bgra10 { srgb }, Planes { srgb }, R10X6, Rg10X12, R10X6Srgb, Rg10X12Srgb,
@@ -1431,6 +1431,7 @@ codec_enum! {
         ExtendedRangeFetch,
         UndefinedFetchInHelpers,
         GpuDefinedTiledLevels,
+        UnorderedRasterOrderGroup,
     }
     BindingSource {
         Buffer(f0), Synthetic { stage, binding }, IdentityArray,

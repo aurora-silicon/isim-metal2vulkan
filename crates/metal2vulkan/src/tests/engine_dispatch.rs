@@ -260,7 +260,8 @@ fn engine_fixture(name: &str) -> Option<Vec<u8>> {
 /// (`lower::sync::barrier::workgroup_scope`), as it did when AIR 2.8's operand was read as the
 /// execution scope: in `a4_simdgroup_barrier_skipped`, where one simdgroup branches around it, on
 /// every committed profile both of the kernel's barriers are `barrier.threadgroup` and
-/// `OpControlBarrier(Workgroup, Workgroup, …)`, and the kernel pins no subgroup.
+/// `OpControlBarrier(Workgroup, Workgroup, …)`, as is the one after its threads zero its
+/// threadgroup memory (`lower::access::local::emit_entry`), and the kernel pins no subgroup.
 #[test]
 fn a_simdgroup_barrier_at_threadgroup_memory_scope_is_the_workgroup_barrier() {
     let Some(bc) = engine_fixture("a4_simdgroup_barrier_skipped.ll") else {
@@ -283,7 +284,7 @@ fn a_simdgroup_barrier_at_threadgroup_memory_scope_is_the_workgroup_barrier() {
         let scopes = control_barrier_scopes(&text);
         assert_eq!(
             scopes,
-            ["%uint_2 %uint_2", "%uint_2 %uint_2"],
+            ["%uint_2 %uint_2", "%uint_2 %uint_2", "%uint_2 %uint_2"],
             "{stem}\n{text}"
         );
         compiled += 1;
@@ -299,7 +300,8 @@ fn a_simdgroup_barrier_at_threadgroup_memory_scope_is_the_workgroup_barrier() {
 /// another thread observes, so `barrier_scope_thread`'s simdgroup barrier is the simdgroup's own,
 /// a pure execution barrier (`OpControlBarrier(Subgroup, Subgroup, None)` where the profile pins
 /// 32 lanes, at `Workgroup` scope where its simdgroups are emulated), and its threadgroup barrier
-/// the workgroup's.
+/// the workgroup's, as is the one after its threads zero its threadgroup memory
+/// (`lower::access::local::emit_entry`), which `barrier_scope_device` has none of.
 #[test]
 fn air_2_8_barriers_of_device_and_thread_memory_scope_translate() {
     let Some(bc) = engine_fixture("barrier_memory_scopes.ll") else {
@@ -332,7 +334,7 @@ fn air_2_8_barriers_of_device_and_thread_memory_scope_translate() {
             Ok(Tier::Emulated) => {
                 assert_eq!(
                     scopes,
-                    ["%uint_2 %uint_2", "%uint_2 %uint_2"],
+                    ["%uint_2 %uint_2", "%uint_2 %uint_2", "%uint_2 %uint_2"],
                     "{stem}\n{text}"
                 );
                 emulated += 1;
@@ -340,7 +342,7 @@ fn air_2_8_barriers_of_device_and_thread_memory_scope_translate() {
             Ok(_) => {
                 assert_eq!(
                     scopes,
-                    ["%uint_2 %uint_2", "%uint_3 %uint_3"],
+                    ["%uint_2 %uint_2", "%uint_2 %uint_2", "%uint_3 %uint_3"],
                     "{stem}\n{text}"
                 );
                 pinned += 1;

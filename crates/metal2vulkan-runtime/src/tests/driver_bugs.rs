@@ -19,11 +19,18 @@ const AMDVLK_2025_Q2_1: u32 = (2 << 22) | 349;
 const MESA_26_3_2: u32 = vk::make_api_version(0, 26, 3, 2);
 
 /// The rows a driver of ID `driver` holds at every version: the pipeline-library row on AMD's
-/// open-source driver, the linear plane pitch row on RADV, none elsewhere.
+/// open-source driver, the linear plane pitch row on RADV, the three open rows on Qualcomm's
+/// proprietary driver, none elsewhere (the Mali rows' closed ranges hold one version, checked by
+/// their own tests).
 fn rows_of(driver: vk::DriverId) -> &'static [DriverBug] {
     match driver {
         vk::DriverId::AMD_OPEN_SOURCE => &[DriverBug::PipelineLibraries],
         vk::DriverId::MESA_RADV => &[DriverBug::LinearPlanePitch],
+        vk::DriverId::QUALCOMM_PROPRIETARY => &[
+            DriverBug::OwnInputsOneSubpass,
+            DriverBug::UpdateAfterBindReadAtBind,
+            DriverBug::ComputeAddressWritesUnseen,
+        ],
         _ => &[],
     }
 }
@@ -126,6 +133,34 @@ fn the_linear_plane_pitch_row_misreads_a_slice_off_its_alignment() {
         );
     }
     assert!(misread_pitch(u64::MAX, 2, 4), "a pitch times rows past u64");
+}
+
+/// The ARM Mali AFBC row applies only to ARM's proprietary driver at `0x0c40_1000` and dies at
+/// `0x0c40_1001`, leaving other Mali versions (e.g. Mali-G52/G715) and other drivers untouched.
+#[test]
+fn mali_optimal_color_afbc_bug_range() {
+    let mali = vk::DriverId::ARM_PROPRIETARY;
+    assert_eq!(applying_to(mali, 0x0c40_0fff), Vec::<DriverBug>::new());
+    assert!(applying_to(mali, 0x0c40_1000).contains(&DriverBug::OptimalColorAfbc));
+    assert_eq!(applying_to(mali, 0x0c40_1001), Vec::<DriverBug>::new());
+    assert_eq!(
+        applying_to(vk::DriverId::MESA_PANVK, 0x0c40_1000),
+        Vec::<DriverBug>::new()
+    );
+}
+
+/// The ARM Mali declared-shared-heap row applies only to ARM's proprietary driver at `0x0c40_1000`
+/// and dies at `0x0c40_1001`, leaving Mali-G52/G715 and all other drivers untouched.
+#[test]
+fn mali_declared_shared_heap_coherence_bug_range() {
+    let mali = vk::DriverId::ARM_PROPRIETARY;
+    assert_eq!(applying_to(mali, 0x0c40_0fff), Vec::<DriverBug>::new());
+    assert!(applying_to(mali, 0x0c40_1000).contains(&DriverBug::DeclaredSharedHeapCoherence));
+    assert_eq!(applying_to(mali, 0x0c40_1001), Vec::<DriverBug>::new());
+    assert_eq!(
+        applying_to(vk::DriverId::MESA_PANVK, 0x0c40_1000),
+        Vec::<DriverBug>::new()
+    );
 }
 
 /// Every device of the cfg's kind holds the rows of its driver: the pipeline-library row and no

@@ -107,17 +107,20 @@ fn draws(fields: Vec<(DrawPlace, usize, FieldValue)>) -> Draws {
         own_pixel: Vec::new(),
         fetched: Vec::new(),
         planes_fetched: Vec::new(),
-        in_place_colors: Vec::new(),
+        in_place_colors: 0,
         in_place_textures: Vec::new(),
         arrays: 0,
         bicubic: Vec::new(),
         levels: Vec::new(),
         bindings: Vec::new(),
         strides: false,
+        vertex_textures: false,
+        vertex_writes: false,
         reads_unbound: false,
         handle_float_images: false,
         planes: false,
         inputs: false,
+        needs_own_inputs: false,
         writes_unbound: false,
         unbound_storage: false,
         reaches_unbound: false,
@@ -127,9 +130,13 @@ fn draws(fields: Vec<(DrawPlace, usize, FieldValue)>) -> Draws {
         offsets: None,
         blocks: [None; crate::render::TABLES],
         first_instance_zero: false,
+        divided: false,
         patches: false,
         control_point_index_type: metal2vulkan::metal::TessellationControlPointIndexType::None,
         selects_viewport: false,
+        reads_primitive_id: false,
+        reads_front_facing: false,
+        reads_draw_bases: false,
         stencil_bit: None,
         split_reads: Default::default(),
     }
@@ -282,7 +289,9 @@ mod on_device {
     use crate::tests::command::on_device::{
         each_device, each_device_with, pass_events, push_window_128, Options,
     };
-    use crate::tests::draw::on_device::{library, pass, read, run, state, target, Buffers};
+    use crate::tests::draw::on_device::{
+        library, pass, read, run, state, storing_state, target, Buffers,
+    };
     use crate::tests::labels::Label;
     use crate::{
         Buffer, ColorAttachmentDescriptor, ComputePipelineDescriptor, ComputePipelineState,
@@ -2285,7 +2294,9 @@ mod on_device {
                 want[2 * v as usize..2 * v as usize + 2].copy_from_slice(&[0xb0 + v, v]);
             }
             for layout in [Some(8), None] {
-                let state = state(name, &device, &descriptor(layout));
+                let Some(state) = storing_state(name, &device, &descriptor(layout)) else {
+                    continue;
+                };
                 assert!(state.support_indirect_command_buffers(), "{name}");
                 let mut buffers = Buffers::new(&device);
                 let attributes = buffers.of(&device, &words(&data));
@@ -2415,7 +2426,9 @@ mod on_device {
             let mut d = RenderPipelineDescriptor::new(function(&tail, "tail_bind"));
             d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA32Uint));
             d.rasterization_enabled = false;
-            let producer = state(name, &device, &d);
+            let Some(producer) = storing_state(name, &device, &d) else {
+                return;
+            };
             let unseen = target(
                 &device,
                 PixelFormat::RGBA32Uint,
@@ -2517,7 +2530,9 @@ mod on_device {
             let mut d = RenderPipelineDescriptor::new(function(&tail, "tail_bind"));
             d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA32Uint));
             d.rasterization_enabled = false;
-            let producer = state(name, &device, &d);
+            let Some(producer) = storing_state(name, &device, &d) else {
+                return;
+            };
             let unseen = target(
                 &device,
                 PixelFormat::RGBA32Uint,

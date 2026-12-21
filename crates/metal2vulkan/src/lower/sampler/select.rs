@@ -747,7 +747,8 @@ fn offset(
 /// [`super::METAL_TEXEL_OFFSET`], and Vulkan requires the runtime value, and a constant, within the
 /// device's range (VUID-RuntimeSpirv-OpImageSample-06435/06436, gathers 06376/06377), so the
 /// device's range must contain all of Metal's. A nearest pixel sampler's fetch adds the offset to
-/// the texel coordinate instead (`fetch_offset`).
+/// the texel coordinate instead (`fetch_offset`), and a constexpr pixel sampler's sample handed its
+/// texel's centre to that centre (`sample_offset`).
 fn dynamic_offset(
     cx: &mut SelectCx<'_>,
     v: Value,
@@ -765,6 +766,28 @@ fn dynamic_offset(
     };
     count_arms(cx, &arms, gather)?;
     Ok(Offset::Dynamic(value, Some(arms)))
+}
+
+/// The texel offset of a sample ([`offset`]): through a static sampler `stat` whose texel's centre
+/// the sample is handed ([`texel_centre`]), a dynamic one moves the centre, on any profile
+/// ([`Offset::Centred`]). A cube takes no offset and scales no coordinate.
+fn sample_offset(
+    cx: &mut SelectCx<'_>,
+    ops: &Operands<'_>,
+    present: bool,
+    (stat, integer): (Option<SamplerRef>, bool),
+) -> Result<Option<Offset>, Error> {
+    let dim = ops.t.image.dim;
+    let lanes = plane(dim);
+    if let Some(v) = ops.get(TexRole::Offset).filter(|_| present) {
+        if dim != ImageDim::Cube
+            && metal_const_offset(cx, v, lanes).is_none()
+            && texel_centre(stat, integer)?
+        {
+            return Ok(Some(Offset::Centred(id(cx, v)?)));
+        }
+    }
+    offset(cx, ops, present, lanes, false)
 }
 
 /// The features a dynamic offset's `Offset` operand needs that the profile lacks: on a gather
@@ -1165,7 +1188,7 @@ fn select_extended(
     let offset = match fetch_offset(cx, &ops, has_offset, plane(shape.dim))? {
         None => None,
         Some(Offset::Const(k)) => Some(k),
-        Some(Offset::Dynamic(..)) => return Err(refused()),
+        Some(_) => return Err(refused()),
     };
     let (texel_form, class) = texel(t, 4)?;
     let half = match texel_form.conv {
@@ -1275,7 +1298,7 @@ fn select_extended(
                 s.linear = true;
                 if gather.is_none() {
                     s.fetch_levels = true;
-                    s.min_level |= form.blends_levels();
+                    s.min_level |= form.blends_levels() && !form.linear_padded_plane();
                     level = Level::Word {
                         sampler: n,
                         at: at_level,
@@ -1501,7 +1524,7 @@ fn select_one(
             let offset = match fetch_offset(cx, &ops, has_offset, lanes)? {
                 None => None,
                 Some(Offset::Const(k)) => Some(k),
-                Some(Offset::Dynamic(..)) => return Err(bicubic_refused()),
+                Some(_) => return Err(bicubic_refused()),
             };
             let b = super::bicubic::plan(state, index, shape.dim, offset)?;
             let (form, class) = texel(t, 4)?;
@@ -1590,7 +1613,7 @@ fn select_one(
                 _ => None,
             };
             let dref = compare_ref(cx, &ops, compare)?;
-            let off = offset(cx, &ops, has_offset, lanes, false)?;
+            let off = sample_offset(cx, &ops, has_offset, (stat.map(|(r, _)| r), integer))?;
             // An armed offset's switch holds no implicit level: the sample takes the fragment's
             // derivatives in its own position as gradients, Metal's bias scaling them
             // (`emit::sample_operands`).
@@ -1623,7 +1646,7 @@ fn select_one(
                 _ => return Err(cx.invariant("a gradient sample without gradients")),
             };
             let dref = compare_ref(cx, &ops, compare)?;
-            let off = offset(cx, &ops, has_offset, lanes, false)?;
+            let off = sample_offset(cx, &ops, has_offset, (stat.map(|(r, _)| r), integer))?;
             let (form, class) = texel(t, if shape.depth { 1 } else { 4 })?;
             // A cube's gradients are sampled with Metal's footprint, a near-equivalent: an
             // isotropic sampler's as its length, an anisotropic one's as its face gradients, a
@@ -1688,6 +1711,11 @@ fn select_one(
             )
         }
         TexOp::CalculateLod { clamped } if fragment => {
+            if matches!(image, ImageRef::Heap { .. })
+                && !cx.profile.fields().descriptors.null_descriptor
+            {
+                cx.families.simd.require_quad_swaps();
+            }
             (SampleOp::Lod { clamped }, None, None, true)
         }
         // MSL leaves `calculate_*_lod` undefined outside a fragment function (MSL 6.13); Metal's
@@ -1812,7 +1840,15 @@ fn select_one(
     // 0 (`centre_denormals`).
     let when = centre_denormals(pixel, position, stat.map(|(r, _)| r))?;
     cx.note_when(PrecisionNote::DeviceDenormals, when);
-    if matches!(op, SampleOp::PixelFetch { offset: Some(_) }) {
+    // So does a centre a dynamic offset moves.
+    if matches!(
+        op,
+        SampleOp::PixelFetch { offset: Some(_) }
+            | SampleOp::Sample {
+                offset: Some(Offset::Centred(_)),
+                ..
+            }
+    ) {
         cx.precision.insert(PrecisionNote::DeviceDenormals);
     }
     // A `half` texel's NaN is the device's decode, a bicubic sample's taps included: where the
@@ -2117,6 +2153,21 @@ fn centre_parts(mode: AddressMode) -> bool {
     }
 }
 
+/// Whether a sample through static sampler `stat`, of a texture whose texels are `integer` or not,
+/// is handed its texel's centre ([`PixelPosition::Texel`]): a constexpr pixel sampler that filters
+/// nearest (any filter of an integer texture), without a mip filter or anisotropy.
+fn texel_centre(stat: Option<SamplerRef>, integer: bool) -> Result<bool, Error> {
+    let Some(SamplerRef::Constexpr(words)) = stat else {
+        return Ok(false);
+    };
+    let s = super::state_of(words)?;
+    let nearest = integer || (s.min_filter == Filter::Nearest && s.mag_filter == Filter::Nearest);
+    Ok(s.coordinates == Coordinates::Pixel
+        && nearest
+        && s.mip_filter == MipFilter::None
+        && s.max_anisotropy <= 1)
+}
+
 /// What the device's normalized sampler is handed of the pixel coordinate of `op` through a sampler
 /// of pixel coordinates `pixel` (the static sampler `stat`, of a texture whose texels are `integer`
 /// or not):
@@ -2137,11 +2188,8 @@ fn pixel_position(
 ) -> Result<PixelPosition, Error> {
     Ok(match (op, pixel, stat) {
         (_, Pixel::None, _) => PixelPosition::Scaled,
-        (SampleOp::Sample { .. }, Pixel::Always, Some(SamplerRef::Constexpr(words))) => {
-            let s = super::state_of(words)?;
-            let nearest =
-                integer || (s.min_filter == Filter::Nearest && s.mag_filter == Filter::Nearest);
-            match nearest && s.mip_filter == MipFilter::None && s.max_anisotropy <= 1 {
+        (SampleOp::Sample { .. }, Pixel::Always, Some(SamplerRef::Constexpr(_))) => {
+            match texel_centre(stat, integer)? {
                 true => PixelPosition::Texel,
                 false => PixelPosition::Scaled,
             }

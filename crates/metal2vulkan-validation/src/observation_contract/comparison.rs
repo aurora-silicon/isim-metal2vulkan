@@ -284,8 +284,8 @@ impl UlpTable {
 ///   holds the draw's `half`, within half a code but at a NaN: a difference is a mismatch for
 ///   review.
 /// - `HalfOutputPrecision`, `DevicePointSize`, `LoopedSampleOutputs`, `NativeLogicOperation`,
-///   `UnorderedFetchWithinDraw` and `UndefinedFetchInHelpers`: [`Allowance::Recorded`]. Each
-///   note's documentation keeps a difference a mismatch for review.
+///   `UnorderedFetchWithinDraw`, `UnorderedRasterOrderGroup` and `UndefinedFetchInHelpers`:
+///   [`Allowance::Recorded`]. Each note's documentation keeps a difference a mismatch for review.
 /// - `SwizzledOpaqueBlackBorder` and `DeviceOcclusionCount`: [`Allowance::Recorded`]. Metal states
 ///   the answer (a border colour in the format's channels and then the swizzle; the number of
 ///   samples that passed), and the device's departs from it: a difference is a mismatch for
@@ -372,6 +372,7 @@ pub fn allowance(note: PrecisionNote) -> Allowance {
         | N::DevicePointSize
         | N::LoopedSampleOutputs
         | N::UnorderedFetchWithinDraw
+        | N::UnorderedRasterOrderGroup
         | N::UndefinedFetchInHelpers
         | N::NativeLogicOperation
         | N::SwizzledOpaqueBlackBorder

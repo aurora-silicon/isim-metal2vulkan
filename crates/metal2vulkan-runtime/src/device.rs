@@ -246,6 +246,8 @@ fn role(core: &Arc<Core>) -> Role {
     }
 }
 
+type FormatFeatures = (vk::FormatFeatureFlags2, vk::FormatFeatureFlags2);
+
 /// The device itself: what the runtime's threads, every block and every object a command buffer
 /// keeps hold.
 pub(crate) struct Core {
@@ -276,6 +278,21 @@ pub(crate) struct Core {
     /// requirements allow.
     pub(crate) device_local: u32,
     unified_memory: bool,
+    /// Whether the device needs the Adreno FlexRender two-subpass own-inputs workaround: the
+    /// driver-bug row `floor::DriverBug::OwnInputsOneSubpass` applies.
+    pub(crate) adreno_two_subpasses: bool,
+    /// Whether a command buffer binds sets 1 and 2 again before a draw or a dispatch recorded
+    /// after one of their elements was written (`Arrays::writes`): where the driver-bug row
+    /// `floor::DriverBug::UpdateAfterBindReadAtBind` applies (Qualcomm's driver), whose commands read an update-after-bind set as it
+    /// was when the command buffer bound it, not as it is when they run. Measured on an Adreno
+    /// 830 (driver 0x80320040): a draw recorded after its texture's element was written, in a
+    /// command buffer that bound set 1 before the write, sampled what the element held at the
+    /// bind, the image of a texture since released; bound again before the draw, it sampled its
+    /// texture.
+    pub(crate) rebinds_arrays: bool,
+    /// Whether the queue must drain after compute buffer writes so subsequent BDA vertex reads
+    /// observe them: the driver-bug row `floor::DriverBug::ComputeAddressWritesUnseen` applies.
+    pub(crate) adreno_drain_compute_bda: bool,
     pub(crate) counters: Counters,
     /// What the device's timestamps count.
     pub(crate) ticks: Ticks,
@@ -288,6 +305,10 @@ pub(crate) struct Core {
     /// loop's enable, which every render pipeline takes as dynamic state, to the colour aspect
     /// where it reads one through the loop (`crate::render_encoder`).
     pub(crate) feedback_loop: bool,
+    /// `floor::Capabilities::render_pass_inputs()`: renders through core `VkRenderPass` objects
+    /// with own-inputs subpasses (set 3) rather than dynamic rendering, either because the device
+    /// lacks the feedback loop or because it exposes `raster_order` without coherent tile images.
+    pub(crate) render_pass_inputs: bool,
     /// `VK_EXT_attachment_feedback_loop_dynamic_state`'s command, where device creation enabled the
     /// attachment feedback loop ([`feedback_loop`](Self::feedback_loop)): each draw sets the loop's
     /// enable through it where it changes (`crate::command::Building::loop_needed`).
@@ -310,6 +331,12 @@ pub(crate) struct Core {
     /// `VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT` (`crate::stage`); without it,
     /// from the same data with no flag.
     pub(crate) cache_control: bool,
+    /// `core.shader_clip_distance` enabled on this device: required for the render encoder's
+    /// depth-range folding twin (`render_encoder.rs`).
+    pub(crate) shader_clip_distance: bool,
+    /// `core.multi_viewport` enabled on this device: allows up to 16 viewports and scissor
+    /// rectangles instead of 1.
+    pub(crate) multi_viewport: bool,
     /// Without the loop, every pass renders through a render pass object (`crate::render_pass`):
     /// the render pass objects the device keeps.
     pub(crate) render_passes: crate::render_pass::RenderPasses,
@@ -322,6 +349,12 @@ pub(crate) struct Core {
     /// `DRM_FORMAT_MOD_LINEAR` plane's pitch the driver misreads is the counted copy
     /// (`texture::explicit_image`).
     pub(crate) linear_plane_pitch: bool,
+    /// `DriverBug::OptimalColorAfbc` applies to this device's driver: 2D single-sample colour
+    /// `OPTIMAL` images probe `EXTENDED_USAGE | MUTABLE_FORMAT | STORAGE` to keep them off AFBC.
+    pub(crate) avoid_optimal_color_afbc: bool,
+    /// `DriverBug::DeclaredSharedHeapCoherence` applies to this device's driver: keep full cache
+    /// maintenance for runtime-allocated Shared heaps declared via `use_heap`.
+    pub(crate) keep_declared_shared_heap_coherence: bool,
     /// `VK_EXT_device_fault`'s command, where device creation enabled it (where the device lists
     /// it): a lost device's fault report, read once, at its first loss (`crate::fault`).
     pub(crate) fault: Option<ash::ext::device_fault::Device>,
@@ -588,6 +621,8 @@ pub(crate) struct Core {
     pub(crate) linear_alignments: Mutex<HashMap<metal2vulkan::metal::PixelFormat, u64>>,
     /// What a texture's plan asks the device, kept for its life (`crate::facts`).
     pub(crate) facts: crate::facts::Facts,
+    /// The raw Vulkan format features, before test overrides.
+    format_features_cache: Mutex<HashMap<vk::Format, FormatFeatures>>,
     /// What a texture buffer's offset and width take
     /// ([`Device::minimum_texture_buffer_alignment`]).
     pub(crate) texels: crate::texture::TexelLimits,
@@ -767,6 +802,8 @@ pub struct DeviceOptions {
     /// device is the same.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) queue_families: Option<fn(&mut [vk::QueueFamilyProperties])>,
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) no_fetch_elements: bool,
 }
 
 /// Takes a lock. A panic while another thread held it leaves what it guards usable (a queue, the
@@ -816,7 +853,12 @@ impl Device {
         let capabilities = physical.check().map_err(Error::BelowFloor)?;
         // The view of a device that lists none of `options.without` (`DeviceOptions::without`).
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-        let capabilities = (physical.check_without(options.without)).map_err(Error::BelowFloor)?;
+        let mut capabilities =
+            (physical.check_without(options.without)).map_err(Error::BelowFloor)?;
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        if options.no_fetch_elements {
+            capabilities.fetch_elements = 0;
+        }
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         let capabilities = match options.memory {
             Some(view) => {
@@ -917,8 +959,7 @@ impl Device {
         let mut features = vk::PhysicalDeviceFeatures2::default()
             .features(core)
             .push_next(&mut vulkan11)
-            .push_next(&mut vulkan12)
-            .push_next(&mut robustness2);
+            .push_next(&mut vulkan12);
         // An optional extension's structure goes in only where the extension is enabled.
         let enabled = |name: &std::ffi::CStr| capabilities.extensions.contains(&name);
         if !below {
@@ -962,6 +1003,9 @@ impl Device {
             if enabled(ash::ext::pipeline_creation_cache_control::NAME) {
                 features = features.push_next(cache_control);
             }
+        }
+        if enabled(ash::ext::robustness2::NAME) {
+            features = features.push_next(&mut robustness2);
         }
         if enabled(ash::ext::line_rasterization::NAME) {
             features = features.push_next(&mut line_rasterization);
@@ -1088,6 +1132,7 @@ impl Device {
         // a device of Vulkan 1.3, which defines it, the other two on every device the floor takes.
         unsafe { vk_instance.get_physical_device_properties2(raw, &mut properties) };
         answer(&mut properties.properties.limits);
+        let driver_version = properties.properties.driver_version;
         let max_allocations = properties.properties.limits.max_memory_allocation_count;
         let granularity = properties.properties.limits.buffer_image_granularity;
         let atom = properties.properties.limits.non_coherent_atom_size;
@@ -1114,9 +1159,11 @@ impl Device {
             (true, true) => 2 * KERNEL_BUFFER_BINDINGS,
         };
         let planes = profile.second_planes();
-        // A device without the attachment feedback loop reads a colour attachment at the
-        // fragment's own pixel through its input attachment, set 3 (`crate::render_pass`).
-        let inputs = !capabilities.feedback_loop;
+        debug_assert_eq!(planes, capabilities.second_planes);
+        // On devices using render pass input attachments (either without the feedback loop, or
+        // with `raster_order` and no coherent tile images), a fragment reads colour attachments in
+        // place through set 3 (`crate::render_pass`).
+        let inputs = capabilities.render_pass_inputs();
         // SAFETY: the device was made from `raw` with `capabilities.features`, the family is its
         // queue's family, its push limit holds the window, and its limits the second-plane array
         // where `planes`.
@@ -1154,6 +1201,7 @@ impl Device {
             &device,
             &capabilities.extensions,
         );
+        let coherence = crate::coherence::Coherence::of(&capabilities.memory, memory_types, atom);
         // SAFETY: the device was made from `raw` with `capabilities.extensions`.
         let imports = unsafe {
             Imports::new(
@@ -1162,13 +1210,16 @@ impl Device {
                 &device,
                 &capabilities.extensions,
                 &capabilities.memory,
+                false,
             )
         };
         #[cfg(unix)]
-        let imports = imports.with_sparse(
+        let mut imports = imports.with_sparse(
             &device,
             sparse.then_some(properties.properties.limits.sparse_address_space_size),
         );
+        #[cfg(not(unix))]
+        let mut imports = imports;
         // SAFETY: as above.
         let exports = unsafe { Exports::new(vk_instance, raw, &device, &capabilities.extensions) };
         let fault = (capabilities
@@ -1248,6 +1299,38 @@ impl Device {
             max_framebuffer: [limits.max_framebuffer_width, limits.max_framebuffer_height],
             max_vertex_stride: limits.max_vertex_input_binding_stride,
         };
+        let bug = |bug| capabilities.driver_bugs.contains(&bug);
+        let adreno_two_subpasses = bug(floor::DriverBug::OwnInputsOneSubpass);
+        let rebinds_arrays = bug(floor::DriverBug::UpdateAfterBindReadAtBind);
+        let adreno_drain_compute_bda = bug(floor::DriverBug::ComputeAddressWritesUnseen);
+        let driver_id = vulkan12.driver_id.as_raw();
+        if std::env::var_os("M2V_DUMP_SPIRV").is_some() {
+            eprintln!(
+                "metal2vulkan: device: driver_id={} driver_version=0x{:08x} feedback_loop={} render_pass_inputs={} tile_image_color_read={} raster_order={} adreno_two_subpasses={}",
+                driver_id,
+                driver_version,
+                capabilities.feedback_loop,
+                capabilities.render_pass_inputs(),
+                capabilities.tile_image_color_read,
+                capabilities.raster_order,
+                adreno_two_subpasses
+            );
+        }
+        // On aarch64 Android with a Mali driver, ARM's proprietary one or Mesa's PanVK, data
+        // caches are architecturally PIPT (ARMv8-A/v9-A DDI 0487, D4.4) so cache maintenance to
+        // Point of Coherency covers all virtual aliases of the same physical page (including
+        // cross-process memfd mappings), and vkMapMemory maps HOST_ALLOCATION_EXT imports
+        // in-place at the caller's pointer (verified dynamically in `memory::import`). PanVK on
+        // a Mali that does not snoop the CPU's caches (MediaTek's Mali-G610 runs kbase's
+        // COHERENCY_NONE) offers host pointers its cached non-coherent types alone. Keep
+        // HOST_COHERENT-only everywhere else.
+        imports.non_coherent_host_import =
+            cfg!(all(target_os = "android", target_arch = "aarch64"))
+                && coherence.is_some()
+                && matches!(
+                    vulkan12.driver_id,
+                    vk::DriverId::ARM_PROPRIETARY | vk::DriverId::MESA_PANVK
+                );
         let resolve_modes = ResolveModes {
             depth: vulkan12.supported_depth_resolve_modes,
             stencil: vulkan12.supported_stencil_resolve_modes,
@@ -1272,6 +1355,8 @@ impl Device {
         );
         let submit_calls = Arc::new(SubmitCalls::new(counters.clone()));
         let reaper = Reaper::new(counters.clone());
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        done.init_sync_wait(vk_instance, raw, &device, &capabilities.extensions);
         let live = instance.teardowns().live();
         let core = Arc::new(Core {
             instance,
@@ -1282,13 +1367,17 @@ impl Device {
             consumer_features,
             queue,
             memory_types,
-            coherence: crate::coherence::Coherence::of(&capabilities.memory, memory_types, atom),
+            coherence,
             device_local,
             unified_memory,
+            adreno_two_subpasses,
+            rebinds_arrays,
+            adreno_drain_compute_bda,
             counters,
             ticks,
             calibrated,
             feedback_loop: capabilities.feedback_loop,
+            render_pass_inputs: capabilities.render_pass_inputs(),
             loop_enable,
             tile_image_color_read: capabilities.tile_image_color_read,
             unified_layouts: capabilities.unified_layouts,
@@ -1302,6 +1391,14 @@ impl Device {
             pipeline_libraries: capabilities.pipeline_libraries,
             linear_plane_pitch: (capabilities.driver_bugs)
                 .contains(&crate::floor::DriverBug::LinearPlanePitch),
+            shader_clip_distance: capabilities.features.core.shader_clip_distance == vk::TRUE,
+            multi_viewport: capabilities.features.core.multi_viewport == vk::TRUE,
+            avoid_optimal_color_afbc: capabilities
+                .driver_bugs
+                .contains(&floor::DriverBug::OptimalColorAfbc),
+            keep_declared_shared_heap_coherence: capabilities
+                .driver_bugs
+                .contains(&floor::DriverBug::DeclaredSharedHeapCoherence),
             fault,
             mesh,
             indirect,
@@ -1402,6 +1499,7 @@ impl Device {
             constexprs: Mutex::new(HashMap::new()),
             linear_alignments: Mutex::new(HashMap::new()),
             facts: crate::facts::Facts::new(),
+            format_features_cache: Mutex::new(HashMap::new()),
             texels,
             copied_overs: AtomicUsize::new(0),
             limits,
@@ -2149,6 +2247,12 @@ unsafe fn description(
         unsafe { DeviceDescription::query(instance, raw, ApiVersion::from_packed(floor::VERSION)) };
     described
         .and_then(|description| description.with_enabled(&floor::shader_enables(capabilities)))
+        .map(|mut description| {
+            // A host of the small floor takes raster order groups unordered on a device
+            // without the fragment interlock ([`floor::small`]).
+            description.unordered_raster_order_groups = floor::small();
+            description
+        })
         .map_err(Error::translation)
 }
 
@@ -2231,7 +2335,10 @@ unsafe fn objects(
     // SAFETY: the device is live.
     let made = unsafe { Done::new(device) }.and_then(|mut done| {
         // SAFETY: the device is live, with the floor's features.
-        let arrays = match unsafe { Arrays::new(device, counters, (buffers, planes, inputs)) } {
+        let null_fallback = (capabilities.features.robustness2.null_descriptor != vk::TRUE)
+            .then_some((&capabilities.memory, capabilities.queue_family));
+        let args = (buffers, planes, inputs, capabilities.fetch_elements);
+        let arrays = match unsafe { Arrays::new(device, counters, args, null_fallback) } {
             Ok(arrays) => arrays,
             Err(error) => {
                 // SAFETY: the completion objects are unused.
@@ -2449,12 +2556,13 @@ impl Core {
     }
 
     /// The device's features for `format`: its linear tiling's, then its optimal tiling's.
-    pub(crate) fn format_features(
-        &self,
-        format: vk::Format,
-    ) -> (vk::FormatFeatureFlags2, vk::FormatFeatureFlags2) {
-        let three = format_properties3(self.instance.vk(), self.physical, format);
-        let linear = three.linear_tiling_features;
+    pub(crate) fn format_features(&self, format: vk::Format) -> FormatFeatures {
+        let cached = lock(&self.format_features_cache).get(&format).copied();
+        let (linear, optimal) = cached.unwrap_or_else(|| {
+            let features = self.query_format_features(format);
+            lock(&self.format_features_cache).insert(format, features);
+            features
+        });
         // The device tests' stand-in for a device whose linear tiling of the 32-bit integer
         // formats lacks the image atomic (`linear_atomics_dropped`).
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -2475,7 +2583,14 @@ impl Core {
                 }
                 false => linear,
             };
-        (linear, three.optimal_tiling_features)
+        (linear, optimal)
+    }
+
+    fn query_format_features(&self, format: vk::Format) -> FormatFeatures {
+        // A Vulkan 1.2 device's answer through `VkFormatProperties` where it fills no
+        // `VkFormatProperties3` ([`format_properties3`]).
+        let three = format_properties3(self.instance.vk(), self.physical, format);
+        (three.linear_tiling_features, three.optimal_tiling_features)
     }
 
     pub(crate) fn memory_type(&self, class: MemoryClass) -> u32 {

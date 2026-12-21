@@ -214,6 +214,12 @@ pub struct StageIo {
     /// device's sRGB decode standing for Metal's twelve-bit table.
     #[cfg_attr(feature = "serde", serde(default))]
     pub decoded_fetches: std::collections::BTreeSet<u32>,
+    /// The attachments the fragment function reads in place and stores as it read them, having no
+    /// output of its own there (`LoweringInputs::kept_colors`), by color index: `outputs` lists
+    /// the output variable of each, and link has its attachment take every channel of it,
+    /// unblended, whatever the pipeline's mask and blend there.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub kept_colors: std::collections::BTreeSet<u32>,
     /// The attachments held with their channels rotated (`LoweringInputs::rotated_colors`) that
     /// the fragment function writes through an output variable of either dual-source index, by
     /// color index: each such output stores Metal's channels rotated

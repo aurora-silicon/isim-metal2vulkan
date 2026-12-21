@@ -150,6 +150,7 @@ pub struct FragmentPass<'a> {
     pub(crate) raster_sample_count: u32,
     pub(crate) rasterization_enabled: bool,
     pub(crate) alpha_to_coverage: bool,
+    pub(crate) alpha_to_one: bool,
     pub(crate) max_call_stack_depth: u32,
     /// The pipeline's `textureWriteRoundingMode`.
     pub(crate) texture_write_rounding_mode: crate::metal::TextureWriteRoundingMode,
@@ -166,6 +167,10 @@ pub struct FragmentPass<'a> {
     /// a render descriptor, set by the compile layer from the vertex function it compiled; past
     /// the object and mesh functions' windows for a mesh pipeline's.
     pub(crate) push_base: u32,
+    /// No state of the pipeline reads, changes or combines an output beside its attachment's own:
+    /// no alpha to coverage, no alpha to one, which would store 1 over the alpha of a colour read
+    /// and not returned, and no logic operation (`LoweringInputs::kept_colors`).
+    pub(crate) plain_outputs: bool,
 }
 
 impl<'a> From<&'a RenderPipelineDescriptor> for FragmentPass<'a> {
@@ -175,6 +180,7 @@ impl<'a> From<&'a RenderPipelineDescriptor> for FragmentPass<'a> {
             raster_sample_count: d.raster_sample_count,
             rasterization_enabled: d.rasterization_enabled,
             alpha_to_coverage: d.alpha_to_coverage,
+            alpha_to_one: d.alpha_to_one,
             max_call_stack_depth: d.max_fragment_call_stack_depth,
             texture_write_rounding_mode: d.texture_write_rounding_mode,
             sample_mask: None,
@@ -184,6 +190,9 @@ impl<'a> From<&'a RenderPipelineDescriptor> for FragmentPass<'a> {
                 .flatten(),
             depth_compare_clamp_mask: d.private.fragment_depth_compare_clamp_mask,
             push_base: 0,
+            plain_outputs: !d.alpha_to_coverage
+                && !d.alpha_to_one
+                && !d.private.logic_operation_enabled,
         }
     }
 }
@@ -195,12 +204,14 @@ impl<'a> From<&'a MeshPipelineDescriptor> for FragmentPass<'a> {
             raster_sample_count: d.raster_sample_count,
             rasterization_enabled: d.rasterization_enabled,
             alpha_to_coverage: d.alpha_to_coverage,
+            alpha_to_one: d.alpha_to_one,
             max_call_stack_depth: 1,
             texture_write_rounding_mode: d.texture_write_rounding_mode,
             sample_mask: None,
             alpha_test: None,
             depth_compare_clamp_mask: 0,
             push_base: crate::lower::push::MESH_END,
+            plain_outputs: !d.alpha_to_coverage && !d.alpha_to_one,
         }
     }
 }
@@ -2442,8 +2453,9 @@ fn signed_colors_fetched(
 }
 
 /// The colors the specialized fragment entry `spec` writes (either dual-source index) that a
-/// render pipeline whose color attachments are `colors` has no attachment for
-/// (`LoweringInputs::unattached_colors`), but color 0 under alpha to coverage
+/// render pipeline whose color attachments are `colors` stores nothing of
+/// (`LoweringInputs::unattached_colors`, `color_writes::stored_nowhere`): no attachment, or an
+/// empty write mask beside a blended second output; but color 0 under alpha to coverage
 /// (`alpha_to_coverage`), whose alpha Metal's coverage reads with or without the attachment.
 pub(crate) fn unattached_colors_written(
     spec: &air::Entry,
@@ -2463,8 +2475,7 @@ pub(crate) fn unattached_colors_written(
             } => Some(a),
             _ => None,
         })
-        .filter(|&a| !(alpha_to_coverage && a == 0))
-        .filter(|&a| colors.get(a as usize).copied().flatten().is_none())
+        .filter(|&a| crate::pipeline::color_writes::stored_nowhere(colors, alpha_to_coverage, a))
         .collect()
 }
 
@@ -2481,10 +2492,15 @@ pub(crate) fn fragment_inputs(
     out.max_call_stack_depth = call_stack_input(d.max_call_stack_depth);
     // Every attachment's, whether the function writes it or not: the map needs no decode, and the
     // function records the entries of those it writes.
+    let modes = (
+        d.alpha_to_coverage,
+        d.alpha_to_one,
+        d.texture_write_rounding_mode,
+    );
     out.color_writes = crate::pipeline::color_writes::color_writes(
         0..d.color_attachments.len() as u32,
         d.color_attachments,
-        (d.alpha_to_coverage, d.texture_write_rounding_mode),
+        modes,
         p,
     );
     out.extended_range_colors = crate::pipeline::color_writes::extended_range_colors(
@@ -2492,7 +2508,7 @@ pub(crate) fn fragment_inputs(
         d.texture_write_rounding_mode,
     );
     out.extended_unorm_colors =
-        crate::pipeline::color_writes::extended_unorm_colors(d.color_attachments);
+        crate::pipeline::color_writes::extended_unorm_colors(d.color_attachments, p);
     out.word_colors =
         crate::pipeline::color_writes::word_colors(d.color_attachments, d.alpha_to_coverage, p);
     if v.input_attachments || v.tile_image_attachments {
@@ -2502,6 +2518,13 @@ pub(crate) fn fragment_inputs(
             p,
         );
         out.tile_image_attachments = v.tile_image_attachments;
+        if d.plain_outputs && !v.tile_image_attachments {
+            out.kept_colors = crate::pipeline::color_writes::kept_colors(
+                &out.input_attachments,
+                d.color_attachments,
+                p,
+            );
+        }
     }
     out.rotated_colors = crate::pipeline::color_writes::rotated_colors(d.color_attachments, p);
     out.alpha_in_red_colors =
@@ -3174,6 +3197,20 @@ fn lower_bounded<K>(
         unbound,
     );
     let mut requirements = module.requirements.clone();
+    if !plan.families.fragment.tile_image_inputs
+        && plan.families.fragment.in_place_colors.keys().any(|c| {
+            interface.io.float_colors.contains_key(c)
+                && interface
+                    .io
+                    .color_writes
+                    .get(c)
+                    .is_some_and(|rs| rs.iter().flatten().any(|r| r.is_float_blend()))
+        })
+    {
+        requirements
+            .features
+            .insert(crate::device::VkFeature::RasterizationOrderColorAttachmentAccess);
+    }
     // Every sample, gather and comparison is the device's own sampler's, which the stage records
     // and requires.
     if plan.families.sampler.device_sampling {

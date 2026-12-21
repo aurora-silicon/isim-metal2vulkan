@@ -252,9 +252,11 @@ fn locations_are_relocation_only() {
 }
 
 /// The refusals of the fixture's feature-dependent entries name the capability (the primitive id's
-/// too), and the invariant position compiles with its `Invariant` decoration. The floor states
-/// clip distances, sample-rate shading, dual-source blending and the vertex `Layer` output, so each
-/// of those refusals is on `runtime-typical` without its feature (the runtime's floor, as Mesa's Dozen on WSL 2).
+/// too), and the invariant position compiles with its `Invariant` decoration. Clip distances are
+/// optional on the floor (refused on `runtime-floor` directly); `runtime-typical` states them,
+/// sample-rate shading, dual-source blending and the vertex `Layer` output, so each of those
+/// refusals is on `runtime-typical` without its feature (the floor, as Mesa's Dozen on WSL 2, lacks
+/// the last three too).
 #[test]
 fn feature_dependent_entries_name_their_capability() {
     use crate::device::requirements::VkFeature as F;
@@ -274,11 +276,17 @@ fn feature_dependent_entries_name_their_capability() {
             other => panic!("{entry}: {other:?}"),
         }
     };
-    needs(
-        "stage_io_vertex_clip",
-        Feature::ClipDistance,
-        F::ShaderClipDistance,
-    );
+    match compile(&bc, "stage_io_vertex_clip", &prof("runtime-floor")) {
+        Err(Error::Unsupported(u)) => {
+            assert_eq!(u.feature, Feature::ClipDistance, "stage_io_vertex_clip");
+            assert_eq!(
+                u.needs,
+                Needs::AnyOf(vec![vec![Capability::Feature(F::ShaderClipDistance)]]),
+                "stage_io_vertex_clip"
+            );
+        }
+        other => panic!("stage_io_vertex_clip on runtime-floor: {other:?}"),
+    }
     // A vertex `Layer` takes the output feature.
     compile(&bc, "stage_io_vertex_layer", &floor).expect("the floor's Layer output");
     needs(
@@ -611,6 +619,15 @@ fn a_vertex_function_without_outputs_writes_the_default_point_size() {
         }
         Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected ob3_index_buffer.ll: {why}"),
     };
+    // `runtime-floor` omits `vertexPipelineStoresAndAtomics`, so the buffer-writing vertex
+    // function is refused by capability there; `moltenvk-m3` enables it and emits default PointSize.
+    let floor = prof("runtime-floor");
+    match compile(&bc, "ob3_index_buffer", &floor) {
+        Err(Error::Unsupported(u)) => {
+            assert_eq!(u.feature, Feature::StageStoresAndAtomics);
+        }
+        other => panic!("runtime-floor: expected StageStoresAndAtomics, got {other:?}"),
+    }
     for stem in ["runtime-typical", "moltenvk-m3"] {
         let p = prof(stem);
         let a = compile(&bc, "ob3_index_buffer", &p).unwrap_or_else(|e| panic!("{stem}: {e}"));
@@ -630,6 +647,24 @@ fn a_vertex_function_without_outputs_writes_the_default_point_size() {
             "{stem}: one `PointSize` variable, written"
         );
     }
+    let stem = "moltenvk-m3";
+    let p = prof(stem);
+    let a = compile(&bc, "ob3_index_buffer", &p).unwrap_or_else(|e| panic!("{stem}: {e}"));
+    assert!(a.interface.io.outputs.is_empty(), "{stem}: a void function");
+    assert_eq!(
+        a.interface.io.builtins,
+        vec![
+            StageBuiltin::VertexIndex,
+            StageBuiltin::PointSize { default: true },
+        ],
+        "{stem}"
+    );
+    let words = validate(&a, &alone(&a, &p), &p);
+    assert_eq!(
+        stored_point_sizes(&words).len(),
+        1,
+        "{stem}: one `PointSize` variable, written"
+    );
 }
 
 /// An attribute a function-constant predicate removes is not declared (MSL 5.8.1.3), so Metal gives

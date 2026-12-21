@@ -6,12 +6,13 @@
 //! A texture's image has the descriptor's usage plus transfer source and destination, since Metal
 //! lets the CPU and blits reach any texture. Its home layout is the one its descriptors name, and
 //! the image leaves it only inside a copy: general where a shader may write it, shader-read-only
-//! where shaders only read it, the attachment layout where only render passes use it. A new image
-//! moves from undefined to home in the upload of the next commit, ahead of every command buffer
-//! committed after [`Device::new_texture`] returns, or ahead of its first copy; nothing
-//! holds it until then, so a texture released first is freed at once. A heap texture placed over
-//! another resource's bytes is the exception: its first use moves it, in the command stream
-//! (`crate::alias`).
+//! where shaders only read it, the attachment layout where only render passes use it, and, on a
+//! device without the attachment feedback loop, general for every colour a render pass may take as
+//! its own input (`crate::render_pass`). A new image moves from undefined to home in the upload of
+//! the next commit, ahead of every command buffer committed after [`Device::new_texture`] returns,
+//! or ahead of its first copy; nothing holds it until then, so a texture released first is freed at
+//! once. A heap texture placed over another resource's bytes is the exception: its first use moves
+//! it, in the command stream (`crate::alias`).
 //!
 //! A texture the runtime places (a new texture of [`Device::new_texture`] or
 //! [`Device::new_texture_for_views`]) reads zero until written:
@@ -74,7 +75,7 @@ use metal2vulkan::metal::{
 };
 use metal2vulkan::pipeline::{ConvertedLayout, ConvertedPlanes, PrecisionNote, StorageImageChoice};
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// `MTLStorageMode` of a texture. Shared, Managed, Private and Memoryless textures are all device
@@ -90,11 +91,9 @@ pub enum StorageMode {
     Private,
     /// `MTLStorageModeMemoryless`: a device image as a Private texture's, in device memory of its
     /// own, where Metal's on an Apple GPU has none (the crate's README, the known gaps of
-    /// textures). As an attachment it loads as its pass's load action says and is stored at every
-    /// end of a rendering, as a `DontCare` store is, so its contents last the whole render encoder
-    /// across the renderings the encoder ends and begins again inside it, as Metal keeps a
-    /// memoryless attachment's contents for its encoder; a `Load` reads what the texture last
-    /// held, where Metal's contents are undefined. A heap's is an image of its own as well
+    /// textures). Its contents last the whole encoder. Interruptions store the image and
+    /// resume by loading it. A final `DontCare` store may discard its contents. A later
+    /// encoder's `Load` of a memoryless texture is undefined. A heap's is an image of its own as well
     /// ([`Device::new_heap_texture`]). Metal fails a command buffer that blits it, that draws or
     /// dispatches a function using a texture slot it is bound at, whose encoder uses it as a
     /// resource, or whose pass resolves into it
@@ -606,6 +605,7 @@ struct ShadowView {
     range: vk::ImageSubresourceRange,
     /// Made at the first draw that reads through it, and freed with the texture.
     view: Mutex<Option<vk::ImageView>>,
+    fetch: Option<UnswizzledFetch>,
 }
 
 impl ShadowView {
@@ -620,12 +620,73 @@ impl ShadowView {
         range: impl FnOnce(vk::ImageAspectFlags) -> vk::ImageSubresourceRange,
     ) -> Option<ShadowView> {
         let (components, aspect) = plan.sampled?;
-        (image.shadowing.is_some() && index.is_some()).then(|| ShadowView {
+        index?;
+        let can_read = image.attachment_reads && (image.looped() || image.shadowing.is_some());
+        let fetch = (plan.swizzled_sampled() && can_read).then(|| UnswizzledFetch {
+            natural: plan.natural,
+            element: std::sync::atomic::AtomicU32::new(0),
+            placed: Mutex::new(None),
+        });
+        (image.shadowing.is_some() || fetch.is_some()).then(|| ShadowView {
             view_type,
             components,
             range: range(aspect),
             view: Mutex::new(None),
+            fetch,
         })
+    }
+}
+
+/// Lazy unswizzled view and [`FETCH_ELEMENTS`](crate::floor::FETCH_ELEMENTS) slot for swizzled `[[color(n)]]` fetches.
+struct UnswizzledFetch {
+    natural: vk::ComponentMapping,
+    element: std::sync::atomic::AtomicU32,
+    placed: Mutex<Option<(u32, vk::ImageView)>>,
+}
+
+impl UnswizzledFetch {
+    fn ensure(&self, at: &ShadowView, inner: &TextureInner) -> Result<Option<u32>, Error> {
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        let el = self.element.load(Acquire);
+        if el != 0 {
+            return Ok(Some(el));
+        }
+        let (core, img) = (&inner.core, inner.imaged());
+        if core.arrays.fetch_elements == 0 {
+            return Ok(None);
+        }
+        let home = core.home(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let target = match img.looped() {
+            true => Some((
+                img.image,
+                img.made_usage,
+                vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT,
+            )),
+            false => img.shadow()?.map(|(s, su)| (s, su, home)),
+        };
+        let Some((vk_img, usage, layout)) =
+            target.filter(|(_, u, _)| u.contains(vk::ImageUsageFlags::SAMPLED))
+        else {
+            return Ok(None);
+        };
+        let mut placed = lock(&self.placed);
+        if let Some((el, _)) = *placed {
+            return Ok(Some(el));
+        }
+        let role = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
+        let vu = sampled_view_usage(usage, inner.views_usage.map(|u| u & role), self.natural);
+        // SAFETY: `vk_img` is live and bound with `usage` holding `SAMPLED` and `at.range`.
+        let view = unsafe {
+            let (ty, fmt, nat, rng) = (at.view_type, inner.format, self.natural, at.range);
+            image_view(core, vk_img, ty, fmt, nat, rng, vu)
+        }?;
+        let Some(el) = (unsafe { core.arrays.place_fetched(&core.device, (view, layout)) }) else {
+            unsafe { core.device.destroy_image_view(view, None) };
+            return Ok(None);
+        };
+        *placed = Some((el, view));
+        self.element.store(el, Release);
+        Ok(Some(el))
     }
 }
 
@@ -874,8 +935,9 @@ pub(crate) struct Image {
     home: vk::ImageLayout,
     /// A draw may read an attachment of its own pass through a texture over the image (a colour
     /// render target not in place over a buffer, on a device that reads attachments; its home is
-    /// general where it has a storage view, shader-read-only where shaders read it, else the
-    /// attachment layout): each such texture has a second element of the sampled-texture array, at its index plus
+    /// general where it has a storage view or is its pass's own input (`crate::render_pass`),
+    /// shader-read-only where shaders read it, else the attachment layout): each such texture has
+    /// a second element of the sampled-texture array, at its index plus
     /// [`TEXTURES`](crate::floor::TEXTURES). Through the attachment feedback loop the image has
     /// the feedback usage and the element names the feedback layout, which a pass moves the whole
     /// image to from its home, and back, for a draw that reads it; on a device without the loop
@@ -1542,20 +1604,21 @@ impl Image {
     /// shadow.
     ///
     /// Err: [`Error::Vulkan`] where the image cannot be made or bound; [`Error::Quiesced`].
-    fn shadow(&self) -> Result<Option<vk::Image>, Error> {
+    fn shadow(&self) -> Result<Option<(vk::Image, vk::ImageUsageFlags)>, Error> {
         let Some(shadowing) = &self.shadowing else {
             return Ok(None);
         };
         let mut shadow = lock(&shadowing.shadow);
         if let Some(made) = &*shadow {
-            return Ok(Some(made.image));
+            return Ok(Some((made.image, made.made_usage)));
         }
         let core = &self.core;
         let (d, shape, plan) = &shadowing.made;
         // SAFETY: the device is live, and the texture's plan checked the shadow's usage against
         // its image format query for the shape (`plan`).
-        let (image, backing, bytes, _, _) = unsafe { make(core, d, shape, plan, Bind::Pooled) }
-            .map_err(|unmade| unmade.error(d))?;
+        let (image, backing, bytes, made_usage, _, _) =
+            unsafe { make(core, d, shape, plan, Bind::Pooled) }
+                .map_err(|unmade| unmade.error(d))?;
         core.counters.rise(Gauge::Shadows);
         core.counters.rise_by(Gauge::ShadowBytes, bytes);
         let made = Arc::new(Image {
@@ -1574,7 +1637,7 @@ impl Image {
             format: plan.image_format(),
             usage: plan.usage,
             view_formats: plan.view_formats.clone(),
-            made_usage: plan.image_usage(),
+            made_usage,
             cube: plan.cube,
             stand_ins: None,
             first: vk::ImageLayout::UNDEFINED,
@@ -1589,7 +1652,7 @@ impl Image {
         });
         core.work.home(core, &made)?;
         *shadow = Some(made);
-        Ok(Some(image))
+        Ok(Some((image, made_usage)))
     }
 }
 
@@ -1663,6 +1726,9 @@ pub(crate) struct Shape {
 
 impl Drop for TextureInner {
     fn drop(&mut self) {
+        if let Some(count) = self.heap_plane_count() {
+            count.fetch_sub(1, Ordering::Relaxed);
+        }
         let core = &self.core;
         let attachments =
             (self.attachments.get_mut()).unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1740,6 +1806,12 @@ impl Drop for TextureInner {
         });
         if let Some(view) = shadow {
             core.pool.release(core, Free::ShadowView(view));
+        }
+        let fetched = (self.shadow.as_mut())
+            .and_then(|s| s.fetch.as_mut())
+            .and_then(|f| f.placed.get_mut().unwrap_or_else(|e| e.into_inner()).take());
+        if let Some((el, v)) = fetched {
+            core.pool.release(core, Free::Fetched(el, v));
         }
         // Its run's elements go null before its views go.
         let levels = (self.levels.get_mut())
@@ -2331,7 +2403,10 @@ impl Device {
             return Err(Error::Refused(Refusal::DrawableDescriptor));
         }
         let core = self.core();
-        let plan = form(core.translator.profile(), &d, usage)?;
+        let mut plan = form(core.translator.profile(), &d, usage)?;
+        if !plan.read {
+            plan.sampled = None;
+        }
         if plan.format != swapchain.image_format {
             return Err(Error::Refused(Refusal::DrawableFormat {
                 pixel_format: d.pixel_format,
@@ -2352,8 +2427,8 @@ impl Device {
         // checked against the format (`VUID-VkSwapchainCreateInfoKHR-imageFormat-01778`).
         let mut made = Made::default();
         // SAFETY: the image is the device's and bound (the caller's contract), of the plan's
-        // format, and has the plan's usage.
-        let views = unsafe { made.views(core, image, &shape, &plan, plan.usage) };
+        // format, and has the swapchain's usage, which includes the plan's.
+        let views = unsafe { made.views(core, image, &shape, &plan, swapchain.image_usage) };
         if views.is_err() {
             // SAFETY: nothing else holds the views; `made` holds no image.
             unsafe { made.destroy(core) };
@@ -2362,7 +2437,7 @@ impl Device {
         // Without the loop, a colour render target whose swapchain gives its images the input
         // attachment usage is its own input in a render pass object's subpass, at home in the
         // general layout, the one such a pass renders it in (`crate::render_pass`).
-        let inputs = !core.feedback_loop
+        let inputs = core.render_pass_inputs
             && plan.aspects == vk::ImageAspectFlags::COLOR
             && (swapchain.image_usage).contains(
                 vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::INPUT_ATTACHMENT,
@@ -2731,7 +2806,8 @@ impl Device {
             // SAFETY: as above.
             made = unsafe { make(core, &d, &shape, &plan, Bind::Pooled) };
         }
-        let (image, backing, bytes, sampled, storage) = made.map_err(|unmade| unmade.error(&d))?;
+        let (image, backing, bytes, made_usage, sampled, storage) =
+            made.map_err(|unmade| unmade.error(&d))?;
         // The import's range the image's memory is: its bytes from its place.
         let imported = acquired.map(|(buffer, offset)| Imported {
             buffer,
@@ -2853,10 +2929,7 @@ impl Device {
                 (false, _) => plan.image_usage(),
             },
             view_formats: plan.view_formats.clone(),
-            made_usage: match laid_over {
-                true => plan.linear_usage(),
-                false => plan.image_usage(),
-            },
+            made_usage,
             cube: plan.cube,
             stand_ins: None,
             first,
@@ -3020,6 +3093,9 @@ impl Device {
             planes,
             rows,
         };
+        if let Some(count) = inner.heap_plane_count() {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
         // Over a buffer of no device copy, the commands track what they write while it lives
         // (`crate::over`).
         let copied = (inner.named.as_ref()).filter(|named| matches!(named.form, Form::Copied(_)));
@@ -3069,6 +3145,14 @@ impl Device {
             }
             _ => None,
         };
+        let restore_range = core
+            .coherence
+            .as_ref()
+            .filter(|_| restored)
+            .and_then(|coherence| texture.inner.shared_range(coherence.atom));
+        if let (Some(coherence), Some(range)) = (&core.coherence, restore_range) {
+            coherence.flush(core, Point::Staging, &[range]);
+        }
         if !unmoved {
             core.work.home(core, texture.inner.imaged())?;
             if let Some(plane) = &texture.inner.imaged().plane {
@@ -3089,6 +3173,9 @@ impl Device {
             let completed = core.done.completed();
             let value = core.work.flush();
             core.done.wait(core, value)?;
+            if let (Some(coherence), Some(range)) = (&core.coherence, restore_range) {
+                coherence.settle(core, Point::Retirement, &[range]);
+            }
             let waited = crate::host_time().saturating_sub(began);
             let behind = shared.load(Ordering::Acquire);
             let submissions = value.saturating_sub(completed);
@@ -3102,7 +3189,7 @@ impl Device {
             let image = Arc::clone(texture.inner.imaged());
             (buffer.over_entries()).add(texture.inner.id, image, copy, copy.range);
         }
-        // Over a block no host write reaches, the submissions keep what changes its bytes
+        // Over a block whose writes are all known, the submissions keep what changes its bytes
         // (`crate::over::PrivateOvers`).
         if let Some((buffer, copy)) = texture.copied_over().filter(|(_, copy)| copy.on_events) {
             core.work
@@ -3123,6 +3210,8 @@ pub(crate) struct Plan {
     /// ([`Plan::reads_attachments`]); `plan` drops it from a colour render target whose draws
     /// read no attachment through it.
     sampled: Option<(vk::ComponentMapping, vk::ImageAspectFlags)>,
+    natural: vk::ComponentMapping,
+    swizzled: bool,
     /// Whether shaders read the texture: its sampled view is its sampled-texture element. A
     /// colour render target not read has the view for its second element alone, and its element
     /// stays the null one, which a slot that binds it reads as Metal's nil texture.
@@ -3226,6 +3315,11 @@ pub(crate) struct Plan {
     /// query makes the plane with the sampled and feedback usages at the texture's extent
     /// ([`planned`]).
     plane_loop: bool,
+    /// Without the feedback loop, the second plane of a texture a pass renders (`RGB10A8_2P_XR10`'s
+    /// alpha plane) takes the input attachment usage where the device's image format query makes it
+    /// so at the texture's extent ([`Plan::second_plane`]), so a render pass object of the own
+    /// inputs form takes it as its own input attachment too (`crate::render_pass`).
+    plane_inputs: bool,
 }
 
 impl Plan {
@@ -3278,6 +3372,10 @@ impl Plan {
             && self.aspects == vk::ImageAspectFlags::COLOR
     }
 
+    fn swizzled_sampled(&self) -> bool {
+        self.sampled.is_some() && self.swizzled
+    }
+
     /// Whether the device makes the shadow of an image of the plan over `shape`: its image format
     /// query of an optimal image of the plan's format, flags and view formats, with the shadow's
     /// usage.
@@ -3300,6 +3398,8 @@ impl Plan {
             linear_resolves: false,
             linear_loop: false,
             linear_inputs: false,
+            plane_loop: false,
+            plane_inputs: false,
             view_formats: self.view_formats.clone(),
             ..*self
         }
@@ -3316,6 +3416,8 @@ impl Plan {
             linear_resolves: false,
             linear_loop: false,
             linear_inputs: false,
+            plane_loop: false,
+            plane_inputs: false,
             ..self.unextended()
         }
     }
@@ -3326,12 +3428,13 @@ impl Plan {
     /// `RGB10A8_2P_XR10` alpha plane's byte in every lane, of which the texture's sites take
     /// those its swizzle reads alpha into, the translator's `lower::texture::extended_unorm`);
     /// where a pass renders it, of the color attachment usage; at home in the attachment feedback
-    /// layout, of its usage, under `plane_loop`, else shader-read-only where shaders read it and
-    /// the attachment layout where they do not; cleared in its move home, and no other view or
-    /// use.
+    /// layout, of its usage, under `plane_loop`, else in the general layout, with the input
+    /// attachment usage, under `plane_inputs`, else shader-read-only where shaders read it and the
+    /// attachment layout where they do not; cleared in its move home, and no other view or use.
     fn second_plane(&self, format: vk::Format, components: vk::ComponentMapping) -> Plan {
         let render = self.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT);
         let looped = render && self.plane_loop;
+        let inputs = render && self.plane_inputs;
         let sampled = self.read || looped;
         let mut usage = vk::ImageUsageFlags::TRANSFER_DST;
         if sampled {
@@ -3343,18 +3446,24 @@ impl Plan {
         if looped {
             usage |= vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
         }
+        if inputs {
+            usage |= vk::ImageUsageFlags::INPUT_ATTACHMENT;
+        }
         Plan {
             format,
             usage,
             sampled: sampled.then_some((components, vk::ImageAspectFlags::COLOR)),
+            natural: components,
+            swizzled: false,
             read: self.read,
             storage: false,
             alias: None,
             storage_reads: false,
-            home: match (looped, self.read) {
-                (true, _) => vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT,
-                (false, true) => vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                (false, false) => vk::ImageLayout::ATTACHMENT_OPTIMAL,
+            home: match (looped, self.read, inputs) {
+                (true, _, _) => vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT,
+                (false, _, true) => vk::ImageLayout::GENERAL,
+                (false, true, false) => vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                (false, false, false) => vk::ImageLayout::ATTACHMENT_OPTIMAL,
             },
             extended: false,
             attachment_word: None,
@@ -3369,6 +3478,8 @@ impl Plan {
             linear_resolves: false,
             linear_loop: false,
             linear_inputs: false,
+            plane_loop: false,
+            plane_inputs: false,
             ..*self
         }
     }
@@ -3487,6 +3598,8 @@ impl Plan {
             usage,
             samples,
             sampled,
+            natural: _,
+            swizzled: _,
             read,
             storage,
             alias,
@@ -3508,6 +3621,7 @@ impl Plan {
             linear_loop,
             linear_inputs,
             plane_loop,
+            plane_inputs,
         } = self;
         let mapping = |m: &vk::ComponentMapping| [m.r, m.g, m.b, m.a];
         let sampled_of = |s: &Option<(vk::ComponentMapping, vk::ImageAspectFlags)>| {
@@ -3543,6 +3657,7 @@ impl Plan {
             ("linear_loop", *linear_loop == asked.linear_loop),
             ("linear_inputs", *linear_inputs == asked.linear_inputs),
             ("plane_loop", *plane_loop == asked.plane_loop),
+            ("plane_inputs", *plane_inputs == asked.plane_inputs),
         ];
         let differ: Vec<&str> = (fields.iter())
             .filter(|(_, same)| !same)
@@ -3627,6 +3742,7 @@ fn check_over(
             Some(Own::Import {
                 handle: ImportHandle::DmaBuf,
                 memory_type,
+                ..
             }),
         ) if core.exports.foreign => Laid::DmaBuf {
             memory_type,
@@ -3637,8 +3753,12 @@ fn check_over(
             Some(Own::Import {
                 handle: ImportHandle::HostMemory,
                 memory_type,
+                ..
             }),
-        ) if core.unified_memory() => Laid::HostMemory { memory_type },
+        ) if core.unified_memory() => Laid::HostMemory {
+            memory_type,
+            explicit: false,
+        },
         (None, Some(own)) => return Ok(Err(memory_cause(own))),
     };
     let spilled = copy.is_none() && block.memory.spilled();
@@ -3657,24 +3777,36 @@ fn check_over(
         )
     };
     // The in-place image `plan` takes over the buffer's memory `base`, and its answers (`held`).
-    // Over a dma-buf's one import whose linear image the device does not make for the texture's
-    // format, usage and size, or does not make binding in the import, or whose linear tiling
-    // lacks a feature: the explicit `DRM_FORMAT_MOD_LINEAR` image, on the texture's own import of
-    // the dma-buf, where the device lists that modifier for each format with one plane and the
-    // features, and its external image query offers that modifier's image for the dma-buf. The
-    // same question the linear image's, asked of the one other in-place image a dma-buf takes
-    // before the copy, for the plan and for its plain form alike.
+    // Over a dma-buf's or host memory's import whose linear image the device does not make for the
+    // texture's format, usage and size, or does not make binding in the import, or whose linear
+    // tiling lacks a feature: the explicit `DRM_FORMAT_MOD_LINEAR` image, where the device lists
+    // that modifier for each format with one plane and the features, and its external image query
+    // offers that modifier's image for the handle (not dedicated-only for host memory, which binds
+    // directly into the existing import, and excluding render-target and storage usages so
+    // rendered and shader-written surfaces keep optimal device-local images rather than
+    // uncompressed linear host-memory images). The same question the linear image's, asked of the
+    // one other in-place image an import takes before the copy, for the plan and for its plain
+    // form alike.
     let route = |plan: &Plan| {
         let (extent, features) = held(plan, base);
-        if let Laid::DmaBuf {
-            memory_type,
-            explicit: false,
-        } = base
-        {
-            let explicit = Laid::DmaBuf {
+        let explicit = match base {
+            Laid::DmaBuf {
+                memory_type,
+                explicit: false,
+            } => Some(Laid::DmaBuf {
                 memory_type,
                 explicit: true,
-            };
+            }),
+            Laid::HostMemory {
+                memory_type,
+                explicit: false,
+            } => explicit_host_usage_allowed(plan.linear_usage()).then_some(Laid::HostMemory {
+                memory_type,
+                explicit: true,
+            }),
+            _ => None,
+        };
+        if let Some(explicit) = explicit {
             let modifiers = core.exports.modifiers;
             if !(extent && features) && modifiers && held(plan, explicit) == (true, true) {
                 return (explicit, true, true);
@@ -3729,7 +3861,7 @@ fn check_over(
     // attachment (`Plan::linear_inputs`); else a pass that attaches it takes the no inputs form.
     let renders = plan.aspects == vk::ImageAspectFlags::COLOR
         && plan.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT);
-    if !spilled && extent && features && !core.feedback_loop && renders && attached {
+    if !spilled && extent && features && core.render_pass_inputs && renders && attached {
         plan.linear_inputs = true;
         plan.linear_inputs = fits(laid_extent(core, shape, plan, laid));
     }
@@ -3947,7 +4079,7 @@ fn tiling_features(
 ) -> (vk::FormatFeatureFlags2, vk::FormatFeatureFlags2) {
     let (linear, optimal) = core.format_features(format);
     match laid {
-        Laid::DmaBuf { explicit: true, .. } => (
+        Laid::DmaBuf { explicit: true, .. } | Laid::HostMemory { explicit: true, .. } => (
             crate::surface::mod_linear_features(core, format).unwrap_or_default(),
             optimal,
         ),
@@ -3962,8 +4094,15 @@ fn tiling_features(
 /// is always bound in an import of its own, dedicated to it, so an answer of dedicated only is no
 /// bar.
 fn laid_extent(core: &Core, shape: &Shape, plan: &Plan, laid: Laid) -> Option<vk::Extent3D> {
-    let Laid::DmaBuf { explicit: true, .. } = laid else {
-        return linear_extent(core, shape, plan, laid.handle());
+    let (handle, dedicated_ok) = match laid {
+        Laid::DmaBuf { explicit: true, .. } => {
+            (vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT, true)
+        }
+        Laid::HostMemory { explicit: true, .. } => (
+            vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT,
+            false,
+        ),
+        _ => return linear_extent(core, shape, plan, laid.handle()),
     };
     // The device tests' stand-ins, as for the linear image ([`linear_extent`]).
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -3975,7 +4114,6 @@ fn laid_extent(core: &Core, shape: &Shape, plan: &Plan, laid: Laid) -> Option<vk
     {
         return None;
     }
-    let handle = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
     let mut list = plan.format_list();
     let mut modifier = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
         .drm_format_modifier(0)
@@ -3994,7 +4132,7 @@ fn laid_extent(core: &Core, shape: &Shape, plan: &Plan, laid: Laid) -> Option<vk
     let mut answer = vk::ExternalImageFormatProperties::default();
     let max = {
         let mut properties = vk::ImageFormatProperties2::default().push_next(&mut answer);
-        // SAFETY: the physical device is the instance's, which is Vulkan 1.3; the dma-buf's
+        // SAFETY: the physical device is the instance's, which is Vulkan 1.3; the import's
         // extensions are enabled (the import was made) and so is the modifier extension.
         unsafe {
             (core.instance.vk()).get_physical_device_image_format_properties2(
@@ -4007,8 +4145,9 @@ fn laid_extent(core: &Core, shape: &Shape, plan: &Plan, laid: Laid) -> Option<vk
         properties.image_format_properties.max_extent
     };
     let memory = answer.external_memory_properties;
-    let binds = (memory.external_memory_features)
-        .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
+    let features = memory.external_memory_features;
+    let binds = features.contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
+        && (dedicated_ok || !features.contains(vk::ExternalMemoryFeatureFlags::DEDICATED_ONLY))
         && memory.compatible_handle_types.contains(handle);
     binds.then_some(max)
 }
@@ -4029,8 +4168,20 @@ enum Laid {
     DmaBuf { memory_type: u32, explicit: bool },
     /// Host memory's import (`Device::import_host_memory`), in its memory type: the image is made
     /// for host memory's handle, undefined, and its move home comes between a save of the bytes
-    /// under it and their write-back ([`Image::homing`]).
-    HostMemory { memory_type: u32 },
+    /// under it and their write-back ([`Image::homing`]). `explicit`: an explicit
+    /// `DRM_FORMAT_MOD_LINEAR` image bound directly in the host memory import at the texture's
+    /// place for non-attachment, non-storage usages where the device makes no `LINEAR` image for
+    /// host memory's handle ([`check_over`]); else a `LINEAR` image bound in the import.
+    HostMemory { memory_type: u32, explicit: bool },
+}
+
+/// Whether a host-memory texture's `linear_usage` is eligible for the explicit
+/// `DRM_FORMAT_MOD_LINEAR` in-place fallback ([`check_over`]). Render-target and storage usages
+/// are excluded so drivers that advertise `COLOR_ATTACHMENT` or `STORAGE` on
+/// `DRM_FORMAT_MOD_LINEAR` keep rendered and shader-written surfaces in optimal device-local
+/// memory rather than uncompressed linear host-memory imports.
+fn explicit_host_usage_allowed(usage: vk::ImageUsageFlags) -> bool {
+    !usage.intersects(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::STORAGE)
 }
 
 impl Laid {
@@ -4300,13 +4451,11 @@ fn usage_taken(d: &TextureDescriptor) -> TextureUsage {
     }
 }
 
-/// The checks a texture's own descriptor takes, Metal's: [`checked`]'s, and a swizzle only of
-/// read usage. With the shape and the usage taken.
+/// The checks a texture's own descriptor takes: [`checked`]'s, and no shader-write usage with a
+/// swizzle (render targets store unswizzled through identity attachment views).
 fn own_checks(d: &TextureDescriptor) -> Result<(Shape, TextureUsage), Error> {
     let (shape, usage) = checked(d)?;
-    if d.swizzle != TextureSwizzleChannels::DEFAULT
-        && usage.intersects(TextureUsage::SHADER_WRITE | TextureUsage::RENDER_TARGET)
-    {
+    if d.swizzle != TextureSwizzleChannels::DEFAULT && usage.contains(TextureUsage::SHADER_WRITE) {
         return Err(Error::Refused(Refusal::TextureSwizzleWithWrites));
     }
     Ok((shape, usage))
@@ -4508,6 +4657,10 @@ fn planned(
             cause,
         })
     };
+    // FormKey omits levels. Check even on a cache hit. Views call form directly.
+    if d.mipmap_level_count != 1 && padded_plane(pf).is_some() {
+        return Err(gap(TextureFormatCause::Conversion));
+    }
     // The parts the device profile alone decides, from the descriptor's format, type, swizzle and
     // sample count and the usage: kept by those (`crate::facts::FormKey`).
     let key = crate::facts::FormKey {
@@ -4636,10 +4789,13 @@ fn planned(
     // pass object whose one subpass takes each as its input attachment too (`crate::render_pass`,
     // the own inputs form): a colour render target's image takes the input attachment usage where
     // its query makes the image with it, at home in the general layout, the one such a pass
-    // renders it in, in place of the attachment layout. Else a pass that attaches it takes the no
-    // inputs form.
+    // renders it in, in place of the attachment layout, and of the shader-read-only one too, which
+    // each pass would move it out of and back: a pass that moves none needs no barrier the vertex
+    // stages after it wait for (`crate::unseen`), and an image of that home has no storage usage,
+    // which is what a device compresses none of, not the layout. Else a pass that attaches it
+    // takes the no inputs form.
     let input = vk::ImageUsageFlags::INPUT_ATTACHMENT;
-    let inputs = !core.feedback_loop
+    let inputs = core.render_pass_inputs
         && properties.is_some()
         && plan.aspects == vk::ImageAspectFlags::COLOR
         && image_usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
@@ -4647,9 +4803,7 @@ fn planned(
         && takes(&ask(&with(image_usage | input)));
     if inputs {
         image_usage |= input;
-        if plan.home == vk::ImageLayout::ATTACHMENT_OPTIMAL {
-            plan.home = vk::ImageLayout::GENERAL;
-        }
+        plan.home = vk::ImageLayout::GENERAL;
     }
     // Under unified image layouts every image is at home in the general layout (`Core::home`).
     plan.home = core.home(plan.home);
@@ -4665,22 +4819,30 @@ fn planned(
     plan.attachment_reads = attachment_reads;
     plan.cube = cube;
     plan.resolves = resolves;
+    let plane_fits = |second: Plan| {
+        let query = crate::facts::ImageQuery {
+            format: second.format,
+            ty: shape.image_type,
+            tiling: vk::ImageTiling::OPTIMAL,
+            usage: second.usage,
+            flags: second.flags(shape),
+            view_formats: Vec::new(),
+        };
+        fits(&ask(&query))
+    };
     // The second plane of a render target whose own image reads attachments through the loop is
     // at home in the feedback layout, where the device's image format query makes it so at the
     // texture's extent (`Plan::plane_loop`).
     if attachment_reads && looped {
         plan.plane_loop = true;
-        if let Some(second) = plan.second_of(d) {
-            let query = crate::facts::ImageQuery {
-                format: second.format,
-                ty: shape.image_type,
-                tiling: vk::ImageTiling::OPTIMAL,
-                usage: second.usage,
-                flags: second.flags(shape),
-                view_formats: Vec::new(),
-            };
-            plan.plane_loop = fits(&ask(&query));
-        }
+        plan.plane_loop = plan.second_of(d).is_none_or(plane_fits);
+    }
+    // Without the loop, the second plane of a colour render target takes the input attachment
+    // usage where the device's image format query makes it so at the texture's extent
+    // (`Plan::plane_inputs`), so an own-inputs render pass can read it in place via `subpassLoad`.
+    if core.render_pass_inputs && plan.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT) {
+        plan.plane_inputs = true;
+        plan.plane_inputs = plan.second_of(d).is_some_and(plane_fits);
     }
     if !plan.read && !attachment_reads {
         plan.sampled = None;
@@ -4834,6 +4996,12 @@ pub(crate) enum AliasForm {
     Codes(ExtendedRange),
 }
 
+/// A photo plane holds the ten significant bits at the top of each 16-bit word.
+/// Both sampled and storage slots need the translator's raw-code variant.
+fn padded_plane(pf: PixelFormat) -> Option<ExtendedRange> {
+    ExtendedRange::of(pf).filter(|form| form.linear_padded_plane())
+}
+
 /// The storage alias of a texture of `pf` whose image is of `image` ([`StorageAlias`]): for
 /// `BGR10_XR` and `BGRA10_XR`, held as the UNORM codes of their bits, their raw texels through
 /// `R32_UINT` and `R16G16B16A16_UINT` (`ExtendedRange::of_codes`), where the device stores that
@@ -4850,7 +5018,7 @@ fn storage_alias(
     pf: PixelFormat,
     image: vk::Format,
 ) -> Option<StorageAlias> {
-    if let Some(codes) = ExtendedRange::of_codes(pf) {
+    if let Some(codes) = ExtendedRange::of_codes(pf).or_else(|| padded_plane(pf)) {
         let raw = codes.raw_format();
         return profile
             .supports_format(raw, FormatUsage::StorageImage)
@@ -4952,7 +5120,16 @@ fn form(
     }
     let mapping = (formats::vk_format(pf, &usages, profile))
         .map_err(|_| gap(TextureFormatCause::FormatQuery))?;
-    if !viewed(mapping.emulation) {
+    if mapping.emulation == FormatEmulation::ExtendedRange && padded_plane(pf).is_some() {
+        // A photo plane is a single-level 2D image. No fractional mip clamp
+        // is needed from a runtime sampler, whose word holds whole levels.
+        if d.texture_type != TextureType::Type2D || d.mipmap_level_count != 1 {
+            return Err(gap(TextureFormatCause::Conversion));
+        }
+        if d.swizzle != TextureSwizzleChannels::DEFAULT {
+            return Err(gap(TextureFormatCause::Swizzle));
+        }
+    } else if !viewed(mapping.emulation) {
         return Err(gap(TextureFormatCause::Conversion));
     }
     let direct = mapping.emulation == FormatEmulation::Direct
@@ -5037,13 +5214,14 @@ fn form(
         vk::ImageAspectFlags::COLOR
     };
     let unit = copy_unit(pf, format, metal_aspects, block.size, d.sample_count);
+    let natural: vk::ComponentMapping = mapping.components.into();
+    let swizzled = !formats::swizzle_reads_unchanged(pf, d.swizzle);
     // A colour render target has a sampled view where shaders read it or a draw may read it as an
     // attachment of its own pass; `plan` gives an image the sampled usage for the second.
     let color_target = image_usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT);
     let sampled = match read || color_target {
         true => Some((
-            components(mapping.components.into(), d.swizzle)
-                .ok_or_else(|| gap(TextureFormatCause::Swizzle))?,
+            components(natural, d.swizzle).ok_or_else(|| gap(TextureFormatCause::Swizzle))?,
             view_aspect,
         )),
         false => None,
@@ -5053,6 +5231,8 @@ fn form(
         usage: image_usage,
         samples,
         sampled,
+        natural,
+        swizzled,
         read,
         storage,
         alias: None,
@@ -5074,6 +5254,7 @@ fn form(
         linear_loop: false,
         linear_inputs: false,
         plane_loop: false,
+        plane_inputs: false,
     })
 }
 
@@ -5150,6 +5331,38 @@ fn storage_view_type(view_type: vk::ImageViewType) -> vk::ImageViewType {
     }
 }
 
+fn same_components(a: vk::ComponentMapping, b: vk::ComponentMapping) -> bool {
+    use vk::ComponentSwizzle as C;
+    let n = |c, own| if c == C::IDENTITY { own } else { c };
+    n(a.r, C::R) == n(b.r, C::R)
+        && n(a.g, C::G) == n(b.g, C::G)
+        && n(a.b, C::B) == n(b.b, C::B)
+        && n(a.a, C::A) == n(b.a, C::A)
+}
+
+/// `VkImageViewUsageCreateInfo` override for a sampled view: intersects `own` with `made_usage`
+/// and narrows non-identity `components` over attachment/storage usage to `SAMPLED` + feedback.
+fn sampled_view_usage(
+    made_usage: vk::ImageUsageFlags,
+    own: Option<vk::ImageUsageFlags>,
+    components: vk::ComponentMapping,
+) -> Option<vk::ImageUsageFlags> {
+    use vk::ImageUsageFlags as U;
+    if !made_usage.contains(U::SAMPLED) {
+        return None;
+    }
+    let bad = U::COLOR_ATTACHMENT | U::DEPTH_STENCIL_ATTACHMENT | U::TRANSIENT_ATTACHMENT;
+    let bad = bad | U::INPUT_ATTACHMENT | U::STORAGE;
+    let own = own.map(|own| own & made_usage);
+    let eff = own.unwrap_or(made_usage);
+    let samp = eff & (U::SAMPLED | U::ATTACHMENT_FEEDBACK_LOOP_EXT);
+    if !same_components(components, Default::default()) && eff.intersects(bad) {
+        samp.contains(U::SAMPLED).then_some(samp)
+    } else {
+        own.filter(|own| own.contains(U::SAMPLED))
+    }
+}
+
 /// An image view of `range` of `image`, of `view_type` and `format`, with `components`, and with
 /// `usage` where its format is another than the image's (`VkImageViewUsageCreateInfo`: the image's
 /// usage that the format's features hold), else the image's. Timed in
@@ -5208,12 +5421,12 @@ fn whole(aspects: vk::ImageAspectFlags) -> vk::ImageSubresourceRange {
     }
 }
 
-/// The image, its memory and the memory's bytes, and its views (the sampled view and the storage
-/// view).
+/// The image, its memory, bytes, `made_usage`, and views (sampled and storage).
 type Objects = (
     vk::Image,
     Backing,
     u64,
+    vk::ImageUsageFlags,
     Option<vk::ImageView>,
     Option<vk::ImageView>,
 );
@@ -5322,7 +5535,7 @@ fn second_plane(
     size_within(shape.extent, shape.layers, &properties)?;
     // SAFETY: the device is live, and its image format query makes the plan's image over the
     // shape.
-    let (image, backing, bytes, sampled, _) =
+    let (image, backing, bytes, made_usage, sampled, _) =
         unsafe { make(core, d, shape, plan, bind) }.map_err(|unmade| unmade.error(d))?;
     core.counters.rise(Gauge::Textures);
     let plane = Arc::new(Image {
@@ -5341,7 +5554,7 @@ fn second_plane(
         format,
         usage: plan.usage,
         view_formats: Vec::new(),
-        made_usage: plan.image_usage(),
+        made_usage,
         cube: false,
         stand_ins: None,
         first: vk::ImageLayout::UNDEFINED,
@@ -5429,6 +5642,7 @@ unsafe fn unfit(
         at,
         bytes_per_row,
         reach,
+        restore_limit,
         ..
     } = bind
     else {
@@ -5445,7 +5659,8 @@ unsafe fn unfit(
         && requirements.memory_type_bits & (1 << memory_type) != 0
         && at
             .checked_add(requirements.size)
-            .is_some_and(|end| end <= block_len);
+            .is_some_and(|end| end <= block_len)
+        && restore_limit.is_none_or(|limit| requirements.size <= limit);
     if layout.offset != 0 || layout.row_pitch != bytes_per_row {
         Some(OverCause::Pitch)
     } else if !in_reach(layout.size, reach) {
@@ -5474,14 +5689,49 @@ unsafe fn in_place_fit(
     bind: Bind,
 ) -> Result<(), Unmade> {
     let Bind::InPlace {
-        handle, dma_buf, ..
+        handle, explicit, ..
     } = bind
     else {
         return Ok(());
     };
-    if let Some(fd) = dma_buf {
-        // SAFETY: the caller's contract.
-        return unsafe { explicit_fit(core, d, shape, plan, bind, fd) };
+    match explicit {
+        Explicit::DmaBuf(fd) => {
+            // SAFETY: the caller's contract.
+            return unsafe { explicit_fit(core, d, shape, plan, bind, fd) };
+        }
+        Explicit::InBlock => {
+            let device = &core.device;
+            let mut list = plan.format_list();
+            let mut external = vk::ExternalMemoryImageCreateInfo::default();
+            let planes = explicit_planes(bind);
+            let mut explicit_ci = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default();
+            let handle = handle.unwrap_or(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
+            let info = explicit_info(
+                image_info(d, shape, plan, &mut list),
+                plan,
+                handle,
+                &planes,
+                &mut external,
+                &mut explicit_ci,
+            );
+            // SAFETY: the caller's contract: the device's queries offer the modifier's image.
+            let (image, laid) = unsafe { explicit_image(core, &info, bind, plan.unit) }?;
+            let mut dedicated = vk::MemoryDedicatedRequirements::default();
+            let mut needs = vk::MemoryRequirements2::default().push_next(&mut dedicated);
+            let of = vk::ImageMemoryRequirementsInfo2::default().image(image);
+            // SAFETY: the image is the device's.
+            unsafe { device.get_image_memory_requirements2(&of, &mut needs) };
+            let requirements = needs.memory_requirements;
+            let own = dedicated.requires_dedicated_allocation != vk::FALSE;
+            let cause = unfit_explicit_in_block(&laid, &requirements, own, bind);
+            // SAFETY: nothing else holds the image, which is bound to nothing.
+            unsafe { device.destroy_image(image, None) };
+            return match cause {
+                Some(cause) => Err(Unmade::Unfit(cause)),
+                None => Ok(()),
+            };
+        }
+        Explicit::None => {}
     }
     let device = &core.device;
     let mut list = plan.format_list();
@@ -5513,12 +5763,53 @@ unsafe fn in_place_fit(
     }
 }
 
+/// Why an explicit `DRM_FORMAT_MOD_LINEAR` image bound directly in the import's existing memory
+/// (`Explicit::InBlock`, at `base + at` with plane offset 0) does not fit: a render target's
+/// subresource past its reach, its place off its memory alignment, or its memory requirements
+/// (dedicated allocation required, unsupported memory type, size past the block, or size past the
+/// logical buffer's remaining bytes for a host-memory restore).
+fn unfit_explicit_in_block(
+    laid: &vk::SubresourceLayout,
+    requirements: &vk::MemoryRequirements,
+    own: bool,
+    bind: Bind,
+) -> Option<OverCause> {
+    let Bind::InPlace {
+        base,
+        memory_type,
+        block_len,
+        at,
+        restore_limit,
+        ..
+    } = bind
+    else {
+        return None;
+    };
+    let memory_fits = !own
+        && requirements.memory_type_bits & (1 << memory_type) != 0
+        && at
+            .checked_add(requirements.size)
+            .is_some_and(|end| end <= block_len)
+        && restore_limit.is_none_or(|limit| requirements.size <= limit);
+    if explicit_past_reach(laid, bind) {
+        Some(OverCause::RenderReach)
+    } else if !(base + at).is_multiple_of(requirements.alignment) {
+        Some(OverCause::Alignment)
+    } else if !memory_fits {
+        Some(OverCause::ImageMemory)
+    } else {
+        None
+    }
+}
+
 /// The one plane of the explicit `DRM_FORMAT_MOD_LINEAR` image of `bind`, where it is one
-/// ([`Bind::InPlace`] with its `dma_buf`): at the texture's place in the dma-buf, `base + at`,
-/// its rows `bytes_per_row` apart; the driver reads no size (`VUID-VkImageDrmFormatModifierExplicitCreateInfoEXT-size-02267`).
+/// ([`Bind::InPlace`] with [`Explicit::DmaBuf`] or [`Explicit::InBlock`]): at `base + at` for a
+/// dedicated dma-buf re-import bound at 0, or at `0` for an in-block image bound at `base + at`,
+/// its rows `bytes_per_row` apart; the driver reads no size
+/// (`VUID-VkImageDrmFormatModifierExplicitCreateInfoEXT-size-02267`).
 fn explicit_planes(bind: Bind) -> Option<[vk::SubresourceLayout; 1]> {
     let Bind::InPlace {
-        dma_buf: Some(_),
+        explicit,
         base,
         at,
         bytes_per_row,
@@ -5527,8 +5818,13 @@ fn explicit_planes(bind: Bind) -> Option<[vk::SubresourceLayout; 1]> {
     else {
         return None;
     };
+    let offset = match explicit {
+        Explicit::DmaBuf(_) => base + at,
+        Explicit::InBlock => 0,
+        Explicit::None => return None,
+    };
     Some([vk::SubresourceLayout {
-        offset: base + at,
+        offset,
         size: 0,
         row_pitch: bytes_per_row,
         array_pitch: 0,
@@ -5536,18 +5832,19 @@ fn explicit_planes(bind: Bind) -> Option<[vk::SubresourceLayout; 1]> {
     }])
 }
 
-/// The explicit `DRM_FORMAT_MOD_LINEAR` image of a texture over a dma-buf in place, from `info`:
+/// The explicit `DRM_FORMAT_MOD_LINEAR` image of a texture over an import in place, from `info`:
 /// of that tiling and modifier, its one plane `planes`'s ([`explicit_planes`]), of the plan's
-/// linear usage, made for the dma-buf's handle through `external`, so undefined
+/// linear usage, made for `handle` through `external`, so undefined
 /// (`VUID-VkImageCreateInfo-pNext-01443`).
 fn explicit_info<'a>(
     info: vk::ImageCreateInfo<'a>,
     plan: &Plan,
+    handle: vk::ExternalMemoryHandleTypeFlags,
     planes: &'a Option<[vk::SubresourceLayout; 1]>,
     external: &'a mut vk::ExternalMemoryImageCreateInfo<'a>,
     explicit: &'a mut vk::ImageDrmFormatModifierExplicitCreateInfoEXT<'a>,
 ) -> vk::ImageCreateInfo<'a> {
-    external.handle_types = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
+    external.handle_types = handle;
     *explicit = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
         .drm_format_modifier(0)
         .plane_layouts(planes.as_ref().map_or(&[], |planes| &planes[..]));
@@ -5628,6 +5925,7 @@ unsafe fn explicit_image(
     let unfit = |cause| Err(Unmade::Unfit(OverCause::PlaneLayout(cause)));
     let asked = explicit_planes(bind);
     if let Bind::InPlace {
+        explicit: Explicit::DmaBuf(_),
         base,
         at,
         bytes_per_row,
@@ -5768,6 +6066,7 @@ unsafe fn explicit_fit(
     let info = explicit_info(
         image_info(d, shape, plan, &mut list),
         plan,
+        vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
         &planes,
         &mut external,
         &mut explicit,
@@ -6005,16 +6304,22 @@ fn over_bind(
         (block, None) => (&block.memory, block.memory.class, buffer.offset()),
     };
     let (memory_type, handle, acquired) = match laid {
-        Some(laid @ (Laid::DmaBuf { memory_type, .. } | Laid::HostMemory { memory_type })) => {
+        Some(laid @ (Laid::DmaBuf { memory_type, .. } | Laid::HostMemory { memory_type, .. })) => {
             (memory_type, laid.handle(), Some(memory.range(at + offset)))
         }
         _ => (core.memory_type(class), None, None),
     };
     let rows = u64::from(d.height) * bytes_per_row;
-    let reach = render_reach(rows, buffer.length() - offset);
-    let dma_buf = match laid {
-        Some(Laid::DmaBuf { explicit: true, .. }) => dma_buf_fd(buffer),
-        _ => None,
+    let buffer_tail = buffer.length() - offset;
+    let reach = render_reach(rows, buffer_tail);
+    let restore_limit = matches!(laid, Some(Laid::HostMemory { .. })).then_some(buffer_tail);
+    let (explicit, span) = match laid {
+        Some(Laid::DmaBuf { explicit: true, .. }) => match dma_buf_fd(buffer) {
+            Some(fd) => (Explicit::DmaBuf(fd), Some(reach)),
+            None => (Explicit::None, None),
+        },
+        Some(Laid::HostMemory { explicit: true, .. }) => (Explicit::InBlock, None),
+        _ => (Explicit::None, None),
     };
     OverBind {
         bind: Bind::InPlace {
@@ -6026,11 +6331,12 @@ fn over_bind(
             at: at + offset,
             bytes_per_row,
             reach: (usage.contains(TextureUsage::RENDER_TARGET)).then_some(reach),
-            dma_buf,
+            restore_limit,
+            explicit,
         },
         acquired,
         resolve_reach: plan.linear_resolves.then_some(reach),
-        span: dma_buf.map(|_| reach),
+        span,
     }
 }
 
@@ -6070,6 +6376,19 @@ enum Unplaced {
     Tiled,
 }
 
+/// How an in-place image over a buffer lays out its texels ([`Bind::InPlace`]).
+#[derive(Clone, Copy)]
+enum Explicit {
+    /// A regular `VK_IMAGE_TILING_LINEAR` image bound in `memory` at `base + at`.
+    None,
+    /// An explicit `DRM_FORMAT_MOD_LINEAR` image whose one plane starts at offset `0`, bound
+    /// directly in `memory` at `base + at`.
+    InBlock,
+    /// An explicit `DRM_FORMAT_MOD_LINEAR` image whose one plane starts at `base + at`, bound at
+    /// offset `0` in a dedicated re-import of dma-buf `fd` ([`explicit_import`]).
+    DmaBuf(i32),
+}
+
 /// Where [`make`] binds the image.
 #[derive(Clone, Copy)]
 enum Bind {
@@ -6079,10 +6398,8 @@ enum Bind {
     /// memory is an import's), at `at` in a block at `base` in the allocation `memory`, of type
     /// `memory_type` and of `block_len` bytes, where the device lays its rows `bytes_per_row`
     /// apart from there; of a render target, where its subresource ends within `reach` bytes of
-    /// there ([`in_reach`]). Over a dma-buf's one import, where `dma_buf` names the fd its block
-    /// holds of the dma-buf (`memory::Block::dma_buf`), an explicit `DRM_FORMAT_MOD_LINEAR` image
-    /// instead, its one plane at `base + at` at `bytes_per_row`, bound at the start of an import
-    /// of its own of the dma-buf's `block_len` bytes ([`explicit_import`]).
+    /// there ([`in_reach`]). Under [`Explicit::DmaBuf`] or [`Explicit::InBlock`], an explicit
+    /// `DRM_FORMAT_MOD_LINEAR` image instead.
     InPlace {
         memory: vk::DeviceMemory,
         base: u64,
@@ -6092,7 +6409,8 @@ enum Bind {
         at: u64,
         bytes_per_row: u64,
         reach: Option<u64>,
-        dma_buf: Option<i32>,
+        restore_limit: Option<u64>,
+        explicit: Explicit,
     },
     /// `offset` in `heap`, whose block of `block_len` bytes and of the memory class `class` lies
     /// at `base` in the allocation `memory`.
@@ -6245,14 +6563,46 @@ impl Made {
     ) -> Result<Objects, Unmade> {
         let device = &core.device;
         let mut list = plan.format_list();
-        let info = image_info(d, shape, plan, &mut list);
+        let mut info = image_info(d, shape, plan, &mut list);
+        if core.avoid_optimal_color_afbc
+            && info.tiling == vk::ImageTiling::OPTIMAL
+            && info.image_type == vk::ImageType::TYPE_2D
+            && info.samples == vk::SampleCountFlags::TYPE_1
+            && plan.aspects == vk::ImageAspectFlags::COLOR
+            && core
+                .format_features(info.format)
+                .1
+                .contains(vk::FormatFeatureFlags2::STORAGE_IMAGE)
+        {
+            // Only add STORAGE when the image's own format supports STORAGE_IMAGE in optimal
+            // tiling; views of other formats already pass VkImageViewUsageCreateInfo from
+            // plan.usage (without this extra STORAGE bit), preserving VUID-VkImageViewCreateInfo-usage-02274.
+            let try_flags = info.flags
+                | vk::ImageCreateFlags::EXTENDED_USAGE
+                | vk::ImageCreateFlags::MUTABLE_FORMAT;
+            let try_usage = info.usage | vk::ImageUsageFlags::STORAGE;
+            let probe = crate::facts::ImageQuery {
+                format: info.format,
+                ty: info.image_type,
+                tiling: info.tiling,
+                usage: try_usage,
+                flags: try_flags,
+                view_formats: plan.view_formats.clone(),
+            };
+            if core.image_format_properties(&probe).is_some() {
+                info.flags = try_flags;
+                info.usage = try_usage;
+            }
+        }
         let mut external = vk::ExternalMemoryImageCreateInfo::default();
         let planes = explicit_planes(bind);
         let mut explicit = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default();
         let info = match bind {
             Bind::InPlace {
-                dma_buf: Some(_), ..
-            } => explicit_info(info, plan, &planes, &mut external, &mut explicit),
+                explicit: Explicit::DmaBuf(_) | Explicit::InBlock,
+                handle: Some(handle),
+                ..
+            } => explicit_info(info, plan, handle, &planes, &mut external, &mut explicit),
             Bind::InPlace { handle, .. } => linear_info(info, plan, handle, &mut external),
             Bind::Pooled | Bind::Heap { .. } => info,
         };
@@ -6292,7 +6642,7 @@ impl Made {
             false => None,
         };
         let (backing, memory, offset) = if let Bind::InPlace {
-            dma_buf: Some(fd),
+            explicit: Explicit::DmaBuf(fd),
             block_len,
             memory_type,
             ..
@@ -6306,6 +6656,22 @@ impl Made {
             let memory =
                 unsafe { explicit_import(core, image, fd, block_len, memory_type, &requirements) }?;
             (Backing::OverImport(memory), memory, 0)
+        } else if let Bind::InPlace {
+            explicit: Explicit::InBlock,
+            memory,
+            base,
+            at,
+            ..
+        } = bind
+        {
+            let own = dedicated.requires_dedicated_allocation != vk::FALSE;
+            if let Some(cause) = laid
+                .as_ref()
+                .and_then(|laid| unfit_explicit_in_block(laid, &requirements, own, bind))
+            {
+                return Err(Unmade::Unfit(cause));
+            }
+            (Backing::InBlock, memory, base + at)
         } else if let Bind::InPlace {
             memory, base, at, ..
         } = bind
@@ -6379,7 +6745,7 @@ impl Made {
         // SAFETY: the image is bound, of the plan's format, and has `info`'s usage.
         let usage = info.usage;
         let (sampled, storage) = unsafe { self.views(core, image, shape, plan, usage) }?;
-        Ok((image, backing, requirements.size, sampled, storage))
+        Ok((image, backing, requirements.size, usage, sampled, storage))
     }
 
     /// Makes `image`'s views of `plan`: its sampled view, where it has one and the image's
@@ -6409,9 +6775,12 @@ impl Made {
             Ok::<_, Error>(view)
         };
         let sampled = match plan.sampled {
-            Some((components, aspect)) if usage.contains(vk::ImageUsageFlags::SAMPLED) => Some(
-                view(shape.view_type, (plan.format, own), components, aspect)?,
-            ),
+            Some((c, aspect)) if usage.contains(vk::ImageUsageFlags::SAMPLED) => Some(view(
+                shape.view_type,
+                (plan.format, sampled_view_usage(usage, own, c)),
+                c,
+                aspect,
+            )?),
             _ => None,
         };
         // A texture written through its storage alias has no storage view here: its alias's views
@@ -7030,7 +7399,55 @@ impl TextureInner {
     }
 }
 
+const PADDED_PLANES: [PixelFormat; 2] = [PixelFormat::R10UnormX6, PixelFormat::RG10UnormX12];
+
+/// A heap declaration can precede texture creation. Check its live planes at each
+/// draw or dispatch that can read float image handles without a specialized slot.
+#[derive(Default)]
+pub(crate) struct DeclaredHeaps(Vec<Arc<Block>>);
+
+impl DeclaredHeaps {
+    pub(crate) fn contains(&self, id: BlockId) -> bool {
+        self.0.iter().any(|block| block.memory.id == id)
+    }
+
+    pub(crate) fn insert(&mut self, block: Arc<Block>) -> bool {
+        if self.contains(block.memory.id) {
+            return false;
+        }
+        self.0.push(block);
+        true
+    }
+
+    pub(crate) fn check_float_handles(&self) -> Result<(), Error> {
+        for block in &self.0 {
+            for (pixel_format, count) in PADDED_PLANES.into_iter().zip(&block.padded_planes) {
+                if count.load(Ordering::Relaxed) != 0 {
+                    return Err(Error::Unsupported(Gap::TextureFormat {
+                        pixel_format,
+                        cause: TextureFormatCause::Conversion,
+                    }));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl TextureInner {
+    fn heap_plane_count(&self) -> Option<&AtomicUsize> {
+        if self.index.is_none() || self.emulation != FormatEmulation::ExtendedRange {
+            return None;
+        }
+        let Under::Heap { block, .. } = self.image_of()?._under.as_ref()? else {
+            return None;
+        };
+        let lane = PADDED_PLANES
+            .iter()
+            .position(|&pf| pf == self.descriptor.pixel_format)?;
+        Some(&block.padded_planes[lane])
+    }
+
     /// The block of the heap its image lies in, where it is a heap's texture: the block a
     /// `use_heap` declaration names.
     pub(crate) fn heap_block(&self) -> Option<BlockId> {
@@ -7290,8 +7707,8 @@ impl Texture {
     /// view's descriptor holds `swizzle` as given, which is what Metal's `swizzle` answers of the
     /// view, and its resource ID the `TextureWord` of the combined one; a view made without a
     /// swizzle ([`Texture::new_texture_view`]) holds this texture's, and reads as it does. Metal
-    /// takes the call whatever the texture's usage (its own descriptor refuses a swizzle
-    /// with shader-write or render-target usage), and so does this.
+    /// takes the call whatever the texture's usage (a texture's own descriptor refuses a swizzle
+    /// with shader-write usage), and so does this.
     ///
     /// Apple defines the swizzle for sampling and reading. The view's sampled element (`sample`,
     /// and `read` of an `access::read` texture) takes the combined swizzle. Its storage element
@@ -7636,14 +8053,18 @@ impl Texture {
             base_array_layer: base[1],
             layer_count: shape.layers,
         };
-        let image = inner.imaged().image;
+        let (made_usage, image) = (image.made_usage, image.image);
         let make = |(components, aspect, role): (_, _, vk::ImageUsageFlags)| {
             let stored = role == vk::ImageUsageFlags::STORAGE;
             let view_type = match stored {
                 true => storage_view_type(shape.view_type),
                 false => shape.view_type,
             };
-            let (format, usage) = (plan.format, views_usage.map(|usage| usage & role));
+            let own = views_usage.map(|usage| usage & role);
+            let (format, usage) = match stored {
+                true => (plan.format, own),
+                false => (plan.format, sampled_view_usage(made_usage, own, components)),
+            };
             // SAFETY: the image is bound, lists the view's format, has the view's usage, and holds
             // the range: the texture's levels and layers hold the view's.
             unsafe {
@@ -7660,7 +8081,9 @@ impl Texture {
         };
         let sampled_role =
             vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::ATTACHMENT_FEEDBACK_LOOP_EXT;
-        let sampled = (plan.sampled).map(|(components, aspect)| (components, aspect, sampled_role));
+        let sampled = (plan.sampled)
+            .filter(|_| made_usage.contains(vk::ImageUsageFlags::SAMPLED))
+            .map(|(components, aspect)| (components, aspect, sampled_role));
         let storage = plan.storage.then_some((
             vk::ComponentMapping::default(),
             vk::ImageAspectFlags::COLOR,
@@ -7675,6 +8098,7 @@ impl Texture {
             .filter(|_| own_plane && plan.read);
         let plane = planes.zip(plan.second_of(&d).and_then(|second| second.sampled));
         let plane_view = |(plane, (components, aspect)): (&Arc<Image>, _)| {
+            let usage = sampled_view_usage(plane.made_usage, None, components);
             // SAFETY: the plane is bound, of its format, with the sampled usage where shaders read
             // the texture, and holds the texture's levels and layers, the view's among them.
             let view = unsafe {
@@ -7685,7 +8109,7 @@ impl Texture {
                     plane.format,
                     components,
                     range(aspect),
-                    None,
+                    usage,
                 )
             };
             view.map(|view| (view, plane.home))
@@ -7787,6 +8211,9 @@ impl Texture {
             planes: None,
             rows: None,
         };
+        if let Some(count) = view.heap_plane_count() {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
         Ok(Texture {
             inner: Arc::new(view),
             device: self.device.clone(),
@@ -8040,6 +8467,14 @@ impl Texture {
             let texel = u64::from(copy.unit.bytes);
             let start = place.offset + y * place.bytes_per_row + x * texel;
             let span = (height - 1) * place.bytes_per_row + width * texel;
+            let (block, _) = named.buffer.held();
+            if block.copies_on_events() {
+                let at = named.buffer.span().start + start;
+                inner
+                    .core
+                    .work
+                    .private_changed(block.memory.id, (at, at + span));
+            }
             return named.buffer.did_modify_range(start, span);
         }
         let core = &inner.core;
@@ -8374,6 +8809,14 @@ pub(crate) trait TextureObject {
             .is_some_and(|image| image.usage.contains(vk::ImageUsageFlags::INPUT_ATTACHMENT))
     }
 
+    /// Whether a pass renders it where it is at home, and so moves it nowhere: a shader-read
+    /// texture's image is at home in a layout no pass renders it in but where a pass takes it as
+    /// its own input ([`takes_input`](Self::takes_input)).
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    fn renders_at_home(&self) -> bool {
+        self.object().imaged().home != vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+    }
+
     /// Its element of set 1's sampled-image array: its index, where it holds one, still owns it
     /// and its image has a sampled view. The runtime's own kernel reads a multisample texture's
     /// samples through it (`crate::blit`'s sample copies), its image at home.
@@ -8437,6 +8880,22 @@ pub(crate) trait TextureObject {
         }
     }
 
+    fn fetched_element(&self) -> u32 {
+        match self.object().shadow.as_ref().and_then(|s| s.fetch.as_ref()) {
+            Some(f) => f.element.load(std::sync::atomic::Ordering::Acquire),
+            None => self.second_resource_id().index,
+        }
+    }
+
+    fn ensure_fetched_element(&self) -> Result<Option<u32>, Error> {
+        let obj = self.object();
+        if let Some((at, Some(f))) = obj.shadow.as_ref().map(|s| (s, &s.fetch)) {
+            return f.ensure(at, obj);
+        }
+        let s = self.second_resource_id().index;
+        Ok((s != 0).then_some(s))
+    }
+
     /// Its image's shadow, and its own view of it at its second element, each made where it has
     /// none yet (`crate::shadow`): what a draw reads an attachment through on a device without
     /// the attachment feedback loop. The element is written where the texture still owns its
@@ -8447,12 +8906,13 @@ pub(crate) trait TextureObject {
         let (Some(at), Some(index)) = (&self.object().shadow, self.object().index) else {
             return Ok(None);
         };
-        let Some(shadow) = self.object().imaged().shadow()? else {
+        let Some((shadow, shadow_usage)) = self.object().imaged().shadow()? else {
             return Ok(None);
         };
         let mut view = lock(&at.view);
         if view.is_none() {
             let core = &self.object().core;
+            let own = (self.object().views_usage).map(|_| vk::ImageUsageFlags::SAMPLED);
             // SAFETY: the shadow is bound, of the image's format, levels and layers, which hold
             // the sampled view's range, and of the sampled usage.
             let made = unsafe {
@@ -8463,7 +8923,7 @@ pub(crate) trait TextureObject {
                     self.object().format,
                     at.components,
                     at.range,
-                    (self.object().views_usage).map(|_| vk::ImageUsageFlags::SAMPLED),
+                    sampled_view_usage(shadow_usage, own, at.components),
                 )
             }?;
             *view = Some(made);
@@ -8690,7 +9150,7 @@ pub(crate) trait TextureObject {
             None => {
                 // SAFETY: the device is live, and the texture's plan checked the image's usage
                 // against its image format query for the shape (`Plan::resolves`).
-                let (image, backing, bytes, _, _) =
+                let (image, backing, bytes, ..) =
                     unsafe { make(core, d, shape, plan, Bind::Pooled) }
                         .map_err(|unmade| unmade.error(d))?;
                 core.counters.rise(Gauge::ResolveImages);
@@ -8788,7 +9248,7 @@ pub(crate) trait TextureObject {
             }));
         }
         // SAFETY: the device is live, and the plan was checked against its image format query.
-        let (image, backing, bytes, _, _) = unsafe { make(core, &d, &shape, &plan, Bind::Pooled) }
+        let (image, backing, bytes, ..) = unsafe { make(core, &d, &shape, &plan, Bind::Pooled) }
             .map_err(|unmade| unmade.error(&d))?;
         core.counters.rise(Gauge::PlaneStandIns);
         core.counters.rise_by(Gauge::PlaneStandInBytes, bytes);
@@ -8906,8 +9366,9 @@ pub(crate) trait TextureObject {
                 }))
             }
         };
-        // On a device with the attachment feedback loop no read goes through an input attachment
-        // (a device without it takes the render pass objects' own inputs form), so the view takes
+        // On a device using dynamic rendering (`!render_pass_inputs`) no read goes through an
+        // input attachment (a device with `render_pass_inputs` takes the render pass objects' own
+        // inputs form, even when `feedback_loop` is also enabled as a fallback), so the view takes
         // no input attachment usage, whatever its image's, as a drawable's takes the usage its
         // consumer's swapchain gives it: under `dynamicRenderingLocalRead`, a rendering that does
         // not state its attachments' concurrent accesses takes every attachment whose layout and
@@ -8916,7 +9377,7 @@ pub(crate) trait TextureObject {
         // for which a driver may prepare the image as each rendering begins.
         let input = vk::ImageUsageFlags::INPUT_ATTACHMENT;
         let usage = match usage.unwrap_or(image.made_usage) {
-            viewed if self.object().core.feedback_loop && viewed.contains(input) => {
+            viewed if !self.object().core.render_pass_inputs && viewed.contains(input) => {
                 Some(viewed & !input)
             }
             _ => usage,
@@ -9191,6 +9652,21 @@ pub(crate) trait TextureObject {
         }
     }
 
+    /// Whether its bytes are reached through it and its views alone, by its
+    /// [`hazard_id`](Self::hazard_id) (`crate::unseen`), and whether they lie in a heap, where
+    /// another placement's may meet them (`crate::alias`): `None` for one over a buffer or in a
+    /// surface's memory, which every texture of the surface reaches.
+    fn bytes_alone(&self) -> Option<bool> {
+        if self.object().named.is_some() {
+            return None;
+        }
+        match &self.object().image_of()?._under {
+            None => Some(false),
+            Some(Under::Heap { .. }) => Some(true),
+            Some(Under::Buffer { .. } | Under::Surface { .. }) => None,
+        }
+    }
+
     /// Of a texture in place over a buffer, the memory a command reaches through it, as the
     /// copies over buffers track it (`crate::over`): its buffer's, whole, as for
     /// [`hazard_id`](Self::hazard_id); `None` for any other texture.
@@ -9230,6 +9706,22 @@ pub(crate) trait TextureObject {
     /// alias's views from the run of level elements the slot's push names.
     fn alias(&self) -> Option<StorageAlias> {
         self.object().alias
+    }
+
+    /// A sampled slot of an integer-backed photo plane must decode the codes.
+    /// Precompiled functions and argument-buffer handles cannot select that variant.
+    fn sampled_codes(&self) -> Option<AliasForm> {
+        if self.emulation() != FormatEmulation::ExtendedRange {
+            return None;
+        }
+        padded_plane(self.descriptor().pixel_format).map(AliasForm::Codes)
+    }
+
+    fn conversion_gap(&self) -> Error {
+        Error::Unsupported(Gap::TextureFormat {
+            pixel_format: self.descriptor().pixel_format,
+            cause: TextureFormatCause::Conversion,
+        })
     }
 
     /// Whether it is a view with a storage element through the storage usage its image took for
@@ -9326,6 +9818,14 @@ pub(crate) trait TextureObject {
                 _ => TextureBacking::Texture,
             },
         }
+    }
+
+    /// Whether cross-pass shadow subresource reuse within one command buffer is sound for this
+    /// texture: not aliased with any overlapping heap placement (`Placement::linked`) and not
+    /// backed by a buffer.
+    fn shadow_trackable(&self) -> bool {
+        !self.object().place.as_ref().is_some_and(|p| p.linked())
+            && self.backing() != TextureBacking::Buffer
     }
 
     /// Whether it reads through a swizzle other than each channel's own.
@@ -9484,6 +9984,23 @@ pub(crate) trait TextureObject {
     /// what the flushes and invalidates of Shared memory name (`crate::coherence`).
     fn shared_range(&self, atom: u64) -> Option<crate::coherence::Range> {
         if let Some(named) = &self.object().named {
+            let has_second_plane = self.object().planes.is_some()
+                || self.object().two_plane
+                || self
+                    .object()
+                    .view
+                    .as_ref()
+                    .is_some_and(|view| view.parent.planes.is_some());
+            if !has_second_plane {
+                if let Body::Image(image) = &self.object().body {
+                    let len = match named.form {
+                        Form::InPlace => image.bytes,
+                        Form::Copied(_) | Form::Tiled => u64::from(self.object().descriptor.height)
+                            .saturating_mul(named.place.bytes_per_row),
+                    };
+                    return named.buffer.shared_span(named.place.offset, len, atom);
+                }
+            }
             return named.buffer.shared_range(atom);
         }
         if let Body::Image(image) = &self.object().body {
@@ -9590,7 +10107,7 @@ pub(crate) trait TextureObject {
             shared: named.buffer.is_shared(),
             class: device_copy.is_none().then_some(block.memory.class),
             imported: device_copy.is_none() && block.memory.imported(),
-            on_events: device_copy.is_none() && block.memory.host_unwritten(),
+            on_events: device_copy.is_none() && block.copies_on_events(),
             draw_rows: false,
             kind: OverCopyKind {
                 cause,
@@ -10369,6 +10886,7 @@ impl Buffer {
         let mapped = (plan.second_of(d).and_then(|second| second.sampled)).filter(|_| read);
         let element = match (mapped, image.sampled) {
             (Some((components, aspect)), Some(_)) => {
+                let usage = sampled_view_usage(image.made_usage, None, components);
                 // SAFETY: the alpha plane's image is bound, of its format, of one level and
                 // layer, with the sampled usage.
                 let view = unsafe {
@@ -10379,7 +10897,7 @@ impl Buffer {
                         image.format,
                         components,
                         whole(aspect),
-                        None,
+                        usage,
                     )
                 }?;
                 Some(view)
@@ -11024,7 +11542,7 @@ pub(crate) struct OverCopy {
     /// The bytes shaders reach are in an imported block (`Metrics::over_copies_imported`).
     pub(crate) imported: bool,
     /// The bytes shaders reach are in a block no host write reaches
-    /// (`crate::memory::Memory::host_unwritten`), whose copies in wait for an event that changes
+    /// (`crate::memory::Block::copies_on_events`), whose copies in wait for an event that changes
     /// them (`crate::over::PrivateOvers`).
     pub(crate) on_events: bool,
     /// A copy in a draw at slots the texture's rows would serve takes, or a leading copy where
@@ -11120,7 +11638,7 @@ impl Device {
             format: plan.format,
             usage: plan.linear_usage(),
             looped: plan.reads_attachments() && self.core().feedback_loop,
-            inputs: !self.core().feedback_loop
+            inputs: self.core().render_pass_inputs
                 && plan.aspects == vk::ImageAspectFlags::COLOR
                 && plan.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT),
             view_formats: plan.view_formats.clone(),
@@ -11343,3 +11861,126 @@ mod listed_tests;
 #[cfg(test)]
 #[path = "tests/sampled_view.rs"]
 mod sampled_view_tests;
+
+#[cfg(test)]
+mod explicit_in_block_tests {
+    use super::*;
+
+    fn bind_in_block(
+        at: u64,
+        block_len: u64,
+        reach: Option<u64>,
+        restore_limit: Option<u64>,
+    ) -> Bind {
+        Bind::InPlace {
+            memory: vk::DeviceMemory::null(),
+            base: 0,
+            memory_type: 1,
+            handle: Some(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT),
+            block_len,
+            at,
+            bytes_per_row: 1536,
+            reach,
+            restore_limit,
+            explicit: Explicit::InBlock,
+        }
+    }
+
+    #[test]
+    fn explicit_planes_uses_zero_offset_for_in_block_and_base_plus_at_for_dma_buf() {
+        let in_block = bind_in_block(0x10000, 0x200000, None, None);
+        let [plane] = explicit_planes(in_block).expect("in-block explicit plane");
+        assert_eq!((plane.offset, plane.size, plane.row_pitch), (0, 0, 1536));
+
+        let dma_buf = Bind::InPlace {
+            memory: vk::DeviceMemory::null(),
+            base: 0x4000,
+            memory_type: 1,
+            handle: Some(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT),
+            block_len: 0x200000,
+            at: 0x1000,
+            bytes_per_row: 1536,
+            reach: None,
+            restore_limit: None,
+            explicit: Explicit::DmaBuf(3),
+        };
+        let [plane] = explicit_planes(dma_buf).expect("dma-buf explicit plane");
+        assert_eq!(
+            (plane.offset, plane.size, plane.row_pitch),
+            (0x5000, 0, 1536)
+        );
+    }
+
+    #[test]
+    fn unfit_explicit_in_block_checks_reach_alignment_and_memory() {
+        let laid = vk::SubresourceLayout {
+            offset: 0,
+            size: 294_912,
+            row_pitch: 1536,
+            array_pitch: 0,
+            depth_pitch: 0,
+        };
+        let req = vk::MemoryRequirements {
+            size: 294_912,
+            alignment: 64,
+            memory_type_bits: 0b11,
+        };
+        let ok = bind_in_block(0x10000, 0x200000, Some(294_912), Some(294_912));
+        assert_eq!(unfit_explicit_in_block(&laid, &req, false, ok), None);
+
+        let short_reach = bind_in_block(0x10000, 0x200000, Some(294_911), Some(294_912));
+        assert_eq!(
+            unfit_explicit_in_block(&laid, &req, false, short_reach),
+            Some(OverCause::RenderReach)
+        );
+
+        let misaligned = bind_in_block(0x10020, 0x200000, None, Some(294_912));
+        assert_eq!(
+            unfit_explicit_in_block(&laid, &req, false, misaligned),
+            Some(OverCause::Alignment)
+        );
+
+        assert_eq!(
+            unfit_explicit_in_block(&laid, &req, true, ok),
+            Some(OverCause::ImageMemory)
+        );
+        let wrong_type = vk::MemoryRequirements {
+            memory_type_bits: 0b01,
+            ..req
+        };
+        assert_eq!(
+            unfit_explicit_in_block(&laid, &wrong_type, false, ok),
+            Some(OverCause::ImageMemory)
+        );
+        let past_end = bind_in_block(0x10000, 0x10000 + 294_911, None, None);
+        assert_eq!(
+            unfit_explicit_in_block(&laid, &req, false, past_end),
+            Some(OverCause::ImageMemory)
+        );
+        let past_logical = bind_in_block(0x10000, 0x200000, None, Some(294_911));
+        assert_eq!(
+            unfit_explicit_in_block(&laid, &req, false, past_logical),
+            Some(OverCause::ImageMemory)
+        );
+    }
+
+    #[test]
+    fn explicit_host_usage_excludes_render_targets_and_storage() {
+        let sampled = vk::ImageUsageFlags::SAMPLED
+            | vk::ImageUsageFlags::TRANSFER_SRC
+            | vk::ImageUsageFlags::TRANSFER_DST;
+        assert!(explicit_host_usage_allowed(sampled));
+        assert!(explicit_host_usage_allowed(
+            vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST
+        ));
+        assert!(!explicit_host_usage_allowed(
+            sampled | vk::ImageUsageFlags::COLOR_ATTACHMENT
+        ));
+        assert!(!explicit_host_usage_allowed(
+            sampled | vk::ImageUsageFlags::STORAGE
+        ));
+        assert!(!explicit_host_usage_allowed(
+            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::STORAGE
+        ));
+    }
+}

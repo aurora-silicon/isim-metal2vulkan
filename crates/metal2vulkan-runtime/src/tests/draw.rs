@@ -222,6 +222,65 @@ pub(crate) mod on_device {
             .unwrap_or_else(|error| panic!("{name}: {error}"))
     }
 
+    /// Whether the translator's profile of `device` reports
+    /// `vertexPipelineStoresAndAtomics`, which a vertex function's stores to a buffer or a
+    /// storage texture need, and so do the binds an indirect command buffer's vertex function
+    /// encodes (`crate::floor::VERTEX_STORES`).
+    pub(crate) fn vertex_stores(device: &Device) -> bool {
+        (device.core().translator.profile().enabled().features)
+            .contains(&metal2vulkan::device::VkFeature::VertexPipelineStoresAndAtomics)
+    }
+
+    /// The state of `d` on `device`, its main pipelines finished, or `None` where the device does
+    /// not report `vertexPipelineStoresAndAtomics` and the vertex function therefore cannot store:
+    /// the make is refused, its feature named (`storing`), and the test does the work it can
+    /// without the stores. Where the device reports it, the state is made as [`state`] makes it.
+    pub(crate) fn storing_state(
+        name: &str,
+        device: &Device,
+        d: &RenderPipelineDescriptor,
+    ) -> Option<RenderPipelineState> {
+        let stores = vertex_stores(device);
+        match device.new_render_pipeline_state(d, crate::tests::no_constexpr_samplers) {
+            Ok(state) => {
+                assert!(
+                    stores,
+                    "{name}: a storing state made without vertexPipelineStoresAndAtomics"
+                );
+                (state.finish_pipeline())
+                    .unwrap_or_else(|error| panic!("{name}: finished: {error}"));
+                Some(state)
+            }
+            Err(Error::Translation {
+                error: metal2vulkan::error::Error::Unsupported(u),
+                ..
+            }) if !stores && storing(&u) => {
+                println!("{name}: no vertexPipelineStoresAndAtomics; the storing state is refused");
+                None
+            }
+            Err(error) => panic!("{name}: {error}"),
+        }
+    }
+
+    /// Whether `u`'s needs name `vertexPipelineStoresAndAtomics`: a direct store's refusal names
+    /// `Feature::StageStoresAndAtomics`, a vertex storage texture's
+    /// `Feature::StorageTextureInVertexStage`, and an indirect command buffer's
+    /// `Feature::GpuEncodedIndirectCommands`, each with this capability.
+    pub(crate) fn storing(u: &metal2vulkan::error::Unsupported) -> bool {
+        use metal2vulkan::error::{Capability, Needs};
+        match &u.needs {
+            Needs::AnyOf(alternatives) => alternatives.iter().flatten().any(|capability| {
+                matches!(
+                    capability,
+                    Capability::Feature(
+                        metal2vulkan::device::VkFeature::VertexPipelineStoresAndAtomics
+                    )
+                )
+            }),
+            _ => false,
+        }
+    }
+
     /// Shared buffers in one block, 256 bytes apart.
     pub(crate) struct Buffers {
         block: Block,
@@ -538,8 +597,17 @@ pub(crate) mod on_device {
                 draw(encoder.draw_primitives(PrimitiveType::Triangle, 6, 3, 1, 0));
             }
             // Through several, the function selecting none: viewport 0, past the range.
-            draw(encoder.set_viewports(&[past[0].1, at(0.0, 0.0, side, side)]));
-            draw(encoder.draw_primitives(PrimitiveType::Triangle, 6, 3, 1, 0));
+            if device.core().multi_viewport {
+                draw(encoder.set_viewports(&[past[0].1, at(0.0, 0.0, side, side)]));
+                draw(encoder.draw_primitives(PrimitiveType::Triangle, 6, 3, 1, 0));
+            } else {
+                assert!(matches!(
+                    encoder.set_viewports(&[past[0].1, at(0.0, 0.0, side, side)]),
+                    Err(Error::Unsupported(Gap::Draw {
+                        kind: DrawKind::Viewports
+                    }))
+                ));
+            }
             // Wider than the largest, over the target: no Vulkan viewport maps clip space as it
             // does.
             assert_eq!(
@@ -810,6 +878,24 @@ pub(crate) mod on_device {
             draw(encoder.set_depth_stencil_state(Some(&always)));
             draw(encoder.set_viewport(range(-1.0, 1.0)));
             let zs = [0.0, 0.25, 0.5, 0.75, 1.0, -0.5, 1.5, -0.01];
+            if !device.core().shader_clip_distance {
+                assert!(
+                    matches!(
+                        column(&mut encoder, 0, (tint(zs[0]), None)),
+                        Err(Error::Unsupported(Gap::Draw {
+                            kind: DrawKind::Viewport
+                        }))
+                    ),
+                    "{name}: expected DrawKind::Viewport without shaderClipDistance"
+                );
+                encoder.end_encoding();
+                assert_eq!(
+                    counters.metrics().depth_range_twins - before.depth_range_twins,
+                    0,
+                    "{name}: no twin without shaderClipDistance"
+                );
+                return;
+            }
             // The first draw makes the twin and its pipeline: the stall the README records.
             let began = std::time::Instant::now();
             draw(column(&mut encoder, 0, (tint(zs[0]), None)));
@@ -2736,6 +2822,23 @@ pub(crate) mod on_device {
         // Three vertices from 2, two instances from 1: slots 10 to 12 and 18 to 20.
         let (start, count, instances, base) = (2u32, 3u32, 2u32, 1u32);
         each_device(Label::DrawVertexStores, |name, _, device| {
+            if !device
+                .core()
+                .translator
+                .profile()
+                .enabled()
+                .features
+                .contains(&metal2vulkan::device::VkFeature::VertexPipelineStoresAndAtomics)
+            {
+                assert!(
+                    matches!(
+                        device.new_render_pipeline_state(&d, crate::tests::no_constexpr_samplers),
+                        Err(Error::Translation { .. })
+                    ),
+                    "{name}: expected vertex-store refusal without vertexPipelineStoresAndAtomics"
+                );
+                return;
+            }
             let state = state(name, &device, &d);
             let mut buffers = Buffers::new(&device);
             let color = target(
@@ -2792,6 +2895,23 @@ pub(crate) mod on_device {
         d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
         d.rasterization_enabled = false;
         each_device(Label::DrawAmplificationCount, |name, _, device| {
+            if !device
+                .core()
+                .translator
+                .profile()
+                .enabled()
+                .features
+                .contains(&metal2vulkan::device::VkFeature::VertexPipelineStoresAndAtomics)
+            {
+                assert!(
+                    matches!(
+                        device.new_render_pipeline_state(&d, crate::tests::no_constexpr_samplers),
+                        Err(Error::Translation { .. })
+                    ),
+                    "{name}: expected vertex-store refusal without vertexPipelineStoresAndAtomics"
+                );
+                return;
+            }
             let state = state(name, &device, &d);
             let mut buffers = Buffers::new(&device);
             let color = target(
@@ -2885,19 +3005,183 @@ pub(crate) mod on_device {
                 TextureUsage::RENDER_TARGET,
             );
             let queue = device.new_command_queue(4).expect("a queue");
-            let command_buffer = queue.command_buffer().expect("a command buffer");
-            let mut encoder = (command_buffer.render_command_encoder(&pass(&color, None)))
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
-            let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
-            draw(encoder.set_render_pipeline_state(&state));
-            draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
-            draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
-            draw(encoder.set_fragment_texture(Some(&source), 0));
-            draw(encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
-            encoder.end_encoding();
-            run(name, &command_buffer);
-            assert_eq!(read(&color, 8), bytes, "{name}: each pixel its own texel");
+            let other = target(
+                &device,
+                PixelFormat::RGBA16Float,
+                TextureUsage::RENDER_TARGET,
+            );
+            let submit = |texture: &Texture, output: &Texture| -> Result<CommandBuffer, Error> {
+                let cb = queue.command_buffer()?;
+                let mut encoder = cb.render_command_encoder(&pass(output, None))?;
+                encoder.set_render_pipeline_state(&state)?;
+                encoder.set_vertex_buffer(Some(&positions), 0, 0)?;
+                encoder.set_vertex_buffer(Some(&colors), 0, 1)?;
+                encoder.set_fragment_texture(Some(texture), 0)?;
+                encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0)?;
+                encoder.end_encoding();
+                cb.commit()?;
+                cb.wait_until_scheduled()?;
+                Ok(cb)
+            };
+            // Hold execution on the GPU. A Metal event wait holds the submission on the host.
+            let core = device.core();
+            let gate = crate::event::timeline(&core.device).expect("a timeline semaphore");
+            core.work.hold_next(gate, 1);
+            let first = submit(&source, &color).expect("the first draw was submitted");
+            // Submit the changed occupancy word while the draw reading slot 4096 is pending.
+            let second = source
+                .new_texture_view(
+                    PixelFormat::RGBA16Float,
+                    TextureType::Type2D,
+                    0..1,
+                    0..1,
+                    Some(4097),
+                )
+                .and_then(|view| submit(&view, &other).map(|cb| (view, cb)));
+            let signal = ash::vk::SemaphoreSignalInfo::default()
+                .semaphore(gate)
+                .value(1);
+            // SAFETY: only this test signals the timeline, from zero to one.
+            unsafe { core.device.signal_semaphore(&signal) }.expect("release the draw");
+            let (_neighbor, second) = second.expect("the adjacent view was submitted");
+            finished(name, &first);
+            finished(name, &second);
+            // SAFETY: the submission that waited on the semaphore has finished.
+            unsafe { core.device.destroy_semaphore(gate, None) };
+            assert_eq!(first.error(), None, "{name}");
+            assert_eq!(second.error(), None, "{name}");
+            assert_eq!(read(&color, 8), bytes, "{name}: original slot");
+            assert_eq!(read(&other, 8), bytes, "{name}: adjacent slot");
             println!("{name}: a constexpr sampler at index {CONSTEXPR} sampled each texel");
+        });
+    }
+
+    // One live lane per alternate quad. The others name an unowned texture index.
+    const MIXED_LOD: &str = r#"target triple = "air64-apple-macosx15.0.0"
+define <4 x float> @mixed_lod(<4 x float> %pos, ptr addrspace(2) %ab, ptr addrspace(2) %s) {
+  %x = extractelement <4 x float> %pos, i64 0
+  %y = extractelement <4 x float> %pos, i64 1
+  %i = fptoui float %x to i32
+  %j = fptoui float %y to i32
+  %col = and i32 %i, 3
+  %row = and i32 %j, 1
+  %k = or i32 %col, %row
+  %pt = getelementptr inbounds ptr addrspace(1), ptr addrspace(2) %ab, i32 %k
+  %t = load ptr addrspace(1), ptr addrspace(2) %pt, align 8
+  %c = shufflevector <4 x float> %pos, <4 x float> poison, <2 x i32> <i32 0, i32 1>
+  %l = call float @air.calculate_clamped_lod_texture_2d(ptr addrspace(1) %t, ptr addrspace(2) %s, <2 x float> %c, i32 0)
+  %u = call float @air.calculate_unclamped_lod_texture_2d(ptr addrspace(1) %t, ptr addrspace(2) %s, <2 x float> %c, i32 0)
+  %v = insertelement <4 x float> zeroinitializer, float %l, i64 0
+  %w = insertelement <4 x float> %v, float %u, i64 1
+  %r = insertelement <4 x float> %w, float 1.0, i64 3
+  ret <4 x float> %r
+}
+declare float @air.calculate_clamped_lod_texture_2d(ptr addrspace(1), ptr addrspace(2), <2 x float>, i32)
+declare float @air.calculate_unclamped_lod_texture_2d(ptr addrspace(1), ptr addrspace(2), <2 x float>, i32)
+!air.fragment = !{!0}
+!air.version = !{!7}
+!air.language_version = !{!8}
+!0 = !{ptr @mixed_lod, !1, !3}
+!1 = !{!2}
+!2 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
+!3 = !{!4, !5, !6}
+!4 = !{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"pos"}
+!5 = !{i32 1, !"air.indirect_buffer", !"air.buffer_size", i32 32, !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !17, !"air.arg_type_size", i32 32, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"Textures", !"air.arg_name", !"ab"}
+!6 = !{i32 2, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"s"}
+!7 = !{i32 2, i32 8, i32 0}
+!8 = !{!"Metal", i32 4, i32 0, i32 0}
+!17 = !{i32 0, i32 32, i32 0, !"array<texture2d<float, sample>, 4>", !"t", !"air.indirect_argument", !18}
+!18 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 4, !"air.sample", !"air.arg_type_name", !"array<texture2d<float, sample>, 4>", !"air.arg_name", !"t"}
+"#;
+
+    #[test]
+    fn mixed_heap_lod_preserves_live_derivatives() {
+        let Some(examples) = examples() else {
+            return;
+        };
+        let bitcode = match llvm_assemble_text(MIXED_LOD) {
+            Ok(bitcode) => bitcode,
+            Err(AssembleError::Missing(why)) => {
+                eprintln!("SKIPPED: {why}");
+                return;
+            }
+            Err(error) => panic!("the fragment: {error:?}"),
+        };
+        let library = Library::from_air(&bitcode).expect("the library");
+        let mut d = RenderPipelineDescriptor::new(StageSource::Function(FunctionDescriptor::new(
+            examples.function("colored_vertex").expect("the vertex"),
+        )));
+        d.fragment = Some(StageSource::Function(FunctionDescriptor::new(
+            library.function("mixed_lod").expect("the fragment"),
+        )));
+        d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA32Float));
+        each_device(Label::MixedLod, |name, _, device| {
+            let state = state(name, &device, &d);
+            device
+                .grant_indices(IndexClass::Texture, 1, 2)
+                .expect("textures");
+            device
+                .grant_indices(IndexClass::Sampler, 1, 1)
+                .expect("sampler");
+            let mut td = TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 8, 8);
+            td.mipmap_level_count = 4;
+            td.usage = TextureUsage::SHADER_READ;
+            let texture = device.new_texture(&td, Some(1)).expect("texture");
+            let mut sd = crate::SamplerDescriptor::new();
+            sd.mip_filter = crate::SamplerMipFilter::Nearest;
+            sd.lod_max_clamp = 2.0;
+            let sampler = device.new_sampler_state(&sd, 1).expect("sampler");
+            let id = texture.gpu_resource_id();
+            let never = 2 | u64::from(id.word) << 32;
+            let ids: Vec<u8> = [id.to_bits(), never, never, never]
+                .into_iter()
+                .flat_map(u64::to_le_bytes)
+                .collect();
+            let mut buffers = Buffers::new(&device);
+            let ab = buffers.of(&device, &ids);
+            let (positions, colors) = vertices(&device, &mut buffers);
+            let color = target(
+                &device,
+                PixelFormat::RGBA32Float,
+                TextureUsage::RENDER_TARGET,
+            );
+            let queue = device.new_command_queue(4).expect("a queue");
+            let cb = queue.command_buffer().expect("a command buffer");
+            let mut e = cb
+                .render_command_encoder(&pass(&color, None))
+                .expect("encoder");
+            let ok = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
+            ok(e.set_render_pipeline_state(&state));
+            ok(e.set_vertex_buffer(Some(&positions), 0, 0));
+            ok(e.set_vertex_buffer(Some(&colors), 0, 1));
+            ok(e.set_fragment_buffer(Some(&ab), 0, 1));
+            ok(e.set_fragment_sampler_state(Some(&sampler), 0));
+            ok(e.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
+            e.end_encoding();
+            run(name, &cb);
+            let native = device
+                .core()
+                .translator
+                .profile()
+                .descriptors()
+                .null_descriptor;
+            for (i, pixel) in read(&color, 16).as_chunks::<16>().0.iter().enumerate() {
+                let (x, y) = (i % SIDE as usize, i / SIDE as usize);
+                let channel =
+                    |n: usize| f32::from_le_bytes(pixel[n * 4..][..4].try_into().unwrap());
+                assert_eq!(channel(3), 1.0, "{name}: ({x}, {y})");
+                if x % 4 == 0 && y % 2 == 0 {
+                    // One normalized unit spans eight texels. The sampler clamps level 3 to 2.
+                    assert_eq!(channel(0), 2.0, "{name}: ({x}, {y})");
+                    assert!(
+                        (channel(1) - 3.0).abs() < 0.1,
+                        "{name}: ({x}, {y}) LOD {}",
+                        channel(1)
+                    );
+                } else if !native {
+                    assert_eq!([channel(0), channel(1)], [0.0; 2], "{name}: ({x}, {y})");
+                }
+            }
         });
     }
 
@@ -3928,7 +4212,8 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
     /// shadow goes before the rendering begins (`Metrics::rendering_interrupts`). In
     /// place, on a device without the loop whose target takes the input usage, the read at the
     /// fragment's own pixel goes through the pass's input attachment: nothing ends the rendering
-    /// or is copied, and the memory barrier's one barrier is inside the subpass. The copies,
+    /// or is copied, and the barriers, the first read's and the memory barrier's, are inside the
+    /// subpass. The copies,
     /// their bytes and the live shadows are printed. Under unified image layouts
     /// (`floor::Capabilities::unified_layouts`) the target is at home in the general layout, which
     /// the pass renders it in, so the pass, which opens its command buffer, records no start
@@ -4004,17 +4289,18 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
                 // around the copy, the segment's end, and the upload's two, which the submission
                 // records ahead of the pass: the one that moves the new shadow home, from
                 // undefined to shader-read-only, where the copies' barriers take it from, and the
-                // upload's end. In place: the pass's two, the memory barrier's inside the subpass,
-                // the segment's end. Under unified image layouts the pass's start records nothing,
+                // upload's end. In place: the pass's two, the first read's and the memory
+                // barrier's inside the subpass, the segment's end. Under unified image layouts the pass's start records nothing,
                 // and its end only the feedback layout's move home.
-                let barriers = match (looped, in_place, unified) {
-                    (true, _, false) => 5,
-                    (true, _, true) => 4,
-                    (false, true, false) => 4,
-                    (false, true, true) => 2,
-                    (false, false, false) => 9,
-                    (false, false, true) => 7,
-                };
+                let start = u64::from(!color.renders_at_home());
+                let home = u64::from(start != 0 || looped);
+                let barriers = start
+                    + home
+                    + match (looped, in_place) {
+                        (true, _) => 3,
+                        (false, true) => 3,
+                        (false, false) => 7,
+                    };
                 assert_eq!(
                     (
                         after.barriers - before.barriers,
@@ -4040,13 +4326,9 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
                     .zip(causes(&before))
                     .map(|(after, before)| after - before)
                     .collect();
-                let (start, home) = match unified {
-                    true => (0, u64::from(looped)),
-                    false => (1, 1),
-                };
                 let expected = match (looped, in_place) {
                     (true, _) => [start, home, 0, 0, 1, 0, 2],
-                    (false, true) => [start, home, 0, 0, 1, 0, 1],
+                    (false, true) => [start, home, 0, 0, 1, 0, 2],
                     (false, false) => [start, home, 0, 0, 1, 2, 4],
                 };
                 assert_eq!(grown, expected, "{name} {case}: barriers by cause");
@@ -4081,7 +4363,11 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
                 let own_pixel = case == "own pixel";
                 assert_eq!(
                     after.in_pass_barriers - before.in_pass_barriers,
-                    u64::from(in_place || (looped && own_pixel)),
+                    if in_place {
+                        2
+                    } else {
+                        u64::from(looped && own_pixel)
+                    },
                     "{name} {case}: barriers inside the rendering"
                 );
                 // The rendering ended and began again inside the one pass: through the loop, around

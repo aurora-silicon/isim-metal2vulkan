@@ -1366,8 +1366,10 @@ fn opencl_native_and_half_functions_read_as_the_fast_form() {
 fn opencl_mad_decodes_in_its_measured_types_alone() {
     for (name, elem, lanes) in [
         ("air.mad.f32", Elem::F32, 1),
+        ("air.mad.v3f32", Elem::F32, 3),
         ("air.mad.v4f32", Elem::F32, 4),
         ("air.mad.f16", Elem::F16, 1),
+        ("air.mad.v3f16", Elem::F16, 3),
     ] {
         let AirIntrinsic::Math(m) = air(name) else {
             panic!("{name}");
@@ -1380,7 +1382,6 @@ fn opencl_mad_decodes_in_its_measured_types_alone() {
     }
     for name in [
         "air.mad.v2f32",      // not measured
-        "air.mad.v3f32",      // not measured
         "air.mad.v8f32",      // not measured
         "air.mad.v4f16",      // not measured
         "air.mad.bf16",       // not measured
