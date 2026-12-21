@@ -19,7 +19,7 @@ pub(crate) const ZEROS: u64 = 64 << 10;
 const RUN: u64 = 8;
 
 // Calls of [`record`] on this thread, for the tests that check how fills are joined.
-#[cfg(test)]
+#[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
 thread_local! {
     static RECORD_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -110,7 +110,7 @@ pub(crate) unsafe fn record(
     (offset, end): (u64, u64),
     value: u8,
 ) {
-    #[cfg(test)]
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     RECORD_CALLS.with(|calls| calls.set(calls.get() + 1));
     let plan = plan(offset, end);
     let copies: Vec<vk::BufferCopy> = plan

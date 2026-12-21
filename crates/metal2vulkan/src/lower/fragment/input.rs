@@ -168,10 +168,10 @@ pub(crate) fn kept_texel<'c>(
 }
 
 /// A `[[color(color)]]` read's texel, in place where `word` (its pushed word) says so: color
-/// `color`'s input attachment's texel ([`texel`]), remapped to Metal's channel order by `swizzle`
-/// (`AlphaInRed` for `A8Unorm` in `R8_UNORM`, `SwapRb` for `BGRA10_XR` in `R16G16B16A16_UNORM`),
-/// its signed texel's bits as `uint`s where `signed`; else `pushed`'s texel, the element's read as
-/// without it.
+/// `color`'s input attachment's texel ([`texel`]), red and blue exchanged back where an XR image
+/// holds them exchanged, remapped to Metal's channel order by `swizzle` (`AlphaInRed` for
+/// `A8Unorm` in `R8_UNORM`), its signed texel's bits as `uint`s where `signed`; else `pushed`'s
+/// texel, the element's read as without it.
 pub(crate) fn color_texel<'c>(
     cx: &mut EmitCx<'c>,
     fb: &mut FunctionBuilder<'_>,
@@ -182,6 +182,24 @@ pub(crate) fn color_texel<'c>(
     let set = in_place(fb, word)?;
     let read: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, cx| {
         let t = texel(cx, fb, color)?;
+        // An input attachment or tile image is in Vulkan's component order.
+        // The pushed sampled view already exchanges the two fields.
+        let xr = cx
+            .plan
+            .families
+            .stage_io
+            .interface
+            .extended_unorm_colors
+            .get(&color);
+        // `RGB10A8_2P_XR10`'s color plane in its fallback holds them exchanged too
+        // (`ExtendedUnormColor::exchanged`).
+        let t = if xr.is_some_and(|e| {
+            crate::metal::format::ExtendedRange::of_codes(e.pixel_format).is_some() || e.exchanged
+        }) {
+            fb.vector_shuffle(t, t, &[2, 1, 0, 3])?
+        } else {
+            t
+        };
         let t = match signed {
             true => uint_bits(fb, t)?,
             false => t,
@@ -196,7 +214,6 @@ pub(crate) fn color_texel<'c>(
                 let vec4 = fb.module().ty(SType::Vector { elem: f32_, len: 4 })?;
                 fb.composite_construct(vec4, &[zero, zero, zero, a])?
             }
-            super::InPlaceSwizzle::SwapRb => fb.vector_shuffle(t, t, &[2, 1, 0, 3])?,
         };
         Ok(ArmEnd::FallThrough(vec![t]))
     });

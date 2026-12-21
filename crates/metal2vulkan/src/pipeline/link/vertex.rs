@@ -36,9 +36,8 @@
 //!    stride where the subset withholds `vertexAttributeAccessBeyondStride`;
 //! 4. a fixed-function attribute whose offset or binding stride exceeds
 //!    `maxVertexInputAttributeOffset` / `maxVertexInputBindingStride` is **pulled** (read through
-//!    the buffer's device address, as item 7 does), as is an item 3 case. The pulled form needs
-//!    only device addresses and 64-bit integers, which every device has (`identity_domains`), so
-//!    these no longer refuse;
+//!    the buffer's device address, as item 7 does). The identity domains already require
+//!    device addresses and 64-bit integers;
 //! 5. fixed-function attributes past `maxVertexInputAttributes`, or their layouts past
 //!    `maxVertexInputBindings`, are refused, naming the limit. Locations are dense in attribute
 //!    order, so an attribute's index itself is never a limit;
@@ -183,8 +182,6 @@ fn resolve<'a>(
     pull_every: bool,
 ) -> Result<BTreeMap<u32, Resolved<'a>>, Error> {
     let l = &p.fields().limits;
-    // Every attribute is fetched in fixed function (item 2): what a fixed-function attribute
-    // cannot take is refused (the module docs).
     if let Some(d) = desc {
         d.check_layouts()?;
     }
@@ -210,47 +207,23 @@ fn resolve<'a>(
             }
             _ => false,
         };
-        let unaligned = (beyond_stride
+        // Test the stride the binding would have, including the constant step's zero.
+        // A per-bind stride is known only at the draw.
+        let pull = (beyond_stride
             && p.fields()
                 .enabled
                 .portability_withholds(VkFeature::VertexAttributeAccessBeyondStride))
             || !aligned(attr.format, attr.offset, emitted)?
-            || emitted.is_some_and(|s| !l.portable_vertex_stride(s));
-        let past = |limit, value: u32, max: u32| {
-            (value > max).then_some(Capability::Limit {
-                limit,
-                required: u64::from(value),
-                available: u64::from(max),
-            })
-        };
-        let limit = past(
-            VkLimit::MaxVertexInputAttributeOffset,
-            attr.offset,
-            l.max_vertex_input_attribute_offset,
-        )
-        .or_else(|| {
-            emitted.and_then(|s| {
-                past(
-                    VkLimit::MaxVertexInputBindingStride,
-                    s,
-                    l.max_vertex_input_binding_stride,
-                )
-            })
-        });
-        // What fixed function cannot take (a limit or the alignment) is pulled from the buffer's
-        // device address instead (item 3): the device always has addresses and 64-bit integers
-        // (`identity_domains`), so the pulled form needs nothing more.
-        let fetch = if limit.is_some() || unaligned {
-            AttributeFetch::Pulled
-        } else {
-            fetch
-        };
+            || attr.offset > l.max_vertex_input_attribute_offset
+            || emitted.is_some_and(|s| {
+                !l.portable_vertex_stride(s) || s > l.max_vertex_input_binding_stride
+            });
         out.insert(
             a,
             Resolved {
                 attr,
                 layout,
-                fetch,
+                fetch: if pull { AttributeFetch::Pulled } else { fetch },
                 signed,
             },
         );

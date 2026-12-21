@@ -426,7 +426,7 @@ fn the_integer_attribute_sweep_compiles_one_module_an_entry_on_a_portability_dev
     ];
     let stride = SLOT * FORMATS.len() as u32;
     let mut creations = 0;
-    let (mut fixed, mut refused) = (BTreeSet::new(), 0);
+    let (mut fixed, mut pulled) = (BTreeSet::new(), 0);
     for entry in [TO_FLOAT4, TO_HALF4] {
         for step in [VertexStepFunction::PerVertex, VertexStepFunction::Constant] {
             for (at, &format) in FORMATS.iter().enumerate() {
@@ -439,7 +439,8 @@ fn the_integer_attribute_sweep_compiles_one_module_an_entry_on_a_portability_dev
                         if step == VertexStepFunction::Constant
                             && matches!(proj.attributes[&0], VertexFetch::Pulled { .. }) =>
                     {
-                        refused += 1
+                        assert!(!words(&bc, &p, entry, &proj).is_empty());
+                        pulled += 1
                     }
                     Ok(_) => panic!("{format:?} {step:?}: fetched on {PROFILE}"),
                     Err(e) => panic!("{format:?} {step:?}: {e}"),
@@ -449,9 +450,9 @@ fn the_integer_attribute_sweep_compiles_one_module_an_entry_on_a_portability_dev
     }
     assert_eq!(creations, 64, "the sweep's pipelines");
     assert_eq!(
-        (fixed.len(), refused),
+        (fixed.len(), pulled),
         (2, 32),
-        "per-vertex modules and constant-step refusals"
+        "per-vertex modules and pulled constant-step attributes"
     );
 }
 
@@ -578,7 +579,7 @@ fn the_integer_attribute_sweep_compiles_two_modules_where_the_constant_step_is_f
 /// What makes the constant-step binding exact, stated as the fetch it is: a vertex-rate binding
 /// (divisor 1) that link emits with a stride of 0, so element 0 for every vertex, instance and base
 /// instance, as Metal's constant step fetches the layout's first element whatever they are. On the
-/// recordings' portability venue too: link, not the fetch, refuses the stride of 0 there.
+/// recordings' portability venue too, where link pulls the attribute for the stride of 0.
 #[test]
 fn a_constant_step_is_a_zero_stride_vertex_binding() {
     use crate::metal::vertex::{attribute_fetch, AttributeFetch};

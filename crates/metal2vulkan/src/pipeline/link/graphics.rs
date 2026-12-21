@@ -412,38 +412,32 @@ pub fn graphics_state(
                             blend: None,
                         });
                     }
-                    // A `BGR10_XR` or `BGRA10_XR` attachment is its UNORM image, which the
+                    // An extended UNORM attachment uses the image itself. The
                     // function writes as the codes over their maximum
                     // (`LoweringInputs::extended_unorm_colors`): Metal's mask on the image's
-                    // channels (`BGRA10_XR`'s red and blue exchanged; `BGR10_XR`'s two alpha bits
-                    // written as ones with its codes, as Metal's store writes them), and Vulkan's
-                    // blend of the codes with a source factor of one (`pipeline::extended_blend`).
+                    // channels (single-plane XR exchanges red and blue; `BGR10_XR`'s two alpha bits
+                    // written with its codes: ones, as Metal's store writes them, or zeros under a
+                    // blend that reads the source's alpha from the first output,
+                    // `pipeline::extended_blend::lane_alpha`), and Vulkan's blend of the codes with
+                    // a source factor of one on linear formats alone. A shader blend already
+                    // includes its destination (`pipeline::extended_blend`).
                     if metal::format::extended_unorm(a.pixel_format) {
                         use vk::ColorComponentFlags as C;
                         let color = index as u32;
                         let written_here = written.contains(&color);
-                        let first_alpha = crate::pipeline::extended_blend::bgr10_uses_first_alpha(
-                            color,
-                            &r.color_attachments,
-                            p,
-                        );
                         let shader_blend = written_here
                             && color_writes::extended_unorm_blended(a)
                             && fs.is_some_and(|f| {
                                 let b = crate::pipeline::lower_inputs::ExtendedUnormBlend::of(a);
                                 // As lowering chose: a covered blend stays Vulkan's, though
                                 // the function may fetch the color in place itself.
-                                if crate::pipeline::extended_blend::covered_on(
-                                    a.pixel_format,
-                                    &b,
-                                    first_alpha,
-                                    p,
-                                ) || !crate::pipeline::extended_blend::shader_blend_supported(
-                                    a.pixel_format,
-                                    &b,
-                                    first_alpha,
-                                    p,
-                                ) || !f.in_place_colors.contains(&color)
+                                if crate::pipeline::extended_blend::covered_on(a.pixel_format, &b, p)
+                                    || !crate::pipeline::extended_blend::shader_blend_supported(
+                                        a.pixel_format,
+                                        &b,
+                                        p,
+                                    )
+                                    || !f.in_place_colors.contains(&color)
                                 {
                                     return false;
                                 }
@@ -493,7 +487,6 @@ pub fn graphics_state(
                             true if shader_blend => None,
                             true => crate::pipeline::extended_blend::extended_blend_with(
                                 a,
-                                first_alpha,
                                 allow_fixed_multiply,
                                 p,
                             )?,
@@ -504,35 +497,18 @@ pub fn graphics_state(
                             usages.insert(FormatUsage::ColorAttachmentBlend);
                         }
                         let format = vk_format(a.pixel_format, &usages, p)?.format;
-                        let mask = color_write_mask(a.write_mask)?;
-                        // `BGR10_XR` held with red and blue exchanged (its fallback,
-                        // `metal::format::extended_unorm_exchanged`): its mask's too
-                        let mask =
-                            match metal::format::extended_unorm_exchanged(a.pixel_format, format) {
-                                true => {
-                                    let mut swapped = mask & (C::G | C::A);
-                                    if mask.contains(C::R) {
-                                        swapped |= C::B;
-                                    }
-                                    if mask.contains(C::B) {
-                                        swapped |= C::R;
-                                    }
-                                    swapped
-                                }
-                                false => mask,
-                            };
+                        let mut mask = color_write_mask(a.write_mask)?;
+                        // Single-plane XR images store blue in Vulkan's red field, and so does
+                        // `RGB10A8_2P_XR10`'s color plane in its fallback
+                        // (`metal::format::extended_unorm_exchanged`).
+                        if ExtendedRange::of_codes(a.pixel_format).is_some()
+                            || metal::format::extended_unorm_exchanged(a.pixel_format, format)
+                        {
+                            mask = swap_red_blue(mask);
+                        }
                         let write_mask = match a.pixel_format {
                             _ if !written_here => C::empty(),
-                            metal::PixelFormat::BGRA10XR => {
-                                let mut swapped = mask & (C::G | C::A);
-                                if mask.contains(C::R) {
-                                    swapped |= C::B;
-                                }
-                                if mask.contains(C::B) {
-                                    swapped |= C::R;
-                                }
-                                swapped
-                            }
+                            metal::PixelFormat::BGRA10XR => mask,
                             _ => {
                                 let color = mask & (C::R | C::G | C::B);
                                 match color.is_empty() {
@@ -1255,11 +1231,7 @@ fn extended_write_mask(
     }
     // Blue, green, red and alpha in the fields from the lowest: red and blue trade places.
     if let ExtendedRange::Bgra10 { .. } = form {
-        let swapped = [(C::R, C::B), (C::G, C::G), (C::B, C::R), (C::A, C::A)];
-        return Ok(swapped
-            .into_iter()
-            .filter(|&(channel, _)| kept.contains(channel))
-            .fold(C::empty(), |m, (_, field)| m | field));
+        return Ok(swap_red_blue(kept));
     }
     if kept != channels {
         return Err(Unsupported::not_implemented(Feature::Format).into());
@@ -1269,6 +1241,15 @@ fn extended_write_mask(
         2 => C::R | C::G,
         _ => channels,
     })
+}
+
+/// Metal's blue field occupies Vulkan's red lane, and vice versa.
+fn swap_red_blue(mask: vk::ColorComponentFlags) -> vk::ColorComponentFlags {
+    use vk::ColorComponentFlags as C;
+    [(C::R, C::B), (C::G, C::G), (C::B, C::R), (C::A, C::A)]
+        .into_iter()
+        .filter(|&(channel, _)| mask.contains(channel))
+        .fold(C::empty(), |m, (_, field)| m | field)
 }
 
 /// Appends to `states`, the color attachments' states of the `used` attachments of `r`, the
@@ -1410,8 +1391,8 @@ fn check_outputs(
             return Err(over(u64::from(a) + 1).at_attachment(Attachment::Color(a)));
         }
     }
-    // VUID-RuntimeSpirv-Fragment-06427: with dual-source blending, the attachments written stay
-    // within the dual-source limit.
+    // VUID-vkCmdDraw-maxFragmentDualSrcAttachments-09239 (and its twin of every draw command): with
+    // dual-source blending, the attachments written stay within the dual-source limit.
     if written.len() as u64 > u64::from(max) {
         return Err(over(written.len() as u64));
     }

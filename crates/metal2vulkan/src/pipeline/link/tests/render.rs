@@ -832,8 +832,8 @@ fn the_format_class_must_match_the_declared_type() {
 
 /// Metal allows any byte offset and stride on Apple5 and later; Vulkan's fixed-function
 /// attribute address must be a multiple of the component size (the whole size of a packed
-/// format). An attribute whose offset or static stride is not is pulled from the buffer's address instead. A
-/// per-bind stride is the binder's runtime fact and does not decide the projection.
+/// format). The shader pulls an attribute whose offset or static stride breaks that rule.
+/// A per-bind stride is the binder's runtime fact and does not decide the projection.
 #[test]
 fn unaligned_attributes_are_pulled() {
     let p = profile("moltenvk-m3");
@@ -900,9 +900,8 @@ fn unaligned_attributes_are_pulled() {
     }
 }
 
-/// An attribute whose offset passes `maxVertexInputAttributeOffset`, or whose layout's stride
-/// passes `maxVertexInputBindingStride`, is pulled (the TikTok `main0` pipelines: stride 4096 on a
-/// device whose limit is 2048); within the limits it stays fixed function.
+/// The greatest aligned offset and stride that fit stay fixed function. The next aligned
+/// offset or stride needs a shader fetch.
 #[test]
 fn attributes_past_the_offset_or_stride_limits_are_pulled() {
     let p = profile("lavapipe");

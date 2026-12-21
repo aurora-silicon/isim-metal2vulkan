@@ -546,6 +546,7 @@ impl CommandBuffer {
         dispatch_type: DispatchType,
     ) -> Result<ComputeCommandEncoder, Error> {
         let mut building = self.open_encoder()?;
+        building.shadow_levels = None;
         // SAFETY: the encoder holds `building`, whose device handle keeps the core, until it ends;
         // nothing uses the borrow after that.
         let core = unsafe { Uncounted::of(building.device.core()) };
@@ -1135,12 +1136,12 @@ impl ComputeCommandEncoder {
     pub fn use_heap(&mut self, heap: BlockId) -> Result<(), Error> {
         let building = self.building();
         let block = building.device.block(heap)?;
-        building.declare_heap(&block);
+        let index = building.declare_heap(&block);
         let unmoved = crate::alias::unmoved(building.device.core(), heap);
         if !unmoved.is_empty() {
             building.places(unmoved.iter().map(|place| (Some(place), Access::Read)))?;
         }
-        self.heaps.insert(block);
+        self.heaps.insert(heap, index);
         Ok(())
     }
 
@@ -1331,7 +1332,8 @@ impl ComputeCommandEncoder {
         // decides the content again.
         let float_handles = inner.whole.interface.handle_float_images;
         if float_handles {
-            self.heaps.check_float_handles()?;
+            self.heaps
+                .check_float_handles(recording(&mut self.building).kept_blocks())?;
         }
         let handles = float_handles && self.core.counters.live(Gauge::ChromaTextures) > 0;
         let plane_handles = float_handles && self.core.counters.live(Gauge::TwoPlaneTextures) > 0;
@@ -1779,15 +1781,6 @@ impl ComputeCommandEncoder {
                         if self.facts.rows >> slot & 1 == 0 {
                             building.wrote_texture_managed(&**texture);
                         }
-                    }
-                }
-            }
-            if !building.shadow_clean_empty() {
-                for &(slot, access) in &interface.textures {
-                    if let (true, Some(Some(texture))) =
-                        (access.writes(), self.textures.get(slot as usize))
-                    {
-                        building.shadow_invalidate_image(texture.hazard_id());
                     }
                 }
             }

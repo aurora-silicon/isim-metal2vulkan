@@ -109,6 +109,59 @@ fn recommendations_are_closed_fixed_points_on_every_committed_profile() {
     assert!(m.extensions.contains(&VkExtension::KhrPortabilitySubset));
 }
 
+/// Ordered colour input reads (a shader blend of a 32-bit float colour the device cannot blend,
+/// and the runtime's ordered in-place reads) take raster order's colour feature wherever the
+/// device reports it, with or without the feedback loop and R32Float blending; its depth and
+/// stencil features stay off.
+#[test]
+fn colour_order_is_enabled_where_reported_and_depth_and_stencil_order_never() {
+    let d = profile("lavapipe");
+    let order = VkFeature::RasterizationOrderColorAttachmentAccess;
+    let ext = VkExtension::ExtRasterizationOrderAttachmentAccess;
+    assert!(d.features.contains(&order) && d.extensions.contains(&ext));
+    assert!(d
+        .features
+        .contains(&VkFeature::AttachmentFeedbackLoopLayout));
+    assert!(d
+        .formats
+        .supports(vk::Format::R32_SFLOAT, FormatUsage::ColorAttachmentBlend));
+    for (feedback, blend) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut desc = d.clone();
+        if !feedback {
+            desc.features
+                .remove(&VkFeature::AttachmentFeedbackLoopLayout);
+        }
+        if !blend {
+            let properties = desc
+                .formats
+                .formats
+                .get_mut(&vk::Format::R32_SFLOAT)
+                .unwrap();
+            properties.optimal_tiling = properties
+                .optimal_tiling
+                .difference(vk::FormatFeatureFlags2::COLOR_ATTACHMENT_BLEND);
+        }
+        let rec = desc.recommended_enables();
+        assert!(rec.features.contains(&order), "{feedback} {blend}");
+        assert!(rec.extensions.contains(&ext), "{feedback} {blend}");
+        assert!(!rec
+            .features
+            .contains(&VkFeature::RasterizationOrderDepthAttachmentAccess));
+        assert!(!rec
+            .features
+            .contains(&VkFeature::RasterizationOrderStencilAttachmentAccess));
+        let restricted = desc.clone().with_enabled(&rec).unwrap();
+        for description in [desc, restricted] {
+            assert_eq!(
+                Device::from_queries(description)
+                    .unwrap()
+                    .required_enables(),
+                rec
+            );
+        }
+    }
+}
+
 /// The recommendation names the exposing extension of promoted features below their version,
 /// omits consumed extensions a version makes redundant, and omits refusal-only extensions.
 #[test]

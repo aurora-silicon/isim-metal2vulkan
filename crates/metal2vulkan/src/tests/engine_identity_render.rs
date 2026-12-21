@@ -440,8 +440,7 @@ fn from_queries_divides_an_instance_step_where_the_divisor_feature_is_enabled() 
 /// mark layout at the constant step links to that binding, both modules L3-valid. On the
 /// portability subset of `moltenvk-m3`, whose `minVertexInputBindingStrideAlignment` of 1 makes a
 /// stride of 0 illegal (`VUID-VkVertexInputBindingDescription-stride-04456`), it pulls the
-/// constant step's attribute instead of refusing it. Before the vertex-rate form both were
-/// `Unsupported{VertexStepRate}`, needing the divisor.
+/// constant step's attribute in the shader.
 #[test]
 fn from_queries_fetches_a_constant_step_at_vertex_rate_with_stride_zero() {
     let Some(library) = ima_library() else {

@@ -101,8 +101,8 @@
 //! Not lowered here (`Unsupported{Lowering(Access), NotImplemented}`): pointers into these homes
 //! stored anywhere else or converted to integers, a compare of pointers into different homes or
 //! of a threadgroup or typed pointer that may be null, a signed compare with null, a phi with a
-//! constant pointer operand other than a private pointer's null or a threadgroup arena global, a `select` on a constant
-//! condition, and aggregate accesses.
+//! constant pointer operand other than a private pointer's null or a threadgroup arena global,
+//! a `select` on a constant condition, and aggregate accesses.
 //!
 //! **An integer threadgroup address** (`inttoptr` of an integer literal) names a byte of Metal's
 //! threadgroup layout, which the arena is (`memory::plan` places the static objects as Metal does).
@@ -506,7 +506,7 @@ pub struct TypedObject {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LocalPlan {
     /// Byte offsets of threadgroup globals used as incoming phi constants.
-    pub phi_offsets: BTreeMap<ConstId, u32>,
+    pub(super) phi_offsets: BTreeMap<ConstId, u32>,
     /// The threadgroup arena's shape, when a threadgroup pointer is used.
     pub tg: Option<TgShape>,
     /// The private arena's byte size, when a pointer into it is used.
@@ -531,6 +531,14 @@ pub struct LocalPlan {
 }
 
 impl LocalPlan {
+    /// The incoming offsets stay charged through emission only if selection succeeds.
+    pub(crate) fn phi_offset_bytes(&self) -> usize {
+        tree_bytes(
+            self.phi_offsets.len(),
+            std::mem::size_of::<(ConstId, u32)>(),
+        )
+    }
+
     /// The position of typed object `home` in `typed` (and in `LocalDecl::typed`), if the
     /// function uses it.
     pub fn position(&self, home: Home) -> Option<usize> {
@@ -1171,9 +1179,32 @@ fn arena_null(cx: &SelectCx<'_>, arena: Arena) -> bool {
     arena == Arena::Private && cx.memory.priv_arena.null_word
 }
 
+/// Whether a pointer phi's incoming constant names a global in the threadgroup arena. Keep
+/// each such global's offset for the incoming edge's copy, which runs after selection.
+pub(super) fn plan_phi_offset(
+    cx: &mut SelectCx<'_>,
+    c: ConstId,
+    m: &mut Meter,
+) -> Result<bool, Error> {
+    let Some(Const::GlobalAddr(g)) = cx.entry.module.consts().get(c).map(|k| &k.value) else {
+        return Ok(false);
+    };
+    if let std::collections::btree_map::Entry::Vacant(slot) =
+        cx.families.access.local.phi_offsets.entry(c)
+    {
+        let Some(e) = cx.memory.tg_arena.entry(ArenaObject::Global(*g)) else {
+            return Ok(false);
+        };
+        let offset = offset32(e.offset)?;
+        m.charge(tree_bytes(1, std::mem::size_of::<(ConstId, u32)>()))?;
+        slot.insert(offset);
+    }
+    Ok(true)
+}
+
 /// The lowered representation of an arena or typed-object pointer `v`
-/// (`DemoteTy::ArenaOffset`), `None` for any other pointer. Constant incoming pointers must be representable
-/// by a planned threadgroup global offset or the reserved private null offset.
+/// (`DemoteTy::ArenaOffset`), `None` for any other pointer. Constant incoming pointers must have
+/// a planned threadgroup global offset or the reserved private null offset.
 pub fn lowered_pointer(cx: &SelectCx<'_>, v: Value) -> Result<Option<DemoteTy>, Error> {
     let Some(home) = home_of(cx, v) else {
         return Ok(None);

@@ -516,12 +516,7 @@ fn render_state(
     let mut gs = graphics::graphics_state(r, (geometry, fs), vi, ts, p)?;
     // The color writes the fragment rounds against this pipeline's attachments, once the
     // descriptor's checks of its outputs passed.
-    let modes = (
-        r.alpha_to_coverage,
-        r.alpha_to_one,
-        r.texture_write_rounding_mode,
-    );
-    crate::pipeline::color_writes::check(fragment, &r.color_attachments, modes, p)?;
+    crate::pipeline::color_writes::check(fragment, r, p)?;
     gs.color_outputs = color_outputs(fs)?;
     gs.interpolates_at_sample =
         fragment.is_some_and(|f| graphics::interpolates_at_sample(&f.module.words));
@@ -924,15 +919,17 @@ fn layout(
         (heap, _) => heap,
     };
     sets.extend(heap_set);
-    let planes_set = match (planes_set, input_set.is_some()) {
-        (None, true) => Some(DescriptorSetLayout {
-            set: SECOND_PLANE_SET,
-            bindings: Vec::new(),
-            flags: vk::DescriptorSetLayoutCreateFlags::empty(),
-        }),
-        (planes, _) => planes,
-    };
     sets.extend(planes_set);
+    // An ordered blend can read set 3 without a sampled texture in set 1.
+    if input_set.is_some() {
+        while sets.len() < INPUT_ATTACHMENT_SET as usize {
+            sets.push(DescriptorSetLayout {
+                set: sets.len() as u32,
+                bindings: Vec::new(),
+                flags: vk::DescriptorSetLayoutCreateFlags::empty(),
+            });
+        }
+    }
     sets.extend(input_set);
     Ok(PipelineLayout {
         sets,

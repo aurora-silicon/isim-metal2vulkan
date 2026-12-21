@@ -440,16 +440,13 @@ struct Shadowed {
     /// The bytes of a texel.
     texel: u64,
     held: Held,
-    /// The colour the pass cleared the rendered level and layer to, where the shadow is of the
-    /// attachment's format, so that a clear of the shadow with it writes the texels the pass's
-    /// clear wrote (`crate::shadow`); `None` elsewhere.
+    /// The colour the pass cleared the rendered level and layer to, where clearing the shadow with
+    /// it writes the exact texels the pass's clear wrote (`crate::shadow`, same format or an
+    /// equivalent 8-bit sRGB/UNORM twin endpoint clear); `None` elsewhere.
     cleared: Option<vk::ClearColorValue>,
     /// The pass resolves into the image: each end of its rendering may write it other than as
     /// its attachment.
     resolved: bool,
-    /// Whether non-rendered subresources copied into this shadow can be reused by later passes in
-    /// the same command buffer (`TextureObject::shadow_trackable` and not resolved into).
-    trackable: bool,
 }
 
 impl Shadowed {
@@ -718,6 +715,22 @@ struct ShadowRead {
     own_pixel: bool,
 }
 
+impl ShadowRead {
+    /// A read of every level of a single-layer image, with no other way to write
+    /// its texels through a buffer, surface or overlapping heap placement.
+    fn pyramid(&self) -> bool {
+        let t = &self.texture;
+        !self.own_pixel
+            && self.areas.len() > 1
+            && t.descriptor().texture_type == crate::TextureType::Type2D
+            && self.areas.len() == t.whole().level_count as usize
+            && t.whole().layer_count == 1
+            && t.backing() == crate::TextureBacking::Texture
+            && !t.metal_usage().contains(crate::TextureUsage::SHADER_WRITE)
+            && !t.placement().is_some_and(|p| p.linked())
+    }
+}
+
 fn vertex_range(
     index: u32,
     buffer: &Arc<BufferInner>,
@@ -759,7 +772,8 @@ enum Bound {
 
 /// One function's argument tables: their objects borrowed from what the command buffer keeps
 /// (`crate::kept`). A binding only replaces a slot.
-struct Tables {
+#[derive(Default)]
+pub(crate) struct Tables {
     buffers: Box<[Bound]>,
     textures: Box<[Option<Lent<Texture>>]>,
     samplers: Box<[Option<Lent<SamplerState>>]>,
@@ -771,7 +785,7 @@ struct Tables {
 }
 
 impl Tables {
-    fn new() -> Tables {
+    pub(crate) fn new() -> Tables {
         Tables {
             buffers: vec![Bound::Empty; BUFFER_SLOTS as usize].into_boxed_slice(),
             textures: vec![None; TEXTURE_SLOTS as usize].into_boxed_slice(),
@@ -779,6 +793,27 @@ impl Tables {
             copied: 0,
             memoryless: 0,
         }
+    }
+
+    /// Drops every bound resource while keeping the backing allocations for the next pass.
+    pub(crate) fn clear(&mut self) {
+        for slot in &mut self.buffers {
+            if !matches!(slot, Bound::Empty) {
+                *slot = Bound::Empty;
+            }
+        }
+        for slot in &mut self.textures {
+            if slot.is_some() {
+                *slot = None;
+            }
+        }
+        for slot in &mut self.samplers {
+            if slot.is_some() {
+                *slot = None;
+            }
+        }
+        self.copied = 0;
+        self.memoryless = 0;
     }
 
     /// Binds `texture` at `slot`, counting it where it is over a buffer in an image of its own,
@@ -1349,6 +1384,7 @@ impl CommandBuffer {
                     positions: pass.positions.is_some(),
                     ..Raster::default()
                 };
+                let tables = building.take_render_tables();
                 Ok(RenderCommandEncoder {
                     command_buffer: self.clone(),
                     core,
@@ -1357,7 +1393,7 @@ impl CommandBuffer {
                     deferred: None,
                     discard_allowed,
                     can_upgrade_own_inputs,
-                    tables: std::array::from_fn(|_| Tables::new()),
+                    tables,
                     memoryless: false,
                     pipeline: None,
                     base: None,
@@ -1458,6 +1494,56 @@ fn reached(t: &Target, reach: [u32; 2]) -> Reached<'_> {
     match t.writes_whole(reach) {
         true => Reached::Whole(texture),
         false => Reached::Texture(texture),
+    }
+}
+
+const INLINE_BARRIERS: usize = 12;
+
+/// Small stack-first buffer for per-pass image memory barriers, avoiding heap allocation on the
+/// common case of <= [`INLINE_BARRIERS`] moving attachments/resolves/stand-ins.
+struct InlineBarriers {
+    stack: [vk::ImageMemoryBarrier2<'static>; INLINE_BARRIERS],
+    len: usize,
+    spilled: Option<Vec<vk::ImageMemoryBarrier2<'static>>>,
+}
+
+impl InlineBarriers {
+    fn new() -> Self {
+        Self {
+            stack: [vk::ImageMemoryBarrier2::default(); INLINE_BARRIERS],
+            len: 0,
+            spilled: None,
+        }
+    }
+
+    fn push(&mut self, item: vk::ImageMemoryBarrier2<'static>) {
+        if let Some(vec) = &mut self.spilled {
+            vec.push(item);
+            return;
+        }
+        if self.len < INLINE_BARRIERS {
+            self.stack[self.len] = item;
+            self.len += 1;
+            return;
+        }
+        let mut vec = Vec::with_capacity(INLINE_BARRIERS * 2);
+        vec.extend_from_slice(&self.stack[..self.len]);
+        vec.push(item);
+        self.spilled = Some(vec);
+    }
+
+    fn extend(&mut self, iter: impl IntoIterator<Item = vk::ImageMemoryBarrier2<'static>>) {
+        for item in iter {
+            self.push(item);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.spilled.as_ref().map_or(self.len == 0, Vec::is_empty)
+    }
+
+    fn as_slice(&self) -> &[vk::ImageMemoryBarrier2<'static>] {
+        self.spilled.as_deref().unwrap_or(&self.stack[..self.len])
     }
 }
 
@@ -1579,6 +1665,13 @@ fn begin(
             }
         }
     }
+    for (c, slot) in descriptor.color_attachments.iter().zip(&pass.colors) {
+        if let (Some(original), Some(t)) = (&c.texture, slot) {
+            if original.hazard_id() != t.texture.hazard_id() {
+                building.keep_texture(original);
+            }
+        }
+    }
     if pass.resolving {
         for r in pass.resolves() {
             building.keep_texture(&r.texture);
@@ -1677,27 +1770,13 @@ fn begin(
     // The attachments and resolve textures the pass writes, marked after `pass_command`, which
     // may have split the recording at a signal: the marks are the pass's own segment's
     // (`crate::over::ManagedOvers`). YCbCr planes are marked in `end()` after the store draws.
-    for target in pass.targets() {
-        let layers = [
-            target.attachment.layer,
-            target.attachment.layer + pass.layers,
-        ];
-        if target.ycbcr.is_none() {
-            building.wrote_attachment_managed(&target.texture, target.attachment.level, layers);
-        } else {
-            building.shadow_invalidate_subresource(
-                target.texture.hazard_id(),
-                target.attachment.level,
-                layers,
-            );
-        }
-    }
-    for resolve in resolves() {
-        let layers = [
-            resolve.attachment.layer,
-            resolve.attachment.layer + pass.layers,
-        ];
-        building.wrote_attachment_managed(&resolve.texture, resolve.attachment.level, layers);
+    for texture in (pass
+        .targets()
+        .filter(|t| t.ycbcr.is_none())
+        .map(|t| &t.texture))
+    .chain(resolves().map(|r| &r.texture))
+    {
+        building.wrote_texture_managed(texture);
     }
     // Marked after `pass_command`, as a blit's copy marks them, in one walk of the attachments,
     // resolve textures and chroma planes: each in Shared memory is the pass's to write
@@ -1740,11 +1819,11 @@ fn begin(
                 command,
                 &vk::DependencyInfo::default()
                     .memory_barriers(&earlier)
-                    .image_memory_barriers(&away),
+                    .image_memory_barriers(away.as_slice()),
             );
         }
         building.count(Metric::PassStartBarriers);
-        building.count_by(Metric::HomeMoves, home_moves(&away));
+        building.count_by(Metric::HomeMoves, home_moves(away.as_slice()));
     }
     // A stand-in the pass loads takes the plane's render area, after the barrier that ordered
     // the plane's earlier writes before it, and then moves to the attachment layout: a copy Metal
@@ -3653,9 +3732,6 @@ impl RenderCommandEncoder {
         for shadowed in &mut self.shadowed {
             shadowed.held.written();
         }
-        if let Some(building) = self.building.as_deref_mut() {
-            building.shadow_invalidate_all();
-        }
     }
 
     /// Where a copy back the encoder's work took before or inside its rendering left the pass's
@@ -3696,19 +3772,8 @@ impl RenderCommandEncoder {
             )
         });
         building.overs_after(reached, false);
-        for target in pass.targets().filter(|t| t.ycbcr.is_none()) {
-            let layers = [
-                target.attachment.layer,
-                target.attachment.layer + pass.layers,
-            ];
-            building.wrote_attachment_managed(&target.texture, target.attachment.level, layers);
-        }
-        for resolve in resolves() {
-            let layers = [
-                resolve.attachment.layer,
-                resolve.attachment.layer + pass.layers,
-            ];
-            building.wrote_attachment_managed(&resolve.texture, resolve.attachment.level, layers);
+        for texture in textures() {
+            building.wrote_texture_managed(texture);
         }
     }
 
@@ -3827,6 +3892,10 @@ impl RenderCommandEncoder {
     /// ([`AttachmentReadCause::NoShadowView`]); [`Error::Vulkan`] where a shadow or a view cannot
     /// be made or the command buffer cannot record; [`Error::Quiesced`].
     fn shadow_copies(&mut self, reads: &[ShadowRead]) -> Result<(), Error> {
+        let pyramid = !self.pass_drew
+            && self.shadowed.is_empty()
+            && !self.pass.resolving
+            && matches!(reads, [read] if read.pyramid());
         // Every shadow first: a failure leaves what each holds as it was.
         let mut places = Vec::with_capacity(reads.len());
         for ShadowRead { texture, .. } in reads {
@@ -3842,18 +3911,14 @@ impl RenderCommandEncoder {
                         .find(|t| t.texture.hazard_id() == hazard)
                         .expect("an attachment a draw reads is one of its pass's");
                     let a = &target.attachment;
-                    let same = texture.shadow_format() == Some(a.format);
+                    let cleared = target.clear_color().filter(|color| {
+                        texture.shadow_format().is_some_and(|shadow_format| {
+                            shadow_clear_equivalent(shadow_format, a.format, color)
+                        })
+                    });
                     let resolved = self.pass.resolving
                         && (self.pass.resolves()).any(|r| r.attachment.image == a.image);
-                    let trackable = texture.shadow_trackable() && !resolved;
-                    let held = if trackable {
-                        let building = (self.building.as_deref()).expect(
-                            "an encoder holds its command buffer's recording until it ends",
-                        );
-                        Held::seeded(building.shadow_clean_for(hazard))
-                    } else {
-                        Held::default()
-                    };
+
                     self.shadowed.push(Shadowed {
                         hazard,
                         image: a.image,
@@ -3863,10 +3928,9 @@ impl RenderCommandEncoder {
                         layout: target.layout,
                         home: a.home,
                         texel: target.texture.texel_bytes(),
-                        held,
-                        cleared: target.clear_color().filter(|_| same),
+                        held: Held::default(),
+                        cleared,
                         resolved,
-                        trackable,
                     });
                     self.shadowed.len() - 1
                 }
@@ -3874,18 +3938,31 @@ impl RenderCommandEncoder {
             places.push(place);
         }
         // Each shadow's reads, each with whether it is at the fragment's own pixel, planned
-        // together: one copy's regions share no texel.
-        let mut reading: Vec<Vec<(Area, bool)>> = vec![Vec::new(); self.shadowed.len()];
-        for (read, &place) in reads.iter().zip(&places) {
-            reading[place].extend(read.areas.iter().map(|&area| (area, read.own_pixel)));
-        }
-        let planned: Vec<Vec<Planned>> = (self.shadowed.iter_mut())
-            .zip(&reading)
-            .map(|(s, reads)| match reads.is_empty() {
+        // together: one copy's regions share no texel. Reuse one scratch buffer across shadows.
+        let mut reading: Vec<(Area, bool)> = Vec::new();
+        let mut planned: Vec<Vec<Planned>> = Vec::with_capacity(self.shadowed.len());
+        for (slot, s) in self.shadowed.iter_mut().enumerate() {
+            reading.clear();
+            for (read, &place) in reads.iter().zip(&places) {
+                if place == slot {
+                    reading.extend(read.areas.iter().map(|&area| (area, read.own_pixel)));
+                }
+            }
+            planned.push(match reading.is_empty() {
                 true => Vec::new(),
-                false => s.held.plan(reads),
-            })
-            .collect();
+                false => s.held.plan(&reading),
+            });
+        }
+        // The previous pass could change its rendered level, and this pass's load
+        // can change the new one. Leave both to the usual copy or clear. The shadow
+        // already holds the rest, including levels the bounded area lists forget.
+        if pyramid {
+            let previous = self.building().shadow_levels;
+            let s = &self.shadowed[0];
+            if let Some((_, last)) = previous.filter(|&(shadow, _)| shadow == s.shadow) {
+                planned[0].retain(|p| p.area.level == last || p.area.level == s.rendered.0);
+            }
+        }
         if planned.iter().all(Vec::is_empty) {
             return Ok(());
         }
@@ -3991,30 +4068,8 @@ impl RenderCommandEncoder {
             core.counters.attachment_read_copied(count, &copied_bytes);
             Ok(())
         })?;
-        // Record copied non-rendered subresources so later passes in this command buffer (such as
-        // mipmap downsample chains) skip re-copying unmodified levels/layers.
-        let pass = &self.pass;
-        let building = (self.building.as_deref_mut())
-            .expect("an encoder holds its command buffer's recording until it ends");
-        for (s, plan) in self.shadowed.iter().zip(&planned) {
-            if !s.trackable || plan.is_empty() {
-                continue;
-            }
-            let clean = plan.iter().map(|copy| copy.area).filter(|area| {
-                !pass.targets().any(|t| {
-                    t.texture.hazard_id() == s.hazard
-                        && area.level == t.attachment.level
-                        && area.layers[0] < t.attachment.layer + pass.layers
-                        && t.attachment.layer < area.layers[1]
-                }) && !(pass.resolving
-                    && pass.resolves().any(|r| {
-                        r.texture.hazard_id() == s.hazard
-                            && area.level == r.attachment.level
-                            && area.layers[0] < r.attachment.layer + pass.layers
-                            && r.attachment.layer < area.layers[1]
-                    }))
-            });
-            building.shadow_record_clean(s.hazard, clean);
+        if pyramid {
+            self.shadowed[0].held.pyramid = true;
         }
         Ok(())
     }
@@ -4156,14 +4211,14 @@ impl RenderCommandEncoder {
     pub fn use_heap(&mut self, heap: BlockId) -> Result<(), Error> {
         let building = self.building();
         let block = building.device.block(heap)?;
-        building.declare_heap(&block);
+        let index = building.declare_heap(&block);
         let unmoved = alias::unmoved(building.device.core(), heap);
         let uses = alias::uses(unmoved.iter().map(|place| (Some(place), Access::Read)));
         if !uses.is_empty() {
             // A read moves nothing in place, so the rendering goes on.
             building.aliases(&uses, true)?;
         }
-        if self.declared.heaps.insert(block) {
+        if self.declared.heaps.insert(heap, index) {
             // An attachment in the heap that the pass holds out of its home layout.
             self.declared.held |= (self.pass.held())
                 .any(|attachment| TextureObject::object(attachment).heap_block() == Some(heap));
@@ -5036,7 +5091,11 @@ impl RenderCommandEncoder {
         if let Some(base) = &self.base {
             let floats = base.inner.compiled.draws.handle_float_images;
             if floats {
-                self.declared.heaps.check_float_handles()?;
+                let building = (self.building.as_deref())
+                    .expect("an encoder holds its command buffer's recording until it ends");
+                self.declared
+                    .heaps
+                    .check_float_handles(building.kept_blocks())?;
             }
             let live = |gauge| floats && self.core.counters.live(gauge) > 0;
             let handles = (live(Gauge::ChromaTextures), live(Gauge::TwoPlaneTextures));
@@ -5121,15 +5180,18 @@ impl RenderCommandEncoder {
         {
             self.pixel_owed = true;
             self.owed |= !self.pixel_regions();
-            let colors = &self.pass.colors;
-            for shadowed in &mut self.shadowed {
-                if draws
-                    .fetched
-                    .iter()
-                    .filter_map(|&color| colors.get(color as usize)?.as_ref())
-                    .any(|target| target.texture.hazard_id() == shadowed.hazard)
-                {
-                    shadowed.barrier();
+            if !self.shadowed.is_empty() {
+                for shadowed in &mut self.shadowed {
+                    let hit = draws.fetched.iter().any(|&color| {
+                        self.pass
+                            .colors
+                            .get(color as usize)
+                            .and_then(Option::as_ref)
+                            .is_some_and(|target| target.texture.hazard_id() == shadowed.hazard)
+                    });
+                    if hit {
+                        shadowed.barrier();
+                    }
                 }
             }
         }
@@ -5381,22 +5443,6 @@ impl RenderCommandEncoder {
         }
         if self.facts.host {
             building.wrote_host();
-        }
-        if (writes_memory || commands) && !building.shadow_clean_empty() {
-            if commands
-                || (self.pipeline.as_ref())
-                    .is_some_and(|state| state.inner.compiled.draws.writes_unbound)
-            {
-                building.shadow_invalidate_all();
-            } else if let Some(state) = &self.pipeline {
-                for &(table, slot, access) in &state.inner.compiled.draws.textures {
-                    if access.writes() {
-                        if let Some(texture) = self.tables[table].texture(slot) {
-                            building.shadow_invalidate_image(texture.hazard_id());
-                        }
-                    }
-                }
-            }
         }
         // A state whose functions may reach a resource no encoder call named, and an execution
         // of an indirect command buffer's commands, hold every release committed after this
@@ -6177,9 +6223,9 @@ impl RenderCommandEncoder {
     /// stage: its element is the one a slot that reaches neither names.
     ///
     /// A colour attachment the fragment function reads (`Draws::fetched`) is read so through its
-    /// texture, at the fragment's own pixel, and an `RGB10A8_2P_XR10` one whose alpha it reads
-    /// (`Draws::planes_fetched`) through its alpha plane's set-2 element too, the plane at home in
-    /// the feedback layout, in which the pass renders it.
+    /// texture or its input attachment at the fragment's own pixel. An `RGB10A8_2P_XR10`
+    /// colour's alpha comes from the plane's set-2 element at home in the feedback layout
+    /// (`Draws::planes_fetched`), or from the plane's own input where the pass takes both.
     ///
     /// Err: [`Gap::Draw`] of [`DrawKind::AttachmentRead`] for a read the device cannot make, its
     /// [`AttachmentReadCause`] naming why, and of [`DrawKind::FetchedAttachment`] for a colour
@@ -6329,11 +6375,12 @@ impl RenderCommandEncoder {
             // Without the loop, a colour the pass renders as its own input attachment, which the
             // function reads through that input where its word says so, is read in place: where
             // its image holds the format itself, so the input, an attachment view, reads what the
-            // element reads (or its alpha in red, which the read moves to alpha, or `BGR10_XR`,
-            // `BGRA10_XR` and `RGB10A8_2P_XR10`'s UNORM codes, with `BGRA10_XR`'s red and blue
-            // swapped in the shader and `RGB10A8_2P_XR10`'s alpha plane read from its own input
-            // attachment).
-            // A supported tile image can also supply the value without a layout change.
+            // element reads. The shader moves an alpha held in red, or exchanges red and blue
+            // and supplies alpha one when decoding `BGR10_XR_sRGB`. A two-plane XR10 fetch decodes
+            // the colour codes and may take alpha from its own input. On a device with coherent
+            // tile-image reads (`Core::tile_image_color_read`), a colour attachment the
+            // pass renders itself, not through a stand-in, of one plane, is read so through its
+            // tile image, which needs no usage and no layout of its image.
             let held = target.texture.emulation();
             let in_place_emulation = matches!(
                 held,
@@ -7316,16 +7363,18 @@ impl RenderCommandEncoder {
         // in GENERAL. The store draws and the converted-plane dispatch both read that image.
         let begun = self.begun;
         let stored = |t: &Target| begun && t.ycbcr.as_deref().is_some_and(|y| y.store);
-        let mut back: Vec<vk::ImageMemoryBarrier2> = (self.pass.targets())
-            .filter(|t| t.moves() || stored(t))
-            .filter(|t| !moved.iter().any(|m| m.hazard == t.texture.hazard_id()))
-            .map(|t| t.barrier(t.layout, t.attachment.home))
-            .chain(
-                moved
-                    .iter()
-                    .map(|m| layout_barrier(m.image, m.whole, looped, m.home)),
-            )
-            .collect();
+        let mut back = InlineBarriers::new();
+        back.extend(
+            (self.pass.targets())
+                .filter(|t| t.moves() || stored(t))
+                .filter(|t| !moved.iter().any(|m| m.hazard == t.texture.hazard_id()))
+                .map(|t| t.barrier(t.layout, t.attachment.home))
+                .chain(
+                    moved
+                        .iter()
+                        .map(|m| layout_barrier(m.image, m.whole, looped, m.home)),
+                ),
+        );
         if self.pass.resolving {
             back.extend(
                 (self.pass.resolves())
@@ -7376,11 +7425,11 @@ impl RenderCommandEncoder {
                     self.command,
                     &vk::DependencyInfo::default()
                         .memory_barriers(&later)
-                        .image_memory_barriers(&back),
+                        .image_memory_barriers(back.as_slice()),
                 );
             }
             building.count(Metric::PassHomeBarriers);
-            building.count_by(Metric::HomeMoves, home_moves(&back));
+            building.count_by(Metric::HomeMoves, home_moves(back.as_slice()));
         }
         // A resolve into a resolve image copies its render area into the buffer's bytes, at the
         // texture's pitch, after the barrier that moved the image home; the barrier that orders
@@ -7531,6 +7580,15 @@ impl RenderCommandEncoder {
                 building.owe_pass_copy();
             }
         }
+        let mut tables = std::mem::take(&mut self.tables);
+        for table in &mut tables {
+            table.clear();
+        }
+        building.put_render_tables(tables);
+        building.shadow_levels = match self.shadowed.as_slice() {
+            [s] if s.held.pyramid => Some((s.shadow, s.rendered.0)),
+            _ => None,
+        };
         self.command_buffer.close_encoder(building);
     }
 }
@@ -8260,6 +8318,266 @@ mod scissor_tests {
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod inline_barriers_tests {
+    use super::{InlineBarriers, INLINE_BARRIERS};
+    use ash::vk;
+
+    #[test]
+    fn inline_and_spilled_preserve_order_without_losing_items() {
+        let mut buf = InlineBarriers::new();
+        assert!(buf.is_empty());
+        assert!(buf.as_slice().is_empty());
+
+        for i in 0..INLINE_BARRIERS as u32 {
+            let b = vk::ImageMemoryBarrier2::default().src_queue_family_index(i);
+            buf.push(b);
+        }
+        assert!(buf.spilled.is_none());
+        assert_eq!(buf.as_slice().len(), INLINE_BARRIERS);
+
+        // Spill past the stack capacity and keep pushing.
+        for i in INLINE_BARRIERS as u32..(INLINE_BARRIERS as u32 + 5) {
+            let b = vk::ImageMemoryBarrier2::default().src_queue_family_index(i);
+            buf.push(b);
+        }
+        assert!(buf.spilled.is_some());
+        let got: Vec<u32> = buf
+            .as_slice()
+            .iter()
+            .map(|b| b.src_queue_family_index)
+            .collect();
+        let want: Vec<u32> = (0..(INLINE_BARRIERS as u32 + 5)).collect();
+        assert_eq!(got, want);
+    }
+}
+
+#[cfg(test)]
+mod render_table_reuse_tests {
+    use super::Tables;
+    use crate::encoder::{BUFFER_SLOTS, SAMPLER_SLOTS, TEXTURE_SLOTS};
+
+    #[test]
+    fn clear_preserves_backing_allocations_and_resets_flags() {
+        let mut table = Tables::new();
+        let b_ptr = table.buffers.as_ptr();
+        let t_ptr = table.textures.as_ptr();
+        let s_ptr = table.samplers.as_ptr();
+        table.copied = 3;
+        table.memoryless = 0b101;
+        table.clear();
+        assert_eq!(table.buffers.len(), BUFFER_SLOTS as usize);
+        assert_eq!(table.textures.len(), TEXTURE_SLOTS as usize);
+        assert_eq!(table.samplers.len(), SAMPLER_SLOTS as usize);
+        assert_eq!(table.buffers.as_ptr(), b_ptr);
+        assert_eq!(table.textures.as_ptr(), t_ptr);
+        assert_eq!(table.samplers.as_ptr(), s_ptr);
+        assert_eq!(table.copied, 0);
+        assert_eq!(table.memoryless, 0);
+        assert!(Tables::default().buffers.is_empty());
+    }
+}
+
+/// Number of leading sRGB-encoded channels when `a` and `b` are 8-bit sRGB/UNORM twins with
+/// identical channel layout; `None` for any other pair.
+fn srgb_unorm_twin_channels(a: vk::Format, b: vk::Format) -> Option<usize> {
+    use vk::Format as F;
+    match (a, b) {
+        (F::R8G8B8A8_UNORM, F::R8G8B8A8_SRGB)
+        | (F::R8G8B8A8_SRGB, F::R8G8B8A8_UNORM)
+        | (F::B8G8R8A8_UNORM, F::B8G8R8A8_SRGB)
+        | (F::B8G8R8A8_SRGB, F::B8G8R8A8_UNORM)
+        | (F::A8B8G8R8_UNORM_PACK32, F::A8B8G8R8_SRGB_PACK32)
+        | (F::A8B8G8R8_SRGB_PACK32, F::A8B8G8R8_UNORM_PACK32) => Some(3),
+        (F::R8G8_UNORM, F::R8G8_SRGB) | (F::R8G8_SRGB, F::R8G8_UNORM) => Some(2),
+        (F::R8_UNORM, F::R8_SRGB) | (F::R8_SRGB, F::R8_UNORM) => Some(1),
+        _ => None,
+    }
+}
+
+/// Whether `vkCmdClearColorImage` with `color` on a shadow of `shadow_format` writes the exact
+/// same bytes as clearing an attachment of `attachment_format` with `color`.
+///
+/// Same-format clears are always equivalent. For 8-bit sRGB/UNORM twins, Vulkan guarantees exact
+/// bit-identical encoding at the clamped endpoints (`<= 0.0` -> `0x00`, `>= 1.0` -> `0xFF`) for
+/// every sRGB-encoded channel while keeping alpha linear in both formats (rejecting `NaN` in
+/// alpha on 4-channel twins). Intermediate values in `(0.0, 1.0)` and `NaN` stay on the copy path
+/// to avoid driver-dependent 1-LSB rounding drift at quantization boundaries.
+fn shadow_clear_equivalent(
+    shadow_format: vk::Format,
+    attachment_format: vk::Format,
+    color: &vk::ClearColorValue,
+) -> bool {
+    if shadow_format == attachment_format {
+        return true;
+    }
+    let Some(srgb_channels) = srgb_unorm_twin_channels(shadow_format, attachment_format) else {
+        return false;
+    };
+    // SAFETY: `srgb_unorm_twin_channels` matches only 8-bit normalized float-cleared formats, for
+    // which `pass::clear_color` initializes `color.float32`.
+    let rgba = unsafe { color.float32 };
+    rgba[..srgb_channels].iter().all(|&c| c <= 0.0 || c >= 1.0)
+        && (srgb_channels < 3 || !rgba[3].is_nan())
+}
+
+#[cfg(test)]
+mod shadow_clear_twin_tests {
+    use super::*;
+
+    fn rgba(v: [f32; 4]) -> vk::ClearColorValue {
+        vk::ClearColorValue { float32: v }
+    }
+
+    #[test]
+    fn same_format_always_equivalent() {
+        let mid = rgba([0.25, 0.5, 0.75, 0.5]);
+        assert!(shadow_clear_equivalent(
+            vk::Format::B8G8R8A8_SRGB,
+            vk::Format::B8G8R8A8_SRGB,
+            &mid,
+        ));
+        assert!(shadow_clear_equivalent(
+            vk::Format::R8G8B8A8_UNORM,
+            vk::Format::R8G8B8A8_UNORM,
+            &mid,
+        ));
+    }
+
+    #[test]
+    fn srgb_unorm_twins_accept_endpoints_with_any_valid_linear_alpha() {
+        let rgba_pairs = [
+            (vk::Format::R8G8B8A8_UNORM, vk::Format::R8G8B8A8_SRGB),
+            (vk::Format::R8G8B8A8_SRGB, vk::Format::R8G8B8A8_UNORM),
+            (vk::Format::B8G8R8A8_UNORM, vk::Format::B8G8R8A8_SRGB),
+            (vk::Format::B8G8R8A8_SRGB, vk::Format::B8G8R8A8_UNORM),
+            (
+                vk::Format::A8B8G8R8_UNORM_PACK32,
+                vk::Format::A8B8G8R8_SRGB_PACK32,
+            ),
+            (
+                vk::Format::A8B8G8R8_SRGB_PACK32,
+                vk::Format::A8B8G8R8_UNORM_PACK32,
+            ),
+        ];
+        for (a, b) in rgba_pairs {
+            for clear in [
+                [0.0, 0.0, 0.0, 0.0],
+                [-0.0, 0.0, 0.0, -0.0],
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0, 1.0, 1.0, 1.0],
+                [1.0, 0.0, 1.0, 0.37],
+                [-0.5, 1.5, 0.0, 0.5],
+                [0.0, 1.0, 0.0, -0.25],
+                [1.0, 1.0, 0.0, 1.75],
+                [f32::NEG_INFINITY, f32::INFINITY, 0.0, 1.0],
+                [0.0, 1.0, 0.0, f32::INFINITY],
+                [0.0, 1.0, 0.0, f32::NEG_INFINITY],
+            ] {
+                assert!(
+                    shadow_clear_equivalent(a, b, &rgba(clear)),
+                    "expected equivalent for {}/{} clear={clear:?}",
+                    a.as_raw(),
+                    b.as_raw(),
+                );
+            }
+        }
+
+        for (a, b) in [
+            (vk::Format::R8G8_UNORM, vk::Format::R8G8_SRGB),
+            (vk::Format::R8G8_SRGB, vk::Format::R8G8_UNORM),
+        ] {
+            for clear in [
+                [0.0, 0.0, 0.5, 0.5],
+                [1.0, 0.0, 0.25, f32::NAN],
+                [-0.0, 1.5, 0.0, 0.0],
+            ] {
+                assert!(
+                    shadow_clear_equivalent(a, b, &rgba(clear)),
+                    "expected R8G8 equivalent for {}/{} clear={clear:?}",
+                    a.as_raw(),
+                    b.as_raw(),
+                );
+            }
+        }
+
+        for (a, b) in [
+            (vk::Format::R8_UNORM, vk::Format::R8_SRGB),
+            (vk::Format::R8_SRGB, vk::Format::R8_UNORM),
+        ] {
+            for clear in [
+                [0.0, 0.5, 0.5, 0.5],
+                [1.0, 0.25, 0.75, f32::NAN],
+                [-0.25, 0.0, 0.0, 0.0],
+            ] {
+                assert!(
+                    shadow_clear_equivalent(a, b, &rgba(clear)),
+                    "expected R8 equivalent for {}/{} clear={clear:?}",
+                    a.as_raw(),
+                    b.as_raw(),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn srgb_unorm_twins_reject_intermediate_rgb_and_nan() {
+        for clear in [
+            [0.5, 0.0, 0.0, 1.0],
+            [0.0, 0.003_130_8, 0.0, 1.0],
+            [0.0, 0.0, 0.214_041_14, 1.0],
+            [f32::NAN, 0.0, 0.0, 1.0],
+            [0.0, f32::NAN, 0.0, 1.0],
+            [0.0, 0.0, f32::NAN, 1.0],
+            [0.0, 0.0, 0.0, f32::NAN],
+        ] {
+            assert!(!shadow_clear_equivalent(
+                vk::Format::B8G8R8A8_UNORM,
+                vk::Format::B8G8R8A8_SRGB,
+                &rgba(clear),
+            ));
+            assert!(!shadow_clear_equivalent(
+                vk::Format::B8G8R8A8_SRGB,
+                vk::Format::B8G8R8A8_UNORM,
+                &rgba(clear),
+            ));
+        }
+
+        for clear in [
+            [0.5, 0.0, 0.0, 1.0],
+            [0.0, 0.5, 0.0, 1.0],
+            [0.0, f32::NAN, 0.0, 1.0],
+        ] {
+            assert!(!shadow_clear_equivalent(
+                vk::Format::R8G8_UNORM,
+                vk::Format::R8G8_SRGB,
+                &rgba(clear),
+            ));
+        }
+        for clear in [[0.5, 0.0, 0.0, 1.0], [f32::NAN, 0.0, 0.0, 1.0]] {
+            assert!(!shadow_clear_equivalent(
+                vk::Format::R8_UNORM,
+                vk::Format::R8_SRGB,
+                &rgba(clear),
+            ));
+        }
+    }
+
+    #[test]
+    fn non_twin_formats_rejected() {
+        let zero = rgba([0.0, 0.0, 0.0, 0.0]);
+        for (a, b) in [
+            (vk::Format::R8G8B8A8_UNORM, vk::Format::B8G8R8A8_SRGB),
+            (vk::Format::R8G8_UNORM, vk::Format::R8G8B8A8_SRGB),
+            (vk::Format::R8_UNORM, vk::Format::R8G8_SRGB),
+            (vk::Format::R8G8B8A8_UNORM, vk::Format::R8G8B8A8_SNORM),
+            (vk::Format::B8G8R8A8_SRGB, vk::Format::R32_UINT),
+        ] {
+            assert!(!shadow_clear_equivalent(a, b, &zero));
         }
     }
 }

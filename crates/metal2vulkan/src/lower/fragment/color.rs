@@ -28,19 +28,19 @@
 //! invocations read the function's pixel inputs where Metal does or refuse them, and refuse a stage
 //! compiled for another sample count.
 //!
-//! **A `BGR10_XR`, `BGRA10_XR` or `RGB10A8_2P_XR10` attachment** is the UNORM image of its bits
+//! **A `BGR10_XR`, `BGR10_XR_sRGB`, `BGRA10_XR` or `RGB10A8_2P_XR10` attachment** is the UNORM image of its bits
 //! (`LoweringInputs::extended_unorm_colors`), whose element the read fetches as it does any other
 //! and decodes: each lane's code, clamped as Metal's tile clamps it, its value rounded to `half`
 //! (`texture::extended_unorm::fetched`). Metal's tile holds the attachment as the `half` each draw
 //! or clear of the pass wrote and rounds it to a code only at the store, where the image holds the
 //! code of each draw: the function records `PrecisionNote::ExtendedRangeFetch`. A read of an
 //! `RGB10A8_2P_XR10` attachment whose function may use its alpha lane ([`reads_alpha_lane`])
-//! reads that lane from the attachment's alpha plane too: its set-2 element, which the consumer
-//! pushes (`PushField::FetchedPlane`) and which holds the plane in the attachment feedback layout,
-//! fetched at the same pixel, its byte's value rounded to `half` ([`plane_alpha`]); Metal's tile
+//! reads that lane from the alpha plane, either its set-2 element in the feedback layout
+//! (`PushField::FetchedPlane`) or its own input attachment when the subpass takes both planes.
+//! Both read the byte at the fragment's pixel and round to `half` ([`plane_alpha`]). Metal's tile
 //! holds the `half` the draw wrote there too, so the read is within half a byte step of it, under
-//! the same note. A device without the attachment feedback loop refuses it, as needing
-//! `VkFeature::AttachmentFeedbackLoopLayout`, at the attachment; a read of such an attachment
+//! the same note. With neither form the function needs `VkFeature::AttachmentFeedbackLoopLayout`.
+//! A read of such an attachment
 //! through a 2D array view is not implemented (`Feature::Format`, its cause
 //! `FormatCause::TwoPlaneAlphaRead`, at the attachment). An integer read of one is Metal's
 //! pipeline error.
@@ -223,7 +223,22 @@ pub(super) fn select_param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<Co
     {
         return Err(not_lowered());
     }
-    if !known.iter().any(|c| c.color == color) {
+    plan_fetch(cx, color, form, (plane, plane_input))?;
+    Ok(input)
+}
+
+/// Plan the attachment read shared by a color input and a shader blend. Either can
+/// be the first use of the attachment. Both take the same word and sample. `plane` is whether a
+/// two-plane colour's read takes its alpha from the alpha plane, and `plane_input` that plane's
+/// input attachment where the subpass reads it in place (`extended_unorm_read`); `(false, None)`
+/// for a one-plane colour.
+pub(crate) fn plan_fetch(
+    cx: &mut SelectCx<'_>,
+    color: u32,
+    form: Form,
+    (plane, plane_input): (bool, Option<u32>),
+) -> Result<(), Error> {
+    if !cx.families.fragment.texture_fetches.contains_key(&color) {
         let class = texture_class(cx, color, form);
         cx.families.fragment.texture_fetches.insert(color, class);
         let texels = class.sampled_type;
@@ -237,18 +252,12 @@ pub(super) fn select_param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<Co
     if let (Some(class), Some(&input)) = (class, cx.inputs.input_attachments.get(&color)) {
         // A two-plane colour can read in place only when its alpha is an input too.
         // With the feedback loop the alpha comes from the second-plane array instead.
+        // Red and blue exchanged in an XR image are exchanged back by the read itself
+        // (`fragment::input::color_texel`).
         if !class.arrayed && (!plane || plane_input.is_some()) && class.sampled_type == input {
-            let swizzle = if cx.inputs.alpha_in_red_colors.contains(&color) {
-                super::InPlaceSwizzle::AlphaInRed
-            } else if cx
-                .inputs
-                .extended_unorm_colors
-                .get(&color)
-                .is_some_and(|e| e.pixel_format == crate::metal::PixelFormat::BGRA10XR)
-            {
-                super::InPlaceSwizzle::SwapRb
-            } else {
-                super::InPlaceSwizzle::Identity
+            let swizzle = match cx.inputs.alpha_in_red_colors.contains(&color) {
+                true => super::InPlaceSwizzle::AlphaInRed,
+                false => super::InPlaceSwizzle::Identity,
             };
             cx.families.fragment.in_place_colors.insert(color, swizzle);
             cx.families.fragment.inputs.insert(color, input);
@@ -290,17 +299,18 @@ pub(super) fn select_param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<Co
         cx.families.stage_io.interface.decoded_fetches.insert(color);
     }
     super::fetch::plan_sample(cx)?;
-    Ok(input)
+    Ok(())
 }
 
-/// Plan the read of color input `b` of `form` of attachment `color`, a `BGR10_XR`, `BGRA10_XR` or
+/// Plan the read of color input `b` of `form` of attachment `color`, either `BGR10_XR` format, `BGRA10_XR` or
 /// `RGB10A8_2P_XR10` attachment `e` held as the UNORM codes of its bits: the fields its texel's
-/// decode reads (module docs). The function records `PrecisionNote::ExtendedRangeFetch` and its
+/// decode reads (module docs). The function records `PrecisionNote::ExtendedRangeFetch` and,
+/// for the signed sRGB transfer, `PrecisionNote::DevicePackConversion`. Its
 /// interface names the attachment among its extended-range colors, which link holds to the
 /// pipeline's (`color_writes::check`), and whether the read takes its alpha from the attachment's
 /// alpha plane: a read of an `RGB10A8_2P_XR10` attachment that may use its alpha lane. An integer
-/// read is Metal's pipeline error. Such an alpha read needs the attachment feedback loop, in which
-/// the alpha plane is at home (`VkFeature::AttachmentFeedbackLoopLayout`), and is not implemented
+/// read is Metal's pipeline error. An alpha read needs both inputs of the subpass or the
+/// attachment feedback loop, and is not implemented
 /// through a 2D array view (`LoweringInputs::arrayed_fetches`, naming
 /// `FormatCause::TwoPlaneAlphaRead`): the second-plane array's elements are 2D views.
 fn extended_unorm_read(
@@ -333,6 +343,9 @@ fn extended_unorm_read(
     if plane && !has_loop && plane_input.is_none() {
         let refused = Unsupported::needs(Feature::FramebufferFetch, Capability::Feature(looped));
         return Err(refused.at_attachment(Attachment::Color(color)).into());
+    };
+    if e.pixel_format == crate::metal::PixelFormat::BGR10XRSRGB {
+        cx.precision.insert(PrecisionNote::DevicePackConversion);
     }
     cx.precision.insert(PrecisionNote::ExtendedRangeFetch);
     let io = &mut cx.families.stage_io.interface;
@@ -574,7 +587,7 @@ fn fetched_plane(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, color: u32) 
 /// the invocation's sample for a per-sample function; for a color read in place
 /// (`FragmentPlan::in_place_colors`), its input attachment's where its pushed word's bit 31 is set
 /// (`fragment::input`).
-pub(super) fn input_texel<'c>(
+pub(crate) fn input_texel<'c>(
     cx: &mut EmitCx<'c>,
     fb: &mut FunctionBuilder<'_>,
     color: u32,

@@ -442,7 +442,9 @@ mod on_device {
                 .profile()
                 .descriptors()
                 .null_descriptor;
-            with_arrays_layout(layout_counts(), occupancy, |info| {
+            let mut counts = layout_counts();
+            counts[crate::arrays::SAMPLED_BINDING as usize] += device.core().arrays.fetch_elements;
+            with_arrays_layout(counts, occupancy, |info| {
                 // SAFETY: the device is live, with the floor's features.
                 unsafe { supported(raw, info, 1) }
             })
