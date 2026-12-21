@@ -73,6 +73,7 @@ fn recommendations_are_closed_fixed_points_on_every_committed_profile() {
             VkFeature::ShaderFmaFloat32,
             VkFeature::ShaderFloat8,
             VkFeature::ShaderImageInt64Atomics,
+            VkFeature::RasterizationOrderColorAttachmentAccess,
             VkFeature::RasterizationOrderDepthAttachmentAccess,
             VkFeature::RasterizationOrderStencilAttachmentAccess,
         ];
@@ -81,6 +82,7 @@ fn recommendations_are_closed_fixed_points_on_every_committed_profile() {
             VkExtension::KhrShaderFma,
             VkExtension::ExtShaderFloat8,
             VkExtension::ExtShaderImageAtomicInt64,
+            VkExtension::ExtRasterizationOrderAttachmentAccess,
         ] {
             assert!(!rec.extensions.contains(&e), "{stem}: {e:?}");
         }
@@ -109,12 +111,10 @@ fn recommendations_are_closed_fixed_points_on_every_committed_profile() {
     assert!(m.extensions.contains(&VkExtension::KhrPortabilitySubset));
 }
 
-/// Ordered colour input reads (a shader blend of a 32-bit float colour the device cannot blend,
-/// and the runtime's ordered in-place reads) take raster order's colour feature wherever the
-/// device reports it, with or without the feedback loop and R32Float blending; its depth and
-/// stencil features stay off.
+/// Only an ordered subpass reading a 32-bit float destination of a shader blend
+/// needs raster order. None of the committed profiles requires this path.
 #[test]
-fn colour_order_is_enabled_where_reported_and_depth_and_stencil_order_never() {
+fn only_unblendable_r32_on_the_input_path_enables_colour_order() {
     let d = profile("lavapipe");
     let order = VkFeature::RasterizationOrderColorAttachmentAccess;
     let ext = VkExtension::ExtRasterizationOrderAttachmentAccess;
@@ -122,42 +122,51 @@ fn colour_order_is_enabled_where_reported_and_depth_and_stencil_order_never() {
     assert!(d
         .features
         .contains(&VkFeature::AttachmentFeedbackLoopLayout));
-    assert!(d
-        .formats
-        .supports(vk::Format::R32_SFLOAT, FormatUsage::ColorAttachmentBlend));
-    for (feedback, blend) in [(true, true), (true, false), (false, true), (false, false)] {
-        let mut desc = d.clone();
-        if !feedback {
-            desc.features
-                .remove(&VkFeature::AttachmentFeedbackLoopLayout);
-        }
-        if !blend {
-            let properties = desc
-                .formats
-                .formats
-                .get_mut(&vk::Format::R32_SFLOAT)
-                .unwrap();
-            properties.optimal_tiling = properties
-                .optimal_tiling
-                .difference(vk::FormatFeatureFlags2::COLOR_ATTACHMENT_BLEND);
-        }
-        let rec = desc.recommended_enables();
-        assert!(rec.features.contains(&order), "{feedback} {blend}");
-        assert!(rec.extensions.contains(&ext), "{feedback} {blend}");
-        assert!(!rec
-            .features
-            .contains(&VkFeature::RasterizationOrderDepthAttachmentAccess));
-        assert!(!rec
-            .features
-            .contains(&VkFeature::RasterizationOrderStencilAttachmentAccess));
-        let restricted = desc.clone().with_enabled(&rec).unwrap();
-        for description in [desc, restricted] {
+    for fmt in [
+        vk::Format::R32_SFLOAT,
+        vk::Format::R32G32_SFLOAT,
+        vk::Format::R32G32B32A32_SFLOAT,
+    ] {
+        assert!(d.formats.supports(fmt, FormatUsage::ColorAttachmentBlend));
+        for (feedback, blend) in [(true, true), (true, false), (false, true), (false, false)] {
+            let mut desc = d.clone();
+            if !feedback {
+                desc.features
+                    .remove(&VkFeature::AttachmentFeedbackLoopLayout);
+            }
+            if !blend {
+                let properties = desc.formats.formats.get_mut(&fmt).unwrap();
+                properties.optimal_tiling = properties
+                    .optimal_tiling
+                    .difference(vk::FormatFeatureFlags2::COLOR_ATTACHMENT_BLEND);
+            }
+            let rec = desc.recommended_enables();
             assert_eq!(
-                Device::from_queries(description)
-                    .unwrap()
-                    .required_enables(),
-                rec
+                rec.features.contains(&order),
+                !feedback && !blend,
+                "{fmt:?}"
             );
+            assert_eq!(
+                rec.extensions.contains(&ext),
+                !feedback && !blend,
+                "{fmt:?}"
+            );
+            assert!(!rec
+                .features
+                .contains(&VkFeature::RasterizationOrderDepthAttachmentAccess));
+            assert!(!rec
+                .features
+                .contains(&VkFeature::RasterizationOrderStencilAttachmentAccess));
+            let restricted = desc.clone().with_enabled(&rec).unwrap();
+            for description in [desc, restricted] {
+                assert_eq!(
+                    Device::from_queries(description)
+                        .unwrap()
+                        .required_enables(),
+                    rec,
+                    "{fmt:?}"
+                );
+            }
         }
     }
 }

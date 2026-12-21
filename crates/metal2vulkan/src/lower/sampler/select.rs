@@ -707,8 +707,9 @@ fn plane(dim: ImageDim) -> u8 {
     }
 }
 
-/// A texel offset: absent, zero (dropped), a constant within the device's range (`gather`
-/// selects the gather range), or a dynamic offset ([`dynamic_offset`]). A constant is the value
+/// A texel offset: absent, zero (dropped), a constant within the device's range, or a dynamic
+/// offset. A sample through a nearest constexpr pixel sampler (`centred`) moves its texel's
+/// centre. Other accesses take [`dynamic_offset`]. A constant is the value
 /// Metal applies for it ([`super::metal_offset`]). A cube takes none: Metal's cube `sample` and
 /// `gather` have no offset parameter and SPIR-V admits no offset on a cube image, so a set flag
 /// with a nonzero or dynamic offset there (malformed AIR) is `NotRepresentable`.
@@ -717,7 +718,7 @@ fn offset(
     ops: &Operands<'_>,
     present: bool,
     lanes: u8,
-    gather: bool,
+    centred: bool,
 ) -> Result<Option<Offset>, Error> {
     let Some(v) = ops.get(TexRole::Offset).filter(|_| present) else {
         return Ok(None);
@@ -729,7 +730,11 @@ fn offset(
     if ops.t.image.dim == ImageDim::Cube {
         return Err(Unsupported::not_representable(Feature::TexelOffset).into());
     }
+    let gather = matches!(ops.t.op, TexOp::Gather { .. });
     let Some(k) = k else {
+        if centred {
+            return Ok(Some(Offset::Centred(id(cx, v)?)));
+        }
         return dynamic_offset(cx, v, lanes, gather).map(Some);
     };
     in_device_range(cx, &k, gather)?;
@@ -748,7 +753,7 @@ fn offset(
 /// device's range (VUID-RuntimeSpirv-OpImageSample-06435/06436, gathers 06376/06377), so the
 /// device's range must contain all of Metal's. A nearest pixel sampler's fetch adds the offset to
 /// the texel coordinate instead (`fetch_offset`), and a constexpr pixel sampler's sample handed its
-/// texel's centre to that centre (`sample_offset`).
+/// texel's centre to that centre ([`offset`]).
 fn dynamic_offset(
     cx: &mut SelectCx<'_>,
     v: Value,
@@ -766,28 +771,6 @@ fn dynamic_offset(
     };
     count_arms(cx, &arms, gather)?;
     Ok(Offset::Dynamic(value, Some(arms)))
-}
-
-/// The texel offset of a sample ([`offset`]): through a static sampler `stat` whose texel's centre
-/// the sample is handed ([`texel_centre`]), a dynamic one moves the centre, on any profile
-/// ([`Offset::Centred`]). A cube takes no offset and scales no coordinate.
-fn sample_offset(
-    cx: &mut SelectCx<'_>,
-    ops: &Operands<'_>,
-    present: bool,
-    (stat, integer): (Option<SamplerRef>, bool),
-) -> Result<Option<Offset>, Error> {
-    let dim = ops.t.image.dim;
-    let lanes = plane(dim);
-    if let Some(v) = ops.get(TexRole::Offset).filter(|_| present) {
-        if dim != ImageDim::Cube
-            && metal_const_offset(cx, v, lanes).is_none()
-            && texel_centre(stat, integer)?
-        {
-            return Ok(Some(Offset::Centred(id(cx, v)?)));
-        }
-    }
-    offset(cx, ops, present, lanes, false)
 }
 
 /// The features a dynamic offset's `Offset` operand needs that the profile lacks: on a gather
@@ -1020,34 +1003,45 @@ fn min_lod(cx: &SelectCx<'_>, clamp: Option<ValueId>) -> Result<Option<ValueId>,
     Ok(Some(v))
 }
 
-/// Whether constexpr sampler `r` finds its texel on a texture of dimension `dim` exactly by a
-/// fetch: pixel coordinates (Metal then requires no mip filter and equal minification and
-/// magnification filters), nearest filtering, no anisotropy, and clamp-to-edge addressing on every
-/// plane axis. An `integer` texture is never filtered, so its sampler's filters read as nearest
-/// whatever they say (`metal::sampler::vk_sampler`). A pixel sampler that clamps to zero or to a
-/// border is not: its out-of-range texel (the zero's alpha, the border) depends on the bound pixel
-/// format.
-fn nearest_fetch(r: SamplerRef, dim: ImageDim, integer: bool) -> Result<bool, Error> {
-    let SamplerRef::Constexpr(words) = r else {
-        return Ok(false);
+/// The addressing of a constexpr pixel sampler that reads one texel at level zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NearestPixel {
+    /// Every axis clamps to the edge. A plain sample can fetch the clamped texel.
+    Edge,
+    /// The device applies the address mode. In particular, the border depends on the format.
+    Addressed,
+}
+
+/// An integer texture is always read nearest, whatever the sampler's filters
+/// (`metal::sampler::vk_sampler`). Decide once for the fetch, the coordinate and its offset.
+fn nearest_pixel(
+    sampler: SamplerArg,
+    dim: ImageDim,
+    integer: bool,
+) -> Result<Option<NearestPixel>, Error> {
+    let SamplerArg::Static(SamplerRef::Constexpr(words), Coordinates::Pixel) = sampler else {
+        return Ok(None);
     };
     let s = super::state_of(words)?;
+    let nearest = integer || (s.min_filter == Filter::Nearest && s.mag_filter == Filter::Nearest);
+    if !nearest || s.mip_filter != MipFilter::None || s.max_anisotropy > 1 {
+        return Ok(None);
+    }
     let axes = match dim {
         ImageDim::D1 => 1,
         ImageDim::D2 => 2,
         ImageDim::D3 => 3,
-        ImageDim::Cube | ImageDim::Buffer => return Ok(false),
+        ImageDim::Cube | ImageDim::Buffer => return Ok(None),
     };
     let edge = [s.address_s, s.address_t, s.address_r]
         .iter()
         .take(axes)
         .all(|m| *m == AddressMode::ClampToEdge);
-    let nearest = integer || (s.min_filter == Filter::Nearest && s.mag_filter == Filter::Nearest);
-    Ok(s.coordinates == Coordinates::Pixel
-        && nearest
-        && s.mip_filter == MipFilter::None
-        && s.max_anisotropy <= 1
-        && edge)
+    Ok(Some(if edge {
+        NearestPixel::Edge
+    } else {
+        NearestPixel::Addressed
+    }))
 }
 
 /// Select sampling call `call` of texture slot `index` through static sampler `sampler`: an
@@ -1498,10 +1492,7 @@ fn select_one(
         let kind = (shape.depth, integer, image.heap());
         super::bicubic::check(b, shape.dim, kind, sample)?;
     }
-    let fetch = match stat {
-        Some((r, _)) => nearest_fetch(r, shape.dim, integer)?,
-        None => false,
-    };
+    let nearest = nearest_pixel(sampler, shape.dim, integer)?;
     // The consumer makes every sampler normalized, and the shader scales a pixel sampler's
     // coordinates.
     let (op, form, class, tangled) = match t.op {
@@ -1546,7 +1537,7 @@ fn select_one(
         | TexOp::SampleGrad {
             compare: false,
             offset: has_offset,
-        } if fetch => {
+        } if nearest == Some(NearestPixel::Edge) => {
             let off = fetch_offset(cx, &ops, has_offset, lanes)?;
             let (form, class) = texel(t, if shape.depth { 1 } else { 4 })?;
             (
@@ -1616,7 +1607,7 @@ fn select_one(
                 _ => None,
             };
             let dref = compare_ref(cx, &ops, compare)?;
-            let off = sample_offset(cx, &ops, has_offset, (stat.map(|(r, _)| r), integer))?;
+            let off = offset(cx, &ops, has_offset, lanes, nearest.is_some())?;
             // An armed offset's switch holds no implicit level: the sample takes the fragment's
             // derivatives in its own position as gradients, Metal's bias scaling them
             // (`emit::sample_operands`).
@@ -1649,7 +1640,7 @@ fn select_one(
                 _ => return Err(cx.invariant("a gradient sample without gradients")),
             };
             let dref = compare_ref(cx, &ops, compare)?;
-            let off = sample_offset(cx, &ops, has_offset, (stat.map(|(r, _)| r), integer))?;
+            let off = offset(cx, &ops, has_offset, lanes, nearest.is_some())?;
             let (form, class) = texel(t, if shape.depth { 1 } else { 4 })?;
             // A cube's gradients are sampled with Metal's footprint, a near-equivalent: an
             // isotropic sampler's as its length, an anisotropic one's as its face gradients, a
@@ -1700,7 +1691,7 @@ fn select_one(
                 Some(C::W) => 3,
             };
             let dref = compare_ref(cx, &ops, compare)?;
-            let off = offset(cx, &ops, has_offset, lanes, true)?;
+            let off = offset(cx, &ops, has_offset, lanes, false)?;
             let (form, class) = texel(t, 4)?;
             (
                 SampleOp::Gather {
@@ -1834,7 +1825,7 @@ fn select_one(
         SamplerArg::Static(SamplerRef::Constexpr(_), Coordinates::Pixel) if !cube => Pixel::Always,
         _ => Pixel::None,
     };
-    let position = pixel_position(&op, pixel, stat.map(|(r, _)| r), integer)?;
+    let position = pixel_position(&op, pixel, nearest, integer);
     // A texel's centre is `floor(x) + 0.5`, whose `floor` reads a subnormal `x` as the device
     // does, where Metal's sampler reads its texel from `x` itself: the zero of either sign is
     // texel 0, and a negative subnormal texel -1. So does a pixel fetch's texel `floor(x) + k`,
@@ -2156,24 +2147,9 @@ fn centre_parts(mode: AddressMode) -> bool {
     }
 }
 
-/// Whether a sample through static sampler `stat`, of a texture whose texels are `integer` or not,
-/// is handed its texel's centre ([`PixelPosition::Texel`]): a constexpr pixel sampler that filters
-/// nearest (any filter of an integer texture), without a mip filter or anisotropy.
-fn texel_centre(stat: Option<SamplerRef>, integer: bool) -> Result<bool, Error> {
-    let Some(SamplerRef::Constexpr(words)) = stat else {
-        return Ok(false);
-    };
-    let s = super::state_of(words)?;
-    let nearest = integer || (s.min_filter == Filter::Nearest && s.mag_filter == Filter::Nearest);
-    Ok(s.coordinates == Coordinates::Pixel
-        && nearest
-        && s.mip_filter == MipFilter::None
-        && s.max_anisotropy <= 1)
-}
-
 /// What the device's normalized sampler is handed of the pixel coordinate of `op` through a sampler
-/// of pixel coordinates `pixel` (the static sampler `stat`, of a texture whose texels are `integer`
-/// or not):
+/// of pixel coordinates `pixel` (a constexpr nearest pixel sampler `nearest`, of a texture whose
+/// texels are `integer` or not):
 ///
 /// - a sample through a constexpr pixel sampler that filters nearest, without a mip filter or
 ///   anisotropy, or of an integer texture (which every filter reads nearest): its texel's centre;
@@ -2186,22 +2162,16 @@ fn texel_centre(stat: Option<SamplerRef>, integer: bool) -> Result<bool, Error> 
 fn pixel_position(
     op: &SampleOp,
     pixel: Pixel,
-    stat: Option<SamplerRef>,
+    nearest: Option<NearestPixel>,
     integer: bool,
-) -> Result<PixelPosition, Error> {
-    Ok(match (op, pixel, stat) {
-        (_, Pixel::None, _) => PixelPosition::Scaled,
-        (SampleOp::Sample { .. }, Pixel::Always, Some(SamplerRef::Constexpr(_))) => {
-            match texel_centre(stat, integer)? {
-                true => PixelPosition::Texel,
-                false => PixelPosition::Scaled,
-            }
-        }
-        (SampleOp::Sample { .. }, Pixel::Spec(_), _) if integer => PixelPosition::Texel,
-        (SampleOp::Sample { .. }, Pixel::Spec(_), _) => PixelPosition::TexelBySpec,
-        (SampleOp::Sample { .. }, Pixel::Heap(_), _) => PixelPosition::TexelByWord,
+) -> PixelPosition {
+    match (op, pixel) {
+        (SampleOp::Sample { .. }, Pixel::Always) if nearest.is_some() => PixelPosition::Texel,
+        (SampleOp::Sample { .. }, Pixel::Spec(_)) if integer => PixelPosition::Texel,
+        (SampleOp::Sample { .. }, Pixel::Spec(_)) => PixelPosition::TexelBySpec,
+        (SampleOp::Sample { .. }, Pixel::Heap(_)) => PixelPosition::TexelByWord,
         _ => PixelPosition::Scaled,
-    })
+    }
 }
 
 /// Whether sampling `op` through `sampler` may read one texel of one level: a 2D gather and a

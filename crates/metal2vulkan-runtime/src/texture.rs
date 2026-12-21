@@ -680,6 +680,12 @@ struct UnswizzledFetch {
 }
 
 impl UnswizzledFetch {
+    /// The fetch tail's element holding this texture's view in its natural components, made and
+    /// placed at the first ask: of the image itself where it is read in place (the feedback loop,
+    /// or a texture with no attachment reads), else of its shadow. `None` where the device has no
+    /// fetch tail, the image or shadow has no sampled usage, or the tail is full.
+    ///
+    /// Err: [`Error::Vulkan`] where the shadow or the view cannot be made; [`Error::Quiesced`].
     fn ensure(&self, at: &ShadowView, inner: &TextureInner) -> Result<Option<u32>, Error> {
         use std::sync::atomic::Ordering::{Acquire, Release};
         let el = self.element.load(Acquire);
@@ -716,7 +722,10 @@ impl UnswizzledFetch {
             let (ty, fmt, nat, rng) = (at.view_type, inner.format, self.natural, at.range);
             image_view(core, vk_img, ty, fmt, nat, rng, vu)
         }?;
+        // SAFETY: `view` was made just above on `core.device` and is live; `layout` is the layout
+        // the image (or its shadow) is in whenever a draw reads the element.
         let Some(el) = (unsafe { core.arrays.place_fetched(&core.device, (view, layout)) }) else {
+            // SAFETY: the tail is full, so no slot holds `view` and no work can read it.
             unsafe { core.device.destroy_image_view(view, None) };
             return Ok(None);
         };
@@ -5253,6 +5262,13 @@ fn form(
     if matches!(pf, PixelFormat::GBGR422 | PixelFormat::BGRG422) {
         chroma_pairs_use(d, usage)?;
     }
+    // `BGR10_XR_sRGB` would be held as `BGR10_XR`'s UNORM codes, but the shader's conversion of
+    // them is not yet Metal's for its reads, samples, gathers, clears and draws (the README's
+    // Known gaps of textures): no texture or view of it is made, on every device, as before the
+    // format shared `BGR10_XR`'s image.
+    if pf == PixelFormat::BGR10XRSRGB {
+        return Err(gap(TextureFormatCause::Conversion));
+    }
     let word = (TextureWord::of(pf, d.swizzle))
         .ok_or_else(|| gap(TextureFormatCause::Word))?
         .0;
@@ -5479,6 +5495,8 @@ fn storage_view_type(view_type: vk::ImageViewType) -> vk::ImageViewType {
     }
 }
 
+/// Whether two component mappings read the same channels, an identity component counting as its
+/// own channel.
 fn same_components(a: vk::ComponentMapping, b: vk::ComponentMapping) -> bool {
     use vk::ComponentSwizzle as C;
     let n = |c, own| if c == C::IDENTITY { own } else { c };
@@ -9297,6 +9315,8 @@ pub(crate) trait TextureObject {
         }
     }
 
+    /// The element a draw's `[[color(n)]]` fetch of this attachment reads: its unswizzled view's in
+    /// the fetch tail where it is swizzled (0 while none is placed), else its second element.
     fn fetched_element(&self) -> u32 {
         match self.object().shadow.as_ref().and_then(|s| s.fetch.as_ref()) {
             Some(f) => f.element.load(std::sync::atomic::Ordering::Acquire),
@@ -9304,6 +9324,10 @@ pub(crate) trait TextureObject {
         }
     }
 
+    /// [`Self::fetched_element`], placing the unswizzled view first where the texture is swizzled
+    /// and has none yet; `None` where no element can serve the fetch.
+    ///
+    /// Err: as [`UnswizzledFetch::ensure`].
     fn ensure_fetched_element(&self) -> Result<Option<u32>, Error> {
         let obj = self.object();
         if let Some((at, Some(f))) = obj.shadow.as_ref().map(|s| (s, &s.fetch)) {
@@ -9359,6 +9383,15 @@ pub(crate) trait TextureObject {
             .image_of()
             .and_then(|image| image.shadowing.as_ref())
             .map(|shadowing| shadowing.made.2.format)
+    }
+
+    /// The width and height of level 0 of the root image backing this texture's shadow.
+    fn shadow_base_extent(&self) -> [u32; 2] {
+        let root = match &self.object().view {
+            Some(view) => &view.parent.descriptor,
+            None => &self.object().descriptor,
+        };
+        [root.width, root.height]
     }
 
     /// What a draw reads of its image through it (`crate::shadow`): with `own_pixel`, the draw's
