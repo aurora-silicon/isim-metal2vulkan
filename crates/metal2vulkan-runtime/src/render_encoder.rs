@@ -6517,15 +6517,20 @@ impl RenderCommandEncoder {
             else {
                 return fetched();
             };
+            // An extended-range colour the function's own blend reads in place
+            // (`lower::stage_io::extended_unorm_color`'s `InPlaceBlend`) is no 32-bit float shader
+            // blend: its draw reads it as it did before this check.
+            if target.texture.emulation() != FormatEmulation::Direct {
+                continue;
+            }
             let in_place_pass = (self.own_inputs() && crate::render_pass::own_input(target))
                 || (self.core.tile_image_color_read
                     && target.stand_in.is_none()
                     && target.attachment.aspects == vk::ImageAspectFlags::COLOR);
-            if in_place_pass && target.texture.emulation() == FormatEmulation::Direct {
-                found.in_place.colors |= 1 << color;
-            } else {
+            if !in_place_pass {
                 return fetched();
             }
+            found.in_place.colors |= 1 << color;
         }
         Ok(found)
     }
