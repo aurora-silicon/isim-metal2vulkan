@@ -31,42 +31,51 @@ static GET_DEVICE_PROC_ADDR: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_m
 ///
 /// `device` was made from `instance`, and nothing else holds its command table.
 pub(crate) unsafe fn reload(instance: &ash::Instance, device: &ash::Device) -> ash::Device {
+    let handle = device.handle();
+    // SAFETY: the caller's contract; every pointer `command_of` gives is the device's command of
+    // that name, one of its promoted extensions' of the same signature, or the runtime's own of
+    // that signature.
+    unsafe { ash::Device::load_with(|name| command_of(instance, handle, name), handle) }
+}
+
+/// `device`'s command `name` as [`reload`] loads it: by its core name, else its KHR's, else its
+/// EXT's, else the runtime's own answer; null where there is none. A wrapper that loads a Vulkan
+/// 1.2 device's commands again by name (`tests::layouts`) finds them here.
+///
+/// # Safety
+///
+/// `device` was made from `instance`, and `name` is a device command's name.
+pub(crate) unsafe fn command_of(
+    instance: &ash::Instance,
+    device: vk::Device,
+    name: &CStr,
+) -> *const c_void {
     let get = instance.fp_v1_0().get_device_proc_addr;
     GET_DEVICE_PROC_ADDR.store(get as *mut c_void, Ordering::Release);
-    let handle = device.handle();
     let find = |name: &CStr| -> *const c_void {
         // SAFETY: the caller's contract; `name` is a command's name, nul-terminated.
-        unsafe { get(handle, name.as_ptr()) }.map_or(std::ptr::null(), |f| f as *const c_void)
+        unsafe { get(device, name.as_ptr()) }.map_or(std::ptr::null(), |f| f as *const c_void)
     };
-    // SAFETY: every pointer the closure gives is the device's command of that name, one of its
-    // promoted extensions' of the same signature, or the runtime's own of that signature.
-    unsafe {
-        ash::Device::load_with(
-            |name| {
-                let core = find(name);
-                if !core.is_null() {
-                    return core;
-                }
-                for suffix in [&b"KHR"[..], b"EXT"] {
-                    let promoted = CString::new([name.to_bytes(), suffix].concat())
-                        .expect("a command name holds no nul");
-                    let found = find(&promoted);
-                    if !found.is_null() {
-                        return found;
-                    }
-                }
-                match name.to_bytes() {
-                    b"vkGetDeviceBufferMemoryRequirements" => {
-                        get_device_buffer_memory_requirements as *const c_void
-                    }
-                    b"vkGetDeviceImageMemoryRequirements" => {
-                        get_device_image_memory_requirements as *const c_void
-                    }
-                    _ => std::ptr::null(),
-                }
-            },
-            handle,
-        )
+    let core = find(name);
+    if !core.is_null() {
+        return core;
+    }
+    for suffix in [&b"KHR"[..], b"EXT"] {
+        let promoted =
+            CString::new([name.to_bytes(), suffix].concat()).expect("a command name holds no nul");
+        let found = find(&promoted);
+        if !found.is_null() {
+            return found;
+        }
+    }
+    match name.to_bytes() {
+        b"vkGetDeviceBufferMemoryRequirements" => {
+            get_device_buffer_memory_requirements as *const c_void
+        }
+        b"vkGetDeviceImageMemoryRequirements" => {
+            get_device_image_memory_requirements as *const c_void
+        }
+        _ => std::ptr::null(),
     }
 }
 

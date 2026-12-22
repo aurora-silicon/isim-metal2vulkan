@@ -3080,6 +3080,14 @@ fn every_device_the_loader_lists_is_above_the_floor() {
         // SAFETY: the caller's contract; `info` and what it points to live through the call.
         let device = unsafe { instance.create_device(physical, &info, None) }
             .map_err(|error| format!("creating the device with the floor's features: {error}"))?;
+        // A Vulkan 1.2 device's Vulkan 1.3 commands load as the runtime loads them (`crate::vk12`).
+        // SAFETY: `physical` is one of `instance`'s.
+        let api = unsafe { instance.get_physical_device_properties(physical) }.api_version;
+        let device = match api < VERSION {
+            // SAFETY: `device` was made from `instance` just now, of Vulkan 1.2.
+            true => unsafe { crate::vk12::reload(instance, &device) },
+            false => device,
+        };
         // SAFETY: `device` was created from `physical` with `capabilities.features`.
         let memory = unsafe { memory_types(&device, capabilities) };
         // SAFETY: nothing made from `device` is alive.
