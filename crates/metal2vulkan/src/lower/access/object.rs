@@ -11,10 +11,13 @@
 //! (`ArgumentBufferObjects`, `pointer::select`), so no other instruction observes the word.
 //!
 //! **Encoder operations** ([`select`]). This module lowers none. Under the identity domains the
-//! operations `icb` lowers (a render command's buffer setters, its indexed triangle draw and a
-//! reset) are selected there, before this module; every other encoder operation is
-//! `Unsupported{GpuEncodedIndirectCommands, NotImplemented}`, and one whose command is not an
-//! object word is `Unsupported{ArgumentBufferObjects, NotImplemented}`.
+//! operations `icb` lowers (a render command's buffer setters, its triangle and patch draws and
+//! its reset; a compute command's pipeline, kernel buffer and threadgroup-memory setters, its
+//! barriers, its concurrent dispatches and its reset) are selected there, before this module;
+//! every other encoder operation is `Unsupported{GpuEncodedIndirectCommands, NotImplemented}`,
+//! and one whose command is not an object word is `Unsupported{ArgumentBufferObjects,
+//! NotImplemented}`. A compute command's pipeline setter writes the pipeline state's word as it
+//! is: the token the consumer handed out as the state's `gpuResourceID`.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};

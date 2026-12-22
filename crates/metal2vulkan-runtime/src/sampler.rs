@@ -164,6 +164,16 @@ pub struct SamplerState {
     _device: Device,
 }
 
+/// The properties of a sampler descriptor a GPU reads or not. Apple's Metal Feature Set Tables have
+/// both from the Apple10 family on; Metal on an older GPU ignores what it does not read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SamplerReads {
+    /// `lodBias` (`SamplerUse::lod_bias`).
+    pub lod_bias: bool,
+    /// `reductionMode` (`SamplerUse::reduction`).
+    pub reduction: bool,
+}
+
 /// The state itself, or a variant of it: what a handle and a command buffer that uses it hold.
 pub(crate) struct SamplerInner {
     core: Arc<Core>,
@@ -173,6 +183,8 @@ pub(crate) struct SamplerInner {
     /// The create info of each array's element at the index, plain, comparison and integer
     /// texture; `None` where the array keeps its default.
     uses: [Option<SamplerDesc>; 3],
+    /// What they read of the descriptor.
+    reads: SamplerReads,
     kind: Kind,
 }
 
@@ -219,18 +231,33 @@ impl Drop for SamplerInner {
     }
 }
 
+/// The native heap word for a constexpr sampler element: none. Apple-compiled stages read
+/// their own constexpr samplers from the driver copy of their constants (`hk_isim_heap.h`),
+/// never through a consumer index.
+const CONSTEXPR_WORD: u32 = 0;
+
 impl SamplerInner {
     /// The variant of a state whose descriptor with a bind's clamps is `descriptor`: its device
     /// samplers taken from the device's samplers, its elements at a variant element.
     ///
     /// Err: as [`uses_of`] and [`take_samplers`]; [`Limit::LodClampVariants`] where every
     /// variant element is held.
-    fn variant(core: &Arc<Core>, descriptor: &SamplerDescriptor) -> Result<SamplerInner, Error> {
-        let uses = uses_of(core, descriptor)?;
+    fn variant(
+        core: &Arc<Core>,
+        descriptor: &SamplerDescriptor,
+        reads: SamplerReads,
+    ) -> Result<SamplerInner, Error> {
+        let uses = uses_of(core, descriptor, reads)?;
         let samplers = take_samplers(core, &uses)?;
         // SAFETY: each sampler is live while the variant holds it.
-        let placed =
-            unsafe { (core.arrays).place_variant(&core.device, &core.counters, &every(samplers)) };
+        let placed = unsafe {
+            (core.arrays).place_variant(
+                &core.device,
+                &core.counters,
+                &every(samplers),
+                SamplerWord::of(descriptor).0,
+            )
+        };
         let index = match placed {
             Ok(index) => index,
             Err(error) => {
@@ -245,6 +272,7 @@ impl SamplerInner {
             index,
             word: SamplerWord::of(descriptor).0,
             uses,
+            reads,
             kind: Kind::Variant,
         })
     }
@@ -255,10 +283,17 @@ impl SamplerInner {
 /// compare function is not `Never`, `None` otherwise.
 ///
 /// Err: [`Error::Translation`] where the translator makes no device sampler of the descriptor.
-fn uses_of(core: &Core, descriptor: &SamplerDescriptor) -> Result<[Option<SamplerDesc>; 3], Error> {
+fn uses_of(
+    core: &Core,
+    descriptor: &SamplerDescriptor,
+    reads: SamplerReads,
+) -> Result<[Option<SamplerDesc>; 3], Error> {
     let profile = core.translator.profile();
     let desc = |compare, integer| {
-        vk_sampler(descriptor, SamplerUse::new(compare, integer), profile)
+        let use_ = SamplerUse::new(compare, integer)
+            .with_lod_bias(reads.lod_bias)
+            .with_reduction(reads.reduction);
+        vk_sampler(descriptor, use_, profile)
             .map(canonical)
             .map_err(Error::translation)
     };
@@ -379,13 +414,20 @@ pub(crate) fn hold_constexpr(
                     (index, owner),
                     &elements,
                     &all,
+                    CONSTEXPR_WORD,
                 )
             }
         }
         // SAFETY: each sampler is held while its element holds it, and no work in flight reads
         // the object it takes the index from (the consumer's duty).
         None => unsafe {
-            (core.arrays).place_samplers(&core.device, &core.counters, index, &elements)
+            (core.arrays).place_samplers(
+                &core.device,
+                &core.counters,
+                index,
+                &elements,
+                CONSTEXPR_WORD,
+            )
         },
     };
     let owner = match placed {
@@ -471,12 +513,31 @@ impl Device {
         descriptor: &SamplerDescriptor,
         index: u32,
     ) -> Result<SamplerState, Error> {
+        self.new_sampler_state_reading(descriptor, index, SamplerReads::default())
+    }
+
+    /// [`new_sampler_state`](Self::new_sampler_state) on a GPU that reads the newer properties
+    /// `reads` names, which that one leaves out.
+    ///
+    /// Err: as there; [`Error::Translation`] too for a reduction the device has not.
+    pub fn new_sampler_state_reading(
+        &self,
+        descriptor: &SamplerDescriptor,
+        index: u32,
+        reads: SamplerReads,
+    ) -> Result<SamplerState, Error> {
         let core = self.core();
-        let uses = uses_of(core, descriptor)?;
+        let uses = uses_of(core, descriptor, reads)?;
         let samplers = take_samplers(core, &uses)?;
         // SAFETY: each sampler is live while the state holds it.
         let placed = unsafe {
-            (core.arrays).place_samplers(&core.device, &core.counters, index, &every(samplers))
+            (core.arrays).place_samplers(
+                &core.device,
+                &core.counters,
+                index,
+                &every(samplers),
+                SamplerWord::of(descriptor).0,
+            )
         };
         let owner = match placed {
             Ok(owner) => owner,
@@ -493,6 +554,7 @@ impl Device {
                 index,
                 word: SamplerWord::of(descriptor).0,
                 uses,
+                reads,
                 kind: Kind::State {
                     owner,
                     variants: Mutex::new(Vec::with_capacity(KEPT_VARIANTS)),
@@ -576,7 +638,7 @@ impl SamplerState {
         drop(evicted);
         let mut descriptor = state.descriptor;
         (descriptor.lod_min_clamp, descriptor.lod_max_clamp) = (lo, hi);
-        let variant = Arc::new(SamplerInner::variant(&state.core, &descriptor)?);
+        let variant = Arc::new(SamplerInner::variant(&state.core, &descriptor, state.reads)?);
         let lent = lend(&variant);
         if kept.len() < KEPT_VARIANTS {
             kept.push((key, variant));

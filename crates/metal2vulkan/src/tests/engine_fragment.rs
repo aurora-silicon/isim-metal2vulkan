@@ -714,6 +714,11 @@ fn a_fetched_two_plane_attachment_reads_its_alpha_plane() {
 
 /// `moltenvk-m3` with `features` removed from its description.
 pub(super) fn moltenvk_without(features: &[VkFeature]) -> DeviceProfile {
+    moltenvk_device_without(features).profile().clone()
+}
+
+/// [`moltenvk_without`]'s device.
+fn moltenvk_device_without(features: &[VkFeature]) -> Device {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../metal2vulkan-validation/profiles/moltenvk-m3.json");
     let text = std::fs::read_to_string(path).expect("profile");
@@ -721,10 +726,7 @@ pub(super) fn moltenvk_without(features: &[VkFeature]) -> DeviceProfile {
     for f in features {
         assert!(desc.features.remove(f), "moltenvk-m3 has {f:?}");
     }
-    Device::from_queries(desc)
-        .expect("device")
-        .profile()
-        .clone()
+    Device::from_queries(desc).expect("device")
 }
 
 /// The refusal of a raster order group on a device without pixel interlock.
@@ -1130,21 +1132,136 @@ fn a_group_of_color_outputs_alone_needs_no_interlock() {
     assert!(without > 0, "no profile without pixel interlock");
 }
 
-/// A device with the sample interlock and not the pixel interlock refuses a raster order group,
-/// one of a function that runs at sample rate included: the translator takes the pixel interlock
-/// alone.
+/// A device with the sample interlock and not the pixel interlock runs a raster order group's body
+/// inside `SampleInterlockOrderedEXT` for a pipeline of one sample, a function that runs at sample
+/// rate included: there every fragment of the pixel covers its one sample, so the sample interlock
+/// orders what the pixel interlock would. The module states the sample interlock and not the pixel
+/// interlock, and passes L3. Compiled for a multisampled pipeline the function is refused naming
+/// the pixel interlock: the sample interlock orders only fragments that cover a common sample.
 #[test]
-fn without_the_pixel_interlock_a_sample_rate_group_is_refused() {
+fn without_the_pixel_interlock_the_sample_interlock_orders_one_sample() {
     let Some(bc) = fixture("fragment_rog") else {
         return;
     };
     let p = moltenvk_without(&[VkFeature::FragmentShaderPixelInterlock]);
+    let f = p.fields().fragment;
+    assert!(f.sample_interlock && !f.pixel_interlock);
+    let mut multisampled = LoweringInputs::new();
+    multisampled.multisampled = true;
+    let mut ordered = 0;
+    for entry in [
+        "rog_buffer",
+        "rog_texture",
+        "rog_discard",
+        "rog_loop",
+        "rog_sample",
+    ] {
+        let what = format!("{entry} at one sample");
+        let m = match typed_module(&bc, entry, &p) {
+            Ok((_, m)) => m,
+            // A read_write texture without format-less storage reads needs its format.
+            Err(Error::NeedsInput(_)) if entry == "rog_texture" => continue,
+            Err(e) => panic!("{what}: {e}"),
+        };
+        check_interlocked(&m, ExecMode::SampleInterlockOrdered, &what);
+        assert!(
+            !m.entry().modes.contains(&ExecMode::PixelInterlockOrdered),
+            "{what}"
+        );
+        let a = compile(&bc, entry, &p).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let features = &a.requirements.features;
+        assert!(
+            features.contains(&VkFeature::FragmentShaderSampleInterlock),
+            "{what}"
+        );
+        assert!(
+            !features.contains(&VkFeature::FragmentShaderPixelInterlock),
+            "{what}"
+        );
+        link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{what}: L3: {e}"));
+        match compile_with(&bc, entry, &p, &multisampled) {
+            Err(Error::Unsupported(u)) => assert_eq!(
+                (u.feature, u.needs),
+                (Feature::RasterOrderGroups, pixel_interlock()),
+                "{entry} multisampled"
+            ),
+            other => panic!("{entry} multisampled: {:?}", other.map(|_| ())),
+        }
+        ordered += 1;
+    }
+    assert!(
+        ordered >= 4,
+        "{ordered} functions ordered by the sample interlock"
+    );
+    // A device with neither interlock refuses the group at one sample too.
+    let neither = moltenvk_without(&[
+        VkFeature::FragmentShaderPixelInterlock,
+        VkFeature::FragmentShaderSampleInterlock,
+    ]);
     for entry in ["rog_sample", "rog_buffer"] {
         assert_eq!(
-            refusal(&bc, entry, &p),
+            refusal(&bc, entry, &neither),
             (Feature::RasterOrderGroups, pixel_interlock()),
-            "{entry}"
+            "{entry} without either interlock"
         );
+    }
+}
+
+/// With the sample interlock alone, a render pipeline whose fragment function names a raster order
+/// group on its buffer (`rog_buffer`) is made at one sample, stating the sample interlock and not
+/// the pixel interlock; at four samples it is refused naming the pixel interlock, whether the
+/// pipeline compiles the function or links one compiled on its own for one sample.
+#[test]
+fn with_the_sample_interlock_alone_a_multisampled_group_is_refused() {
+    let (Some(io), Some(bc)) = (fixture("stage_io"), fixture("fragment_rog")) else {
+        return;
+    };
+    let dev = moltenvk_device_without(&[VkFeature::FragmentShaderPixelInterlock]);
+    let budget = Budget::standard();
+    let mut colors = [None; 8];
+    colors[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
+    // Compiled for the pipeline's attachments, at one sample (`multisampled` clear).
+    let alone = dev
+        .compile_function(
+            &library_function(&bc, "rog_buffer"),
+            &fetch_inputs(&colors, dev.profile()),
+            &budget,
+        )
+        .unwrap_or_else(|e| panic!("rog_buffer on its own: {e}"));
+    let sources = [
+        (
+            "compiled by the pipeline",
+            StageSource::Function(library_function(&bc, "rog_buffer")),
+        ),
+        ("compiled on its own", StageSource::Compiled(alone)),
+    ];
+    for (how, fragment) in sources {
+        let mut d = RenderPipelineDescriptor::new(StageSource::Function(library_function(
+            &io,
+            "stage_io_vertex_position",
+        )));
+        d.fragment = Some(fragment);
+        d.color_attachments = colors;
+        let one = (dev.compile_render_pipeline(&d, &budget))
+            .unwrap_or_else(|e| panic!("{how}, one sample: {e}"));
+        let features = &one.requirements.features;
+        assert!(
+            features.contains(&VkFeature::FragmentShaderSampleInterlock),
+            "{how}"
+        );
+        assert!(
+            !features.contains(&VkFeature::FragmentShaderPixelInterlock),
+            "{how}"
+        );
+        d.raster_sample_count = 4;
+        match dev.compile_render_pipeline(&d, &budget) {
+            Err(Error::Unsupported(u)) => assert_eq!(
+                (u.feature, u.needs),
+                (Feature::RasterOrderGroups, pixel_interlock()),
+                "{how}, four samples"
+            ),
+            other => panic!("{how}, four samples: {:?}", other.map(|_| ())),
+        }
     }
 }
 

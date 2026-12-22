@@ -8,6 +8,19 @@
 
 #![warn(missing_docs)]
 
+mod accel;
+// The native AGX path (this live compiler, `render::agx`, `pipeline::agx`) talks to its private
+// ICD through `dlopen` and to its compiler over a unix socket, so it is unix-only. Off unix each
+// of the three modules is a stub with the same API whose every answer is "not native".
+#[cfg(unix)]
+mod agx_compiler;
+#[cfg(not(unix))]
+#[path = "no_agx_compiler.rs"]
+mod agx_compiler;
+pub use agx_compiler::{
+    deferred as agx_deferred, deferring as agx_deferring, prefetch as agx_prefetch,
+    ready as agx_ready, Waker as AgxWaker,
+};
 mod alias;
 mod arena;
 mod arrays;
@@ -45,6 +58,7 @@ mod indirect;
 mod instance;
 mod kept;
 mod kernel_map;
+mod lane;
 mod memory;
 mod mesh_draw;
 mod over;
@@ -64,6 +78,7 @@ mod render_pass;
 mod ring;
 mod sampler;
 mod shadow;
+mod sparse;
 mod stage;
 mod staging;
 mod submit;
@@ -75,9 +90,14 @@ mod texture;
 mod times;
 mod visibility;
 
+pub use accel::{
+    AccelerationStructure, AccelerationStructureDescriptor, AccelerationStructureSizes,
+    BoundingBoxGeometry, InstanceGeometry, TriangleGeometry, ACCELERATION_STRUCTURE_ALIGNMENT,
+};
 pub use arrays::{IndexClass, IndexGrant, ResourceId};
 pub use blit::{BlitCommandEncoder, BlitOption, BufferLayout, TexturePlace};
 pub use block::Block;
+pub use lane::native_lane_counts;
 pub use buffer::{Buffer, MAX_BUFFER_LENGTH};
 pub use command::{
     CommandBuffer, CommandBufferError, CommandBufferStatus, DeviceLoss, RetainedSharedRanges,
@@ -90,7 +110,7 @@ pub use counters::{
 pub use d3d11::D3d11Plane;
 pub use depth_stencil::DepthStencilState;
 pub use device::{Device, DeviceOptions, RawDevice};
-pub use encoder::{ComputeCommandEncoder, Dispatch, DispatchType, Resource, ResourceUsage};
+pub use encoder::{ComputeCommandEncoder, Dispatch, DispatchType, Resource, ResourceUsage, Stages};
 pub use error::{
     ChromaPairsGap, ChromaPairsRule, DrawInputCause, DrawKind, Error, Gap, IndirectCommandsKind,
     KernelInputKind, Limit, PartialThreadgroupsCause, PartialThreadgroupsSite, Refusal,
@@ -98,7 +118,7 @@ pub use error::{
     StorageElementCase, TextureBacking, TextureBytesCause, TextureFormatCause, TextureViewKind,
     TwoPlaneGap, WorkGroupLimit, YCbCrPlanesGap,
 };
-pub use event::{Event, SharedEvent};
+pub use event::{Event, ListenerHandle, SharedEvent};
 pub use export::{Export, ExportHandle};
 pub use extension::{ConsumerFeature, DeviceExtension};
 pub use fault::{
@@ -110,6 +130,11 @@ pub use function_table::{VisibleFunctionTable, VisibleFunctionTableDescriptor};
 pub use host_bytes::HostBytes;
 pub use import::ImportHandle;
 pub use indirect::{IndirectCommandBuffer, IndirectCommandBufferDescriptor, IndirectCommandType};
+pub use pipeline::set_icb_table;
+/// The private ICD's accept text (`isim_recipe_accept`), read once; `None` without one.
+pub use pipeline::native_accept;
+/// Starts a kernel's live compile before its pipeline asks for it (mtlvk, at LIB_NEW).
+pub use pipeline::native_compute_ahead;
 pub use instance::{Instance, PhysicalDevice};
 pub use memory::{AllocationId, AllocationInfo, BlockId, BlockInfo, BlockMappings, MemoryClass};
 /// `MTLLibrary`: the translator's, read from AIR or a metallib.
@@ -176,7 +201,8 @@ pub use render_encoder::{
     IndexBuffer, PatchIndexBuffers, RenderCommandEncoder, ScissorRect, Viewport,
     VisibilityResultMode,
 };
-pub use sampler::SamplerState;
+pub use sampler::{SamplerReads, SamplerState};
+pub use sparse::{SparseBind, SparseLayout, SparseMemory, SparseSupport};
 pub use stage::{serve_stage, StageBreach, StageFill, StageRequest, StageSpans};
 pub use surface::{
     PlaneLayout, PlaneSpec, Surface, SurfaceCopy, SurfaceExport, SurfaceForm, SurfaceSpec,

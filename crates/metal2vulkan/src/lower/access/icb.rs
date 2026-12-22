@@ -1,7 +1,10 @@
-//! GPU-encoded draws under the identity domains: a function's `render_command` buffer setters,
+//! GPU-encoded commands under the identity domains: a function's `render_command` buffer setters,
 //! plain, indexed, patch and indexed patch draws and reset write the records of an indirect command
-//! buffer
-//! (`pipeline::IndirectDrawLayout`) through its `gpuResourceID`, the records' device address,
+//! buffer of draws
+//! (`pipeline::IndirectDrawLayout`), and its `compute_command` pipeline, kernel buffer and
+//! threadgroup-memory setters, barriers, concurrent dispatches and reset write the records of one
+//! of dispatches (`indirect_commands`' format, [Compute commands](#compute-commands)), each
+//! through the buffer's `gpuResourceID`, the records' device address,
 //! which an argument buffer's `command_buffer` member holds (its handle load is `object`'s
 //! word, a `u64`).
 //!
@@ -52,8 +55,42 @@
 //!   of nothing at both draws' places, which is a draw of nothing of any kind; the command's slot
 //!   words stay.
 //!
-//! Every other indirect-command operation (compute commands, mesh draws,
-//! pipeline and render state setters, barriers, copies) is
+//! # Compute commands
+//!
+//! A buffer of dispatches holds `indirect_commands`' records: a header of
+//! `COMMAND_BUFFER_HEADER_BYTES` (its capacity, its encoding fault, its policy and its packed
+//! binding counts, `layout::CAPACITY_AT`..`layout::COUNTS_AT`), then one record of
+//! `COMMAND_BYTES` a command, each field at the offset `indirect_commands::layout` names, so the
+//! host's reader (`CommandBuffer::decode`) reads back what a kernel wrote. Each operation reads the
+//! header's capacity and counts where the word is not 0, as a render command's does, and writes
+//! where the command's index is below the capacity and, for a kernel buffer or a threadgroup
+//! length, its slot below the header's kernel buffer or threadgroup-memory count. A write either
+//! check refuses writes nothing, and sets the header's encoding fault
+//! (`layout::FAULT_REFUSED_WRITE` at `layout::FAULT_AT`) where the word is not 0, so the host's
+//! reader refuses the buffer rather than replay it without the write:
+//!
+//! - `set_compute_pipeline_state` writes the pipeline state's word (the token a consumer handed
+//!   out for it as its `gpuResourceID`) at the pipeline word, and the state word
+//!   `layout::KERNEL_PIPELINE` beside a token that is not 0, else 0, which clears a reset's
+//!   retained pipeline.
+//! - `set_kernel_buffer` writes the buffer's Metal address at its kernel slot's address word and
+//!   all ones at its stride word: the pipeline's own stride. The attribute stride form is lowered
+//!   only for the constant all ones, as a vertex buffer's is. A nil buffer writes its address of
+//!   0, which the reader reports as naming no buffer.
+//! - `set_threadgroup_memory_length` writes the length at its index's word.
+//! - `set_barrier` and `clear_barrier` write the barrier flag, 1 or 0.
+//! - `concurrent_dispatch_threadgroups` and `concurrent_dispatch_threads` write their action's tag
+//!   and the six words of the grid and the threads of a threadgroup.
+//! - `reset` writes the record a reset leaves: no action, no barrier, no arguments, no stage-in
+//!   region, no kernel buffer, no threadgroup length and no imageblock size, and the pipeline the
+//!   command held kept as a retained one (`layout::RETAINED`, beside the kernel bit it had), as
+//!   Metal's reset keeps it.
+//!
+//! The other compute operations (`set_stage_in_region`, `set_imageblock_size`, `copy_command`)
+//! write fields of their own a consumer would have to replay, and are refused, as below.
+//!
+//! Every other indirect-command operation (mesh draws,
+//! render pipeline and render state setters, render barriers, the compute operations above) is
 //! `Unsupported{GpuEncodedIndirectCommands, NotImplemented}`. A vertex or fragment function on a
 //! device without its stage's store feature, and a device without device addresses, refuse every
 //! operation, naming what they lack.
@@ -66,6 +103,7 @@ use crate::budget::Meter;
 use crate::error::{
     AccessCause, Capability, DiagName, Error, Feature, InternalError, InternalKind, Unsupported,
 };
+use crate::indirect_commands::{layout as Dispatches, COMMAND_BUFFER_HEADER_BYTES, COMMAND_BYTES};
 use crate::lower::arith::LoweredConst;
 use crate::lower::emit::EmitCx;
 use crate::lower::select::SelectCx;
@@ -130,6 +168,38 @@ pub enum Write {
     },
     /// A reset.
     Reset,
+    /// A compute command's pipeline state: the word of a `compute_pipeline_state` object.
+    ComputePipeline { token: ValueId },
+    /// A buffer's address at kernel buffer `slot` (`i32`).
+    KernelBuffer { address: Address, slot: ValueId },
+    /// Threadgroup memory `index`'s length (`i32` each).
+    ThreadgroupLength { length: ValueId, index: ValueId },
+    /// `set_barrier` (`true`) or `clear_barrier`.
+    Barrier(bool),
+    /// A concurrent dispatch of `grid` threadgroups, or threads where `threads`, of `local`
+    /// threads each (`<3 x i32>` each).
+    Dispatch {
+        threads: bool,
+        grid: ValueId,
+        local: ValueId,
+    },
+    /// A compute command's reset.
+    ComputeReset,
+}
+
+impl Write {
+    /// Whether the write is a compute command's, into `indirect_commands`' records.
+    fn compute(&self) -> bool {
+        matches!(
+            self,
+            Write::ComputePipeline { .. }
+                | Write::KernelBuffer { .. }
+                | Write::ThreadgroupLength { .. }
+                | Write::Barrier(_)
+                | Write::Dispatch { .. }
+                | Write::ComputeReset
+        )
+    }
 }
 
 /// A buffer pointer's Metal address.
@@ -147,6 +217,15 @@ pub enum Address {
 /// SPIR-V words of an operation: the header's guarded loads, the checks, its stores and the
 /// constructs.
 const WORDS: u32 = 400;
+
+/// SPIR-V words of a compute command's reset: [`WORDS`], and its pipeline's loads and the stores
+/// of every field a compute command writes ([`reset_record`]), about 20 words each.
+const RESET_WORDS: u32 = WORDS + 20 * RESET_STORES;
+
+/// The `u64` stores of a compute command's reset past its state word: the action and barrier, the
+/// arguments and stage-in region (6), the kernel slots' address and stride words (2 each), the
+/// threadgroup lengths' 15 pairs, then two `u32` stores, the last length and the imageblock size.
+const RESET_STORES: u32 = 1 + 6 + 2 * crate::indirect_commands::BINDING_COUNT as u32 + 15 + 2;
 
 /// The offset of an indexed or patch draw's arguments past the index token's place
 /// ([`Records::draw`] less [`Records::index`]).
@@ -184,12 +263,23 @@ impl Command {
                 ..
             } => "access.commands.draw_indexed_patches".into(),
             Write::Reset => "access.commands.reset".into(),
+            Write::ComputePipeline { .. } => "access.commands.compute_pipeline".into(),
+            Write::KernelBuffer { .. } => "access.commands.kernel_buffer".into(),
+            Write::ThreadgroupLength { .. } => "access.commands.threadgroup_length".into(),
+            Write::Barrier(true) => "access.commands.barrier".into(),
+            Write::Barrier(false) => "access.commands.clear_barrier".into(),
+            Write::Dispatch { threads: false, .. } => "access.commands.dispatch_threadgroups".into(),
+            Write::Dispatch { threads: true, .. } => "access.commands.dispatch_threads".into(),
+            Write::ComputeReset => "access.commands.compute_reset".into(),
         }
     }
 
     /// An upper estimate of the SPIR-V words one use emits.
     pub fn words(&self) -> u32 {
-        WORDS
+        match self.write {
+            Write::ComputeReset => RESET_WORDS,
+            _ => WORDS,
+        }
     }
 }
 
@@ -359,6 +449,56 @@ pub fn select(cx: &mut SelectCx<'_>, inst: &Inst, m: &mut Meter) -> Result<Optio
             needs(cx)?;
             Write::Reset
         }
+        // A compute command's kernel buffer: the plain setter's form, as a vertex buffer's.
+        IndirectCommand::SetBuffer {
+            stage: CommandStage::Kernel,
+            strided,
+            ..
+        } => {
+            if strided && constant_bits(cx, arg(3)?) != Some(u64::MAX) {
+                return Err(unbuilt());
+            }
+            needs(cx)?;
+            Write::KernelBuffer {
+                address: address(cx, arg(2)?, m)?,
+                slot: value(cx, arg(if strided { 4 } else { 3 })?)?,
+            }
+        }
+        // The pipeline must be an object word, as the command buffer is (`object::plan_objects`
+        // admits the setter's operand 2).
+        IndirectCommand::SetComputePipeline => {
+            let pipeline = arg(2)?;
+            if !matches!(pipeline, Value::Inst(i) if cx.families.access.objects.contains(&i)) {
+                return Err(Unsupported::not_implemented(Feature::ArgumentBufferObjects).into());
+            }
+            needs(cx)?;
+            Write::ComputePipeline {
+                token: operand(cx, pipeline)?,
+            }
+        }
+        IndirectCommand::SetThreadgroupMemoryLength => {
+            needs(cx)?;
+            Write::ThreadgroupLength {
+                length: value(cx, arg(2)?)?,
+                index: value(cx, arg(3)?)?,
+            }
+        }
+        IndirectCommand::ComputeBarrier { enabled } => {
+            needs(cx)?;
+            Write::Barrier(enabled)
+        }
+        IndirectCommand::Dispatch { exact_threads } => {
+            needs(cx)?;
+            Write::Dispatch {
+                threads: exact_threads,
+                grid: value(cx, arg(2)?)?,
+                local: value(cx, arg(3)?)?,
+            }
+        }
+        IndirectCommand::ResetComputeCommand => {
+            needs(cx)?;
+            Write::ComputeReset
+        }
         _ => return Err(unbuilt()),
     };
     Ok(Some(Command {
@@ -473,12 +613,16 @@ fn or_nil(fb: &mut FunctionBuilder<'_>, address: SValue, nil: SValue) -> BResult
 /// Emit command `c`'s writes, where its index is below the capacity (and its slot below its
 /// stage's count); a command buffer word of 0 reads and writes nothing ([`headers`]).
 pub fn emit(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, c: &Command) -> BResult<()> {
+    if c.write.compute() {
+        return emit_compute(cx, fb, c);
+    }
     let records = cx.operand(fb, c.records)?;
     let address = match &c.write {
         Write::Reset | Write::Plain { .. } => Some(Records::RESET_INDEX_AT),
         Write::Buffer { .. } | Write::Indexed { .. } | Write::Patches { .. } => {
             Some(Records::NIL_AT)
         }
+        _ => return Err(cx.fail("a compute command's write among a render command's")),
     };
     let words = headers(fb, records, address)?;
     let [capacity, vertex_slots, fragment_slots, stride, extra @ ..] = words.as_slice() else {
@@ -654,6 +798,7 @@ pub fn emit(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, c: &Command) -> B
                 stores.push((to, x, 4));
             }
         }
+        _ => return Err(cx.fail("a compute command's write among a render command's")),
     }
     let write: ArmFn<'_, ()> = Box::new(move |fb, _| {
         for (to, x, bytes) in stores {
@@ -674,5 +819,237 @@ pub fn emit(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, c: &Command) -> B
         Ok(ArmEnd::FallThrough(Vec::new()))
     });
     fb.if_(&mut (), valid, write, None)?;
+    Ok(())
+}
+
+// ---- Compute commands ----
+
+/// The store of `x` (`bytes` of 4 or 8) at `records`' command `command` (a `u64`) plus `at`.
+fn store_at(
+    fb: &mut FunctionBuilder<'_>,
+    command: SValue,
+    at: u64,
+    x: SValue,
+    bytes: u8,
+) -> BResult<()> {
+    let at = k64(fb, at)?;
+    let to = fb.binary(BinOp::IAdd, command, at)?;
+    let ty = fb.module().ty(SType::Int {
+        width: 8 * bytes,
+        signed: false,
+    })?;
+    let place = fb.device_place(to, ty)?;
+    fb.store(
+        place,
+        x,
+        MemAccess {
+            aligned: Some(u32::from(bytes)),
+            ..MemAccess::default()
+        },
+    )
+}
+
+/// The load of the `width`-bit word at command `command` (a `u64`) plus `at`, through a writable
+/// place: the operation writes the same record.
+fn load_at(fb: &mut FunctionBuilder<'_>, command: SValue, at: u64, width: u8) -> BResult<SValue> {
+    let at = k64(fb, at)?;
+    let from = fb.binary(BinOp::IAdd, command, at)?;
+    let ty = fb.module().ty(SType::Int {
+        width,
+        signed: false,
+    })?;
+    let place = fb.device_place(from, ty)?;
+    fb.load(
+        place,
+        MemAccess {
+            aligned: Some(u32::from(width / 8)),
+            ..MemAccess::default()
+        },
+    )
+}
+
+/// The capacity and the packed binding counts of a buffer of dispatches' header at `records` (a
+/// `u64`), each read only where `records` is not 0, as [`headers`] reads a buffer of draws'.
+fn compute_headers(fb: &mut FunctionBuilder<'_>, records: SValue) -> BResult<Vec<SValue>> {
+    let zero = k64(fb, 0)?;
+    let present = fb.binary(BinOp::INotEqual, records, zero)?;
+    let read: ArmFn<'_, ()> = Box::new(move |fb, _| {
+        let mut words = Vec::with_capacity(2);
+        for at in [Dispatches::CAPACITY_AT, Dispatches::COUNTS_AT] {
+            let at = u32::try_from(at).expect("a header offset");
+            words.push(header(fb, records, at)?);
+        }
+        Ok(ArmEnd::FallThrough(words))
+    });
+    let none: ArmFn<'_, ()> = Box::new(move |fb, _| Ok(ArmEnd::FallThrough(vec![k32(fb, 0)?; 2])));
+    Ok(fb.if_(&mut (), present, read, Some(none))?.0)
+}
+
+/// A compute command's reset of the record at `command` (a `u64`): the record a reset leaves
+/// (the module's doc), its pipeline word kept and its state word the retained pipeline's.
+fn reset_record(fb: &mut FunctionBuilder<'_>, command: SValue) -> BResult<()> {
+    let pipeline = load_at(fb, command, Dispatches::PIPELINE, 64)?;
+    let state = load_at(fb, command, Dispatches::STATE, 32)?;
+    let kernel = k32(fb, Dispatches::KERNEL_PIPELINE)?;
+    let kept = fb.binary(BinOp::BitwiseAnd, state, kernel)?;
+    let retained = k32(fb, Dispatches::RETAINED)?;
+    let retained = fb.binary(BinOp::BitwiseOr, kept, retained)?;
+    let zero64 = k64(fb, 0)?;
+    let zero32 = k32(fb, 0)?;
+    let held = fb.binary(BinOp::INotEqual, pipeline, zero64)?;
+    let state = fb.select(held, retained, zero32)?;
+    store_at(fb, command, Dispatches::STATE, state, 4)?;
+    // The action and the barrier flag, then the arguments and the stage-in region.
+    store_at(fb, command, Dispatches::ACTION, zero64, 8)?;
+    for word in 0..6 {
+        store_at(fb, command, Dispatches::ARGUMENTS + 8 * word, zero64, 8)?;
+    }
+    // The kernel slots: an address and a stride each.
+    for slot in 0..crate::indirect_commands::BINDING_COUNT as u64 {
+        let at = Dispatches::BUFFERS + Dispatches::BUFFER_BYTES * slot;
+        store_at(fb, command, at, zero64, 8)?;
+        store_at(fb, command, at + 8, zero64, 8)?;
+    }
+    // The threadgroup lengths, two at a time, the last alone, then the imageblock size.
+    let lengths = crate::indirect_commands::THREADGROUP_BUFFER_ARGUMENT_COUNT as u64;
+    for pair in 0..lengths / 2 {
+        store_at(fb, command, Dispatches::THREADGROUP + 8 * pair, zero64, 8)?;
+    }
+    if lengths % 2 == 1 {
+        store_at(fb, command, Dispatches::THREADGROUP + 4 * (lengths - 1), zero32, 4)?;
+    }
+    store_at(fb, command, Dispatches::IMAGEBLOCK, zero32, 4)
+}
+
+/// Emit compute command `c`'s writes into a buffer of dispatches, where its index is below the
+/// capacity (and its slot below its count); elsewhere the header's encoding fault, where the
+/// command buffer word is not 0 (the module's doc).
+fn emit_compute(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, c: &Command) -> BResult<()> {
+    let records = cx.operand(fb, c.records)?;
+    let words = compute_headers(fb, records)?;
+    let &[capacity, counts] = words.as_slice() else {
+        return Err(cx.fail("a buffer of dispatches' header without its words"));
+    };
+    let index = cx.operand(fb, c.index)?;
+    let mut valid = fb.binary(BinOp::ULessThan, index, capacity)?;
+    // The command's first byte: the records past the header, `index` records on.
+    let i = wide(fb, index)?;
+    let s = k64(fb, COMMAND_BYTES as u64)?;
+    let scaled = fb.binary(BinOp::IMul, i, s)?;
+    let first = k64(fb, COMMAND_BUFFER_HEADER_BYTES as u64)?;
+    let past = fb.binary(BinOp::IAdd, records, first)?;
+    let command = fb.binary(BinOp::IAdd, past, scaled)?;
+    // Each store: its offset in the record, its value, and its bytes (4 or 8).
+    let mut stores: Vec<(SValue, SValue, u8)> = Vec::new();
+    let mut reset = false;
+    match &c.write {
+        Write::ComputePipeline { token } => {
+            let token = cx.operand(fb, *token)?;
+            let zero = k64(fb, 0)?;
+            let held = fb.binary(BinOp::INotEqual, token, zero)?;
+            let kernel = k32(fb, Dispatches::KERNEL_PIPELINE)?;
+            let none = k32(fb, 0)?;
+            let state = fb.select(held, kernel, none)?;
+            stores.push((k64(fb, Dispatches::PIPELINE)?, token, 8));
+            stores.push((k64(fb, Dispatches::STATE)?, state, 4));
+        }
+        Write::KernelBuffer { address, slot } => {
+            let slot = cx.operand(fb, *slot)?;
+            let mask = k32(fb, Dispatches::KERNEL_COUNT_MASK)?;
+            let count = fb.binary(BinOp::BitwiseAnd, counts, mask)?;
+            let bound = fb.binary(BinOp::ULessThan, slot, count)?;
+            valid = fb.binary(BinOp::LogicalAnd, valid, bound)?;
+            let size = k32(fb, Dispatches::BUFFER_BYTES as u32)?;
+            let at = fb.binary(BinOp::IMul, slot, size)?;
+            let at = wide(fb, at)?;
+            let first = k64(fb, Dispatches::BUFFERS)?;
+            let at = fb.binary(BinOp::IAdd, first, at)?;
+            let address = emit_address(cx, fb, address)?;
+            stores.push((at, address, 8));
+            let eight = k64(fb, 8)?;
+            let stride_at = fb.binary(BinOp::IAdd, at, eight)?;
+            // The pipeline's own stride.
+            let own = k64(fb, u64::MAX)?;
+            stores.push((stride_at, own, 8));
+        }
+        Write::ThreadgroupLength { length, index } => {
+            let length = cx.operand(fb, *length)?;
+            let slot = cx.operand(fb, *index)?;
+            let shift = k32(fb, Dispatches::THREADGROUP_COUNT_SHIFT)?;
+            let count = fb.binary(BinOp::ShiftRightLogical, counts, shift)?;
+            let bound = fb.binary(BinOp::ULessThan, slot, count)?;
+            valid = fb.binary(BinOp::LogicalAnd, valid, bound)?;
+            let four = k32(fb, 4)?;
+            let at = fb.binary(BinOp::IMul, slot, four)?;
+            let at = wide(fb, at)?;
+            let first = k64(fb, Dispatches::THREADGROUP)?;
+            let at = fb.binary(BinOp::IAdd, first, at)?;
+            stores.push((at, length, 4));
+        }
+        Write::Barrier(enabled) => {
+            let flag = k32(fb, u32::from(*enabled))?;
+            stores.push((k64(fb, Dispatches::BARRIER)?, flag, 4));
+        }
+        Write::Dispatch {
+            threads,
+            grid,
+            local,
+        } => {
+            let tag = match threads {
+                false => Dispatches::DISPATCH_THREADGROUPS,
+                true => Dispatches::DISPATCH_THREADS,
+            };
+            let tag = k32(fb, tag)?;
+            stores.push((k64(fb, Dispatches::ACTION)?, tag, 4));
+            let grid = cx.operand(fb, *grid)?;
+            let local = cx.operand(fb, *local)?;
+            for (word, (v, lane)) in [grid, local]
+                .into_iter()
+                .flat_map(|v| (0..3u32).map(move |lane| (v, lane)))
+                .enumerate()
+            {
+                let x = fb.composite_extract(v, &[lane])?;
+                let at = k64(fb, Dispatches::ARGUMENTS + 4 * word as u64)?;
+                stores.push((at, x, 4));
+            }
+        }
+        Write::ComputeReset => reset = true,
+        _ => return Err(cx.fail("a render command's write among a compute command's")),
+    }
+    let write: ArmFn<'_, ()> = Box::new(move |fb, _| {
+        if reset {
+            reset_record(fb, command)?;
+        }
+        for (at, x, bytes) in stores {
+            let to = fb.binary(BinOp::IAdd, command, at)?;
+            let ty = fb.module().ty(SType::Int {
+                width: 8 * bytes,
+                signed: false,
+            })?;
+            let place = fb.device_place(to, ty)?;
+            fb.store(
+                place,
+                x,
+                MemAccess {
+                    aligned: Some(u32::from(bytes)),
+                    ..MemAccess::default()
+                },
+            )?;
+        }
+        Ok(ArmEnd::FallThrough(Vec::new()))
+    });
+    // A refused write sets the header's sticky fault, where there is a header.
+    let refused: ArmFn<'_, ()> = Box::new(move |fb, _| {
+        let zero = k64(fb, 0)?;
+        let present = fb.binary(BinOp::INotEqual, records, zero)?;
+        let mark: ArmFn<'_, ()> = Box::new(move |fb, _| {
+            let fault = k32(fb, Dispatches::FAULT_REFUSED_WRITE)?;
+            store_at(fb, records, Dispatches::FAULT_AT, fault, 4)?;
+            Ok(ArmEnd::FallThrough(Vec::new()))
+        });
+        fb.if_(&mut (), present, mark, None)?;
+        Ok(ArmEnd::FallThrough(Vec::new()))
+    });
+    fb.if_(&mut (), valid, write, Some(refused))?;
     Ok(())
 }

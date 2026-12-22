@@ -88,6 +88,65 @@
 //! input, input assembly or dynamic topology. The encoder's mesh draws draw it
 //! (`crate::mesh_draw`), and only they ([`Refusal::MeshDraw`] for a draw of primitives or patches).
 
+#[cfg(unix)]
+mod agx;
+#[cfg(not(unix))]
+#[path = "render/no_agx.rs"]
+mod agx;
+pub(crate) use agx::{PatchCall as NativePatchCall, Patches as NativePatches, Tile as NativeTile, TileArguments};
+#[cfg(unix)]
+pub(crate) use agx::private_icd;
+mod kept;
+
+static NATIVE_AGX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+impl crate::Device {
+    /// Select native-only Metal pipelines before creating the process's first device.
+    pub fn require_native_agx() {
+        NATIVE_AGX.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+pub(crate) fn native_agx() -> bool {
+    NATIVE_AGX.load(std::sync::atomic::Ordering::Acquire)
+}
+
+const NATIVE_CALL: &str = "isim_import_render (native AGX required)";
+
+/// The native path does not take what was asked: `reason` says what and why.
+pub(crate) fn not_native(reason: impl Into<Box<str>>) -> Error {
+    Error::ImportRefused {
+        call: NATIVE_CALL,
+        reason: reason.into(),
+    }
+}
+
+pub(crate) fn missing_native() -> Error {
+    Error::Vulkan {
+        call: NATIVE_CALL,
+        result: vk::Result::ERROR_FEATURE_NOT_PRESENT,
+    }
+}
+
+/// No native content was made of `request`, for `why`.
+fn unmade(why: agx::Unmade, request: Option<&[u8]>) -> Error {
+    match why {
+        agx::Unmade::NoReply => refused_native(request),
+        agx::Unmade::Refused(reason) => not_native(reason),
+    }
+}
+
+/// No native content for `request`: [`Error::CompilerRefused`] where the compiler's last answer to
+/// it was a refusal that said why, else [`missing_native`].
+fn refused_native(request: Option<&[u8]>) -> Error {
+    match request.and_then(agx::refusal) {
+        Some(reason) => Error::CompilerRefused {
+            call: NATIVE_CALL,
+            reason: Box::from(&*reason),
+        },
+        None => missing_native(),
+    }
+}
 use crate::cache::{self, Lowerings};
 use crate::counters::{Counters, FirstUse, Gauge, Metric};
 use crate::depth_stencil::EVERY_FRAGMENT;
@@ -183,6 +242,12 @@ pub(crate) struct RenderInner {
     /// (`newRenderPipelineStateWithMeshDescriptor:options:reflection:error:`'s), of which the
     /// state keeps nothing: no pass makes its content again.
     descriptor: Option<RenderPipelineDescriptor>,
+    /// A native state's compiler request, of which the content for a pass of other colours is made
+    /// ([`RenderPipelineState::native_for_pass`]). `None` for a state made for such a pass.
+    request: Option<kept::Kept>,
+    /// The native states made for such passes, by their colours: a pass asks at each set of the
+    /// state, and the request may be long.
+    recolored: Mutex<Vec<(kept::Colors, RenderPipelineState)>>,
     /// The state of the content's depth range twin ([`RenderPipelineState::folded`]), made at the
     /// state's first draw that needs it.
     folded: OnceLock<RenderPipelineState>,
@@ -249,9 +314,10 @@ impl OffsetLayout {
                 (slot < BUFFER_SLOTS).then_some((Self::index(table, slot), used))
             })
             .chain(bindings.iter().enumerate().filter_map(
-                |(binding, &DrawBinding { index: slot, .. })| {
+                |(binding, &input)| {
+                    let slot = input.index;
                     (slot < BUFFER_SLOTS)
-                        .then_some((Self::index(VERTEX, slot), OffsetUse::Vertex(binding)))
+                        .then_some((Self::index(input.table(), slot), OffsetUse::Vertex(binding)))
                 },
             ))
             .collect();
@@ -301,17 +367,60 @@ pub(crate) struct DrawBinding {
     pub(crate) stride: BindingStride,
 }
 
+impl DrawBinding {
+    pub(crate) fn table(self) -> usize {
+        match self.stride {
+            BindingStride::FragmentConstants => FRAGMENT,
+            BindingStride::MeshConstants => MESH,
+            BindingStride::ObjectConstants => OBJECT,
+            _ => VERTEX,
+        }
+    }
+}
+
 /// Where a fixed-function vertex binding's stride comes from.
 #[derive(Clone, Copy)]
 pub(crate) enum BindingStride {
     /// The descriptor's, which the content's pipelines bake, or, where the content's strides are
     /// dynamic state ([`Draws::strides`]), which each draw binds.
     Static(u32),
+    /// Native AGX fragment constants carried by a zero-stride Vulkan binding.
+    #[cfg_attr(not(unix), allow(dead_code, reason = "only native AGX makes it"))]
+    FragmentConstants,
+    /// Native AGX mesh function buffers (the mesh table) carried by a zero-stride Vulkan binding.
+    #[cfg_attr(not(unix), allow(dead_code, reason = "only native AGX makes it"))]
+    MeshConstants,
+    /// Native AGX object function buffers (the object table) carried by a zero-stride Vulkan
+    /// binding.
+    #[cfg_attr(not(unix), allow(dead_code, reason = "only native AGX makes it"))]
+    ObjectConstants,
     /// The bind's (`MTLBufferLayoutStrideDynamic`), which each draw binds as dynamic state, held
     /// to what Vulkan's vertex input fetches at: a multiple of `alignment`, the largest component
     /// size of an attribute the binding holds (of the whole format for a packed one), and 0 or at
     /// least `end`, where its attributes end.
     PerBind { alignment: u32, end: u32 },
+    /// A native AGX vertex function's buffer that a layout of `MTLBufferLayoutStrideDynamic`
+    /// fetches from: Apple's fetch reads the bind's stride (its low 32 bits, as Metal reads it),
+    /// which the driver takes from the binding's dynamic stride (`hk_isim_ranges.h`,
+    /// `ISIM_LOAD_ATTRIBUTE_STRIDE`), each draw binding it as [`PerBind`](Self::PerBind) does. The
+    /// driver holds it in 16 bits: a draw at a stride past `u16::MAX` is refused, never truncated
+    /// ([`native_bind_stride`]).
+    #[cfg_attr(not(unix), allow(dead_code, reason = "only native AGX makes it"))]
+    NativePerBind,
+}
+
+/// The stride a draw binds for a [`BindingStride::NativePerBind`] binding: the slot's bind stride
+/// (`bound`, its low 32 bits), which the native driver holds as a 16-bit dynamic binding stride.
+///
+/// Err: [`Gap::Draw`] of [`DrawKind::VertexStride`](crate::DrawKind::VertexStride) past `u16::MAX`, `MTLAttributeStrideStatic`
+/// among them, where Metal draws it.
+pub(crate) fn native_bind_stride(bound: u64) -> Result<u64, Error> {
+    if bound > u64::from(u16::MAX) {
+        return Err(Error::Unsupported(Gap::Draw {
+            kind: crate::error::DrawKind::VertexStride,
+        }));
+    }
+    Ok(bound)
 }
 
 /// What a draw of a content supplies, from the translator.
@@ -497,9 +606,116 @@ const DYNAMIC: [vk::DynamicState; 17] = [
     vk::DynamicState::BLEND_CONSTANTS,
 ];
 
+/// How a tile function's kernel is bound and how large its frame is
+/// (tests/metal/native/tile_air.py's `part`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TileLayout {
+    /// The function reads imageblock members, which the save program copies out.
+    pub(crate) reads: bool,
+    /// It writes some: there is a restore program.
+    pub(crate) restores: bool,
+    /// `threadgroupSizeMatchesTileSize`.
+    pub(crate) matches: bool,
+    /// It has a `[[threads_per_grid]]` argument.
+    pub(crate) counts_threads: bool,
+    /// The kernel's buffer slots of the parameter words, the frame and the tile threadgroup memory.
+    pub(crate) words: u32,
+    pub(crate) frame: u32,
+    pub(crate) memory: Option<u32>,
+    /// Its `[[threadgroup(n)]]` arguments, in the order the parameter words hold them.
+    pub(crate) arguments: Vec<u32>,
+    /// The frame's bytes for each pixel of the tiles that cover the pass.
+    pub(crate) pixel_bytes: u32,
+    /// The parameter words end with the colours' starting values, which the kernel reads past the
+    /// pass's edge; without, what the function reads there is not known and it needs whole tiles.
+    pub(crate) edges: bool,
+}
+
+impl TileLayout {
+    /// `TILC`, u8 version, u8 flags, u8 slots of the words, the frame and the threadgroup memory
+    /// (255: none), u8 threadgroup argument count, u16 bytes per pixel, a u8 slot per argument.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    fn of(part: &[u8]) -> Option<TileLayout> {
+        let &[1, flags, words, frame, memory, count, low, high, ref arguments @ ..] =
+            part.strip_prefix(b"TILC")?
+        else {
+            return None;
+        };
+        let slot = |slot: u8| (slot < 31).then_some(u32::from(slot));
+        let pixel_bytes = u32::from(u16::from_le_bytes([low, high]));
+        let arguments: Vec<u32> = arguments.iter().map(|&a| slot(a)).collect::<Option<_>>()?;
+        let memory = match memory {
+            255 => None,
+            memory => Some(slot(memory)?),
+        };
+        let distinct = |slots: &[u32]| {
+            let mask = slots.iter().fold(0u32, |mask, slot| mask | 1 << slot);
+            mask.count_ones() as usize == slots.len()
+        };
+        let (words, frame) = (slot(words)?, slot(frame)?);
+        let own: Vec<u32> = [words, frame].into_iter().chain(memory).collect();
+        if flags & !31 != 0
+            || pixel_bytes == 0
+            || arguments.len() != usize::from(count)
+            || memory.is_some() == arguments.is_empty()
+            || !distinct(&own)
+            || !distinct(&arguments)
+        {
+            return None;
+        }
+        Some(TileLayout {
+            reads: flags & 1 != 0,
+            restores: flags & 2 != 0,
+            matches: flags & 4 != 0,
+            counts_threads: flags & 8 != 0,
+            words,
+            frame,
+            memory,
+            arguments,
+            pixel_bytes,
+            edges: flags & 16 != 0,
+        })
+    }
+}
+
 /// What one render pipeline content compiles to, shared by every state of it and held by the
 /// device's map of contents until the map forgets it.
+impl RenderCompiled {
+    /// Whether this native AGX mesh content draws the mesh grid `groups` exactly (one launch the
+    /// driver's object publishes unchanged); `None` for any other content.
+    pub(crate) fn native_mesh_grid(&self, groups: [u32; 3]) -> Option<bool> {
+        self.native.as_ref()?.grid_ok(self.core.device.handle(), groups)
+    }
+
+    /// A native AGX post-tessellation content's tessellation state and patch draw
+    /// (`isim_cmd_draw_patches`); `None` for any other content.
+    pub(crate) fn native_patches(&self) -> Option<NativePatches> {
+        self.native.as_ref()?.patches()
+    }
+
+    /// A native AGX tile function content's tile dispatch (`isim_cmd_dispatch_tile`); `None` for
+    /// any other content.
+    pub(crate) fn native_tile(&self) -> Option<NativeTile> {
+        self.native.as_ref()?.tile()
+    }
+}
+
+/// What a tile function that waits for its whole tile runs as (tests/metal/native/tile_air.py),
+/// in place of the fragment launch: its content's own program saves the imageblock members it
+/// reads to a buffer, the frame; the kernel runs between two renderings, one threadgroup a tile,
+/// on the frame; the restore program, first in the second rendering, writes back what it wrote.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) struct TileKernel {
+    pub(crate) kernel: crate::pipeline::ComputePipelineState,
+    /// `None` for a function that writes no imageblock member.
+    pub(crate) restore: Option<RenderPipelineState>,
+    pub(crate) layout: TileLayout,
+}
+
 pub(crate) struct RenderCompiled {
+    native: Option<agx::Native>,
+    /// Set for a native tile function that waits for its whole tile.
+    pub(crate) tile_kernel: Option<TileKernel>,
     core: Arc<Core>,
     /// On a device without the attachment feedback loop, the render pass object of the own inputs
     /// form of the content's attachment formats and samples that its `VkPipeline`s of
@@ -1033,7 +1249,13 @@ pub(crate) fn stage_infos<'a>(
 /// The fixed-function state of a content's `VkPipeline`s, as Vulkan takes it: the descriptor's
 /// vertex layout, attachments, blending, sample count and private sample mask, as the translator
 /// states them.
+#[derive(Default)]
 struct Fixed {
+    /// Bytes a pixel of a native content's explicit imageblock, whose private attachments
+    /// (`pass::block_slots`) are the last of `colors`; 0 without one.
+    imageblock: u32,
+    /// Whether a native content's fragment or tile function stores to memory.
+    stores_memory: bool,
     bindings: Vec<vk::VertexInputBindingDescription>,
     /// Whether a binding's stride is set per bind: every binding's stride is dynamic state
     /// (`VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE`, core in Vulkan 1.3), which each draw binds
@@ -1134,7 +1356,7 @@ impl crate::Device {
     ) -> Result<RenderPipelineState, Error> {
         let stages = std::iter::once(&descriptor.vertex).chain(&descriptor.fragment);
         (self.render_pipeline_state(
-            descriptor,
+            descriptor, None,
             (0, 0, [0; 2], Chroma::default(), false),
             sampler_ids,
         ))
@@ -1200,6 +1422,7 @@ impl crate::Device {
         descriptor: &MeshPipelineDescriptor,
         sampler_ids: impl FnOnce(&[NumberedSampler]) -> Result<Vec<u32>, Error>,
     ) -> Result<RenderPipelineState, Error> {
+        if native_agx() { return Err(missing_native()); }
         let samples = descriptor.raster_sample_count;
         if !(samples.is_power_of_two() && samples <= 64) {
             return Err(Error::Unsupported(Gap::RenderPipeline {
@@ -1225,6 +1448,8 @@ impl crate::Device {
                 tag: AtomicU64::new(0),
                 numbered,
                 descriptor: None,
+                request: None,
+                recolored: Mutex::default(),
                 folded: OnceLock::new(),
             }),
         })
@@ -1249,9 +1474,56 @@ impl crate::Device {
     /// [`Metrics::translations_at_encode`](crate::Metrics), and one for `chroma`'s 4:2:2 textures
     /// in [`Metrics::chroma_contents`](crate::Metrics) too, and for its textures held in two planes
     /// in [`Metrics::two_plane_contents`](crate::Metrics).
+    /// Supply the original Metal libraries only for a private native build.
+    pub fn native_render_pipeline_state(
+        &self, descriptor: &RenderPipelineDescriptor, request: &[u8],
+        sampler_ids: impl FnOnce(&[NumberedSampler]) -> Result<Vec<u32>, Error>,
+    ) -> Result<RenderPipelineState, Error> {
+        if !native_agx() { return Err(missing_native()); }
+        self.render_pipeline_state(descriptor, Some(request),
+            (0, 0, [0; 2], Chroma::default(), false), sampler_ids)
+    }
+
+    /// A native AGX mesh render pipeline state for one `threadsPerMeshThreadgroup` (`threads`)
+    /// and, with an object function, one `threadsPerObjectThreadgroup` (`object`, ignored
+    /// without one): the private ICD bakes both into its stages, so the caller keeps one state
+    /// per pair and binds the one each draw names. `request` is the compiler request
+    /// (`mesh colors ...`). Err: [`Error::CompilerRefused`] where the compiler refused the
+    /// request, [`Error::ImportRefused`] where the runtime or the ICD does not import the
+    /// pipeline, or these threadgroups, exactly; both say why.
+    pub fn native_mesh_render_pipeline_state(
+        &self, descriptor: &MeshPipelineDescriptor, request: &[u8], threads: [u32; 3],
+        object: [u32; 3],
+        sampler_ids: impl FnOnce(&[NumberedSampler]) -> Result<Vec<u32>, Error>,
+    ) -> Result<RenderPipelineState, Error> {
+        if !native_agx() { return Err(missing_native()); }
+        let core = self.core();
+        let made = agx::load_mesh(core, descriptor, request, threads, object);
+        let compiled = Arc::new(made.map_err(|why| unmade(why, Some(request)))?);
+        let numbered = number_samplers(
+            core,
+            compiled.numbered.clone(),
+            &compiled.constexprs,
+            sampler_ids,
+            constexpr_unstated,
+        )?;
+        Ok(RenderPipelineState {
+            inner: Arc::new(RenderInner {
+                compiled,
+                tag: AtomicU64::new(0),
+                numbered,
+                descriptor: None,
+                request: None,
+                recolored: Mutex::default(),
+                folded: OnceLock::new(),
+            }),
+        })
+    }
+
     fn render_pipeline_state(
         &self,
         descriptor: &RenderPipelineDescriptor,
+        request: Option<&[u8]>,
         (arrays, words, srgb, chroma, encode): (u8, u64, [u128; 2], Chroma, bool),
         sampler_ids: impl FnOnce(&[NumberedSampler]) -> Result<Vec<u32>, Error>,
     ) -> Result<RenderPipelineState, Error> {
@@ -1265,6 +1537,10 @@ impl crate::Device {
             arrays,
             chroma,
             constant_views: false,
+            request: request.map(|r| {
+                use sha2::Digest;
+                sha2::Sha256::digest(r).into()
+            }),
         };
         let compiled = match core.kernels.find_render(&key) {
             Some(compiled) => compiled,
@@ -1282,6 +1558,14 @@ impl crate::Device {
                     // A content for a pass's 2D arrays or for its draws' bindings has no record of
                     // its own.
                     let own = (arrays, words, srgb, chroma.any()) == (0, 0, [0; 2], false);
+                    if native_agx() {
+                        if !own {
+                            return Err(not_native("a second content for what a draw binds"));
+                        }
+                        let native = agx::load(core, descriptor, *content, request)
+                            .map_err(|why| unmade(why, request))?;
+                        return Ok(core.kernels.keep_render(key, Arc::new(native), &core.counters));
+                    }
                     let record = match own {
                         true => recorded(core, descriptor, content),
                         false => None,
@@ -1338,6 +1622,8 @@ impl crate::Device {
                 tag: AtomicU64::new(0),
                 numbered,
                 descriptor: Some(descriptor.clone()),
+                request: request.filter(|_| !encode).and_then(kept::Kept::of),
+                recolored: Mutex::default(),
                 folded: OnceLock::new(),
             }),
         })
@@ -1985,6 +2271,8 @@ impl Fixed {
             })
         };
         Fixed {
+            imageblock: 0,
+            stores_memory: false,
             bindings,
             strides: per_bind_strides(pipeline),
             divisors,
@@ -2425,6 +2713,8 @@ impl RenderCompiled {
             }
         };
         Ok(RenderCompiled {
+            native: None,
+            tile_kernel: None,
             core: Arc::clone(core),
             pass,
             stages,
@@ -2567,6 +2857,12 @@ impl RenderCompiled {
     /// disabled): a dynamic state each bind sets.
     pub(crate) fn discards(&self) -> bool {
         self.fixed.discard
+    }
+
+    /// Whether the content's functions are native AGX programs (`render::agx`), whose draws may
+    /// take the native lane (`crate::lane`).
+    pub(crate) fn is_native(&self) -> bool {
+        self.native.is_some()
     }
 
     /// The `VkPipeline` of the content for draws of `topology`'s class, a point, line or triangle
@@ -2790,7 +3086,9 @@ impl RenderCompiled {
     /// the pass's colour attachments', by index, an absent one where the pass has none, and its
     /// second planes' the pass's (`Pass::planes`), its depth and stencil formats the pass's depth
     /// and stencil attachments', or none without one, and its raster sample count the
-    /// attachments'.
+    /// attachments'. A native tile function's content names no depth or stencil format, as Metal's
+    /// tile pipelines do not, and its dispatch tests neither: any pass's do. A content without the
+    /// explicit imageblock leaves the pass's private attachments alone.
     pub(crate) fn renders_into(&self, pass: &Pass) -> bool {
         let fixed = &self.fixed;
         let format = |t: Option<&crate::pass::Target>| {
@@ -2798,9 +3096,16 @@ impl RenderCompiled {
         };
         let formats = (pass.colors.iter().map(|t| format(t.as_ref())))
             .chain(pass.planes.iter().map(|t| t.attachment.format));
-        fixed.colors.iter().copied().eq(formats)
-            && fixed.depth == format(pass.depth.as_ref())
-            && fixed.stencil == format(pass.stencil.as_ref())
+        let tile = self.native_tile().is_some();
+        // They are the pass's last colour attachments, and such a pass has no second planes.
+        let block = pass.imageblock();
+        let beside = fixed.imageblock == 0;
+        let slots = if beside { crate::pass::block_slots(block).len() } else { 0 };
+        let colors = pass.colors.len() + pass.planes.len() - slots;
+        (beside || fixed.imageblock == block)
+            && fixed.colors.iter().copied().eq(formats.take(colors))
+            && (tile || fixed.depth == format(pass.depth.as_ref()))
+            && (tile || fixed.stencil == format(pass.stencil.as_ref()))
             && fixed.samples == pass.samples
     }
 
@@ -2815,6 +3120,9 @@ impl RenderCompiled {
     ///
     /// [`DrawKind::AttachmentFormats`]: crate::DrawKind::AttachmentFormats
     pub(crate) fn lacked_past(&self, pass: &Pass) -> Option<u8> {
+        if self.fixed.imageblock != 0 || pass.imageblock() != 0 {
+            return None;
+        }
         let fixed = &self.fixed;
         let format = |t: Option<&crate::pass::Target>| {
             t.map_or(vk::Format::UNDEFINED, |t| t.attachment.format)
@@ -3038,6 +3346,9 @@ impl RenderCompiled {
             // SAFETY: the modules, the layout and the cache are the device's; each module holds
             // its constants fixed; the formats are the attachments' the translator maps for the
             // device, for the features device creation enabled.
+            if let Some(native) = &self.native {
+                return native.pipeline(core.device.handle(), &info);
+            }
             unsafe { core.device.create_graphics_pipelines(cache, &[info], None) }
         })
     }
@@ -3164,7 +3475,7 @@ impl RenderPipelineState {
         }
         let numbered = (&self.inner.compiled.numbered, &self.inner.numbered.ids);
         let state = device.render_pipeline_state(
-            &descriptor,
+            &descriptor, None,
             (arrays, 0, [0; 2], Chroma::default(), true),
             |samplers| match samplers == numbered.0.as_slice() {
                 true => Ok(numbered.1.clone()),
@@ -3175,6 +3486,145 @@ impl RenderPipelineState {
             true => Ok(state),
             false => Err(refused()),
         }
+    }
+
+    /// The colours a native content of this state draws into `pass` with, where the pass has others
+    /// than the state names and all else fits: a colour past the pass's last one unset, and one of
+    /// the pass that the state does not name with its format and no component written, so that it
+    /// stays as it is. `None` where another format, a depth or stencil format or the sample count
+    /// is not the pass's, and for a colour unset between the pass's
+    /// ([`RenderCompiled::lacked_past`]).
+    fn colors_for(&self, pass: &Pass) -> Option<kept::Colors> {
+        let compiled = &self.inner.compiled;
+        let fixed = &compiled.fixed;
+        let format = |t: Option<&crate::pass::Target>| {
+            t.map_or(vk::Format::UNDEFINED, |t| t.attachment.format)
+        };
+        let tile = compiled.native_tile().is_some();
+        let fits = (tile || fixed.depth == format(pass.depth.as_ref()))
+            && (tile || fixed.stencil == format(pass.stencil.as_ref()))
+            && fixed.samples == pass.samples
+            && fixed.imageblock == 0
+            && pass.imageblock() == 0
+            && fixed.planes == 0
+            && pass.planes.is_empty();
+        if !fits {
+            return None;
+        }
+        let mut colors = self.inner.descriptor.as_ref()?.color_attachments;
+        for (at, color) in colors.iter_mut().enumerate() {
+            let target = pass.colors.get(at).and_then(Option::as_ref);
+            match (color.is_some(), target) {
+                (true, None) if at < pass.colors.len() => return None,
+                (true, None) => *color = None,
+                (false, Some(target)) => {
+                    let format = target.texture.descriptor().pixel_format;
+                    let mut kept = metal2vulkan::pipeline::ColorAttachmentDescriptor::new(format);
+                    kept.write_mask = metal2vulkan::metal::ColorWriteMask::NONE;
+                    *color = Some(kept);
+                }
+                (true, Some(target)) if fixed.colors.get(at) != Some(&target.attachment.format) => {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        Some(colors)
+    }
+
+    /// The native state that draws this state into `pass`, which this state's own content does not
+    /// render into: the content the compiler makes of its request with the pass's colours
+    /// ([`colors_for`](Self::colors_for)), which the compiler and the caches hold as any other
+    /// request's. The first set in such a pass waits for it, as a pipeline's creation does; the
+    /// state keeps it for the others. `None` where the pass's colours are not what is in the way.
+    ///
+    /// Err: [`Error::ImportRefused`], which names the state's functions, the colours and why.
+    pub(crate) fn native_for_pass(
+        &self,
+        device: &crate::Device,
+        pass: &Pass,
+    ) -> Result<Option<RenderPipelineState>, Error> {
+        let Some(colors) = self.colors_for(pass) else {
+            return Ok(None);
+        };
+        let held = (lock(&self.inner.recolored).iter())
+            .find_map(|(of, state)| (*of == colors).then(|| state.clone()));
+        if held.is_some() {
+            return Ok(held);
+        }
+        let refused =
+            |why: String| not_native(format!("{} in a pass with {why}", self.function_names()));
+        let named = |colors: &kept::Colors| match kept::names(colors) {
+            names if names.is_empty() => "no colour".to_owned(),
+            names => names.join(" "),
+        };
+        let state = self.with_colors(device, colors).and_then(|state| {
+            match state.inner.compiled.renders_into(pass) {
+                true => Ok(state),
+                false => Err(not_native("it does not render into the pass")),
+            }
+        });
+        let state = state.map_err(|why| {
+            let own = self
+                .inner
+                .descriptor
+                .as_ref()
+                .map(|d| named(&d.color_attachments));
+            let why = match why {
+                Error::CompilerRefused { reason, .. } => {
+                    format!("the compiler refused it: {reason}")
+                }
+                Error::ImportRefused { reason, .. } => reason.into(),
+                other => other.to_string(),
+            };
+            refused(format!(
+                "{}, made for {}: {why}",
+                named(&colors),
+                own.unwrap_or_default()
+            ))
+        })?;
+        let mut made = lock(&self.inner.recolored);
+        // Another thread may have made it meanwhile.
+        if made.iter().all(|(of, _)| *of != colors) {
+            made.push((colors, state.clone()));
+        }
+        Ok(Some(state))
+    }
+
+    /// The native state of this state's descriptor and request with `colors` for its own.
+    fn with_colors(
+        &self,
+        device: &crate::Device,
+        colors: kept::Colors,
+    ) -> Result<RenderPipelineState, Error> {
+        let (Some(from), Some(request)) = (&self.inner.descriptor, &self.inner.request) else {
+            return Err(not_native("the state keeps no compiler request"));
+        };
+        let request = (request.with_colors(&from.color_attachments, &colors))
+            .ok_or_else(|| not_native("its compiler request does not name its colours"))?;
+        let mut descriptor = from.clone();
+        descriptor.color_attachments = colors;
+        let numbered = (&self.inner.compiled.numbered, &self.inner.numbered.ids);
+        device.render_pipeline_state(
+            &descriptor,
+            Some(&request),
+            (0, 0, [0; 2], Chroma::default(), true),
+            |samplers| match samplers == numbered.0.as_slice() {
+                true => Ok(numbered.1.clone()),
+                false => Err(not_native("it numbers other samplers")),
+            },
+        )
+    }
+
+    /// The names of this state's functions, for a refusal.
+    fn function_names(&self) -> String {
+        let name = |stage: Option<&StageSource>| match stage {
+            Some(StageSource::Function(f)) => f.function.info().name.to_owned(),
+            _ => "none".to_owned(),
+        };
+        (self.inner.descriptor.as_ref()).map_or_else(String::new, |d| {
+            format!("{}/{}", name(Some(&d.vertex)), name(d.fragment.as_ref()))
+        })
     }
 
     /// The state of this state's content for draws under a viewport depth range past `[0, 1]`
@@ -3229,6 +3679,8 @@ impl RenderPipelineState {
                 tag: AtomicU64::new(0),
                 numbered,
                 descriptor: Some(descriptor.clone()),
+                request: None,
+                recolored: Mutex::default(),
                 folded: OnceLock::new(),
             }),
         };
@@ -3307,7 +3759,7 @@ impl RenderPipelineState {
             return Ok(self.clone());
         };
         device.render_pipeline_state(
-            descriptor,
+            descriptor, None,
             (arrays, words, srgb, chroma, true),
             |samplers| match samplers == numbered.0.as_slice() {
                 true => Ok(numbered.1.clone()),
@@ -3440,6 +3892,21 @@ impl RenderPipelineState {
             .collect()
     }
 
+    /// Bytes a pixel of the explicit imageblock a native content's functions name, as the private
+    /// attachments of its pass hold it ([`CommandBuffer::native_imageblock_encoder`]); 0 without
+    /// one.
+    ///
+    /// [`CommandBuffer::native_imageblock_encoder`]: crate::CommandBuffer
+    #[doc(hidden)]
+    pub fn native_imageblock(&self) -> u32 {
+        self.inner.compiled.fixed.imageblock
+    }
+
+    /// Whether a native content's fragment or tile function stores to memory.
+    pub(crate) fn native_stores(&self) -> bool {
+        self.inner.compiled.fixed.stores_memory
+    }
+
     /// `imageblockSampleLength`: the bytes of one sample of the state's imageblock, its color
     /// attachments' texels as Metal packs them, each set format's in index order at its
     /// component's alignment, depth and stencil excluded
@@ -3568,6 +4035,9 @@ impl Drop for RenderCompiled {
         // Only what was made: a main pipeline no call or draw made, or whose make failed, is none.
         for pipeline in self.cells.made() {
             (self.core.reaper).give(Job::Free(Free::Pipeline(pipeline)));
+        }
+        if let Some(native) = &self.native {
+            native.release(self.core.device.handle());
         }
         release(&self.core, &self.stages);
         if let Some(twin) = &mut self.words {

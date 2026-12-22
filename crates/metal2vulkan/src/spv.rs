@@ -5729,6 +5729,7 @@ pub enum ExecutionMode {
     DerivativeGroupLinearKHR = 5290,
     OutputTrianglesEXT = 5298,
     PixelInterlockOrderedEXT = 5366,
+    SampleInterlockOrderedEXT = 5368,
     MaximallyReconvergesKHR = 6023,
     #[cfg(test)]
     FPFastMathDefault = 6028,

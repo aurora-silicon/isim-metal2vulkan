@@ -18,7 +18,10 @@ use crate::tests::command::on_device::{
     each_device, fill, finished, shared_event, within, Arena, Busy, PATIENCE,
 };
 use crate::tests::labels::Label;
-use crate::{Buffer, CommandBuffer, CommandQueue, Device, Event, SharedEvent};
+use crate::{
+    Buffer, CommandBuffer, CommandBufferError, CommandBufferStatus, CommandQueue, Device, Event,
+    SharedEvent,
+};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -516,5 +519,168 @@ fn the_first_notification_starts_the_thread() {
             "{name}: one thread"
         );
         drop((event, device));
+    });
+}
+
+/// A listener taken back by its handle never runs and is no longer the event's; one that ran is not
+/// taken back.
+#[test]
+fn a_listener_taken_back_never_runs() {
+    each_device(Label::EventListenerTakenBack, |name, _, device| {
+        let event = shared_event(&device);
+        let (send, receive) = mpsc::channel();
+        let listen = |value: u64| {
+            let send = send.clone();
+            (event.add_listener(value, move |_| {
+                let _ = send.send(value);
+            }))
+            .expect("a listener")
+        };
+        let (first, second, third) = (listen(1), listen(1), listen(5));
+        assert_eq!(event.listener_count(), 3, "{name}");
+        assert!(second.cancel(), "{name}: a listener that waits");
+        assert_eq!(event.listener_count(), 2, "{name}");
+        event.set_signaled_value(1);
+        assert_eq!(receive.recv_timeout(PATIENCE), Ok(1), "{name}");
+        assert!(!first.cancel(), "{name}: a listener that ran");
+        assert_eq!(event.listener_count(), 1, "{name}");
+        // a handle that is dropped leaves its listener
+        drop(third);
+        event.set_signaled_value(5);
+        assert_eq!(receive.recv_timeout(PATIENCE), Ok(5), "{name}");
+        assert!(receive.try_recv().is_err(), "{name}: one run each");
+        let last = listen(9);
+        // the thread that runs listeners holds the event until it is done with it
+        let held = std::sync::Arc::downgrade(event.as_event().inner());
+        drop(event);
+        within(name, || held.strong_count() == 0);
+        assert!(!last.cancel(), "{name}: the event is gone");
+        drop(device);
+    });
+}
+
+/// A wait with a limit gives up: the command buffer ends with [`CommandBufferError::WaitTimeout`],
+/// what it signals before the wait lands and what it signals after it does not, and the command
+/// buffer behind it on its queue runs. A wait met in time, and one with no limit beside it, are
+/// held no shorter than they need.
+#[test]
+fn a_wait_with_a_limit_gives_up() {
+    each_device(Label::EventWaitGivesUp, |name, _, device| {
+        let limit = Duration::from_millis(200);
+        let (never, event) = (shared_event(&device), shared_event(&device));
+        let queue = queue(&device);
+        let buffer = || queue.command_buffer().expect("a command buffer");
+        let gives_up = buffer();
+        (gives_up.encode_signal_event(event.as_event(), 1)).expect("a signal");
+        (gives_up.encode_wait_for_event_within(never.as_event(), 1, limit)).expect("a wait");
+        (gives_up.encode_signal_event(event.as_event(), 2)).expect("a signal");
+        let behind = buffer();
+        (behind.encode_signal_event(event.as_event(), 3)).expect("a signal");
+        let begun = std::time::Instant::now();
+        gives_up.commit().expect("a commit");
+        within(name, || event.signaled_value() == 1);
+        assert_eq!(gives_up.error(), None, "{name}: before its limit");
+        within(name, || gives_up.status() == CommandBufferStatus::Error);
+        assert!(begun.elapsed() >= limit, "{name}: {:?}", begun.elapsed());
+        assert_eq!(gives_up.error(), Some(CommandBufferError::WaitTimeout), "{name}");
+        assert_eq!(event.signaled_value(), 1, "{name}: the signal after the wait");
+        behind.commit().expect("a commit");
+        finished(name, &behind);
+        assert_eq!(event.signaled_value(), 3, "{name}: the queue goes on");
+
+        // the first wait has no limit, and outlasts the second's, which is met in time
+        let met = buffer();
+        (met.encode_wait_for_event(never.as_event(), 1)).expect("a wait");
+        (met.encode_wait_for_event_within(event.as_event(), 4, limit)).expect("a wait");
+        (met.encode_wait_for_event(event.as_event(), 5)).expect("a wait");
+        met.commit().expect("a commit");
+        std::thread::sleep(limit * 2);
+        assert_eq!(met.error(), None, "{name}: the first wait has no limit");
+        event.set_signaled_value(4);
+        never.set_signaled_value(1);
+        std::thread::sleep(limit * 2);
+        assert_eq!(met.error(), None, "{name}: the last wait has no limit");
+        event.set_signaled_value(5);
+        finished(name, &met);
+        drop((gives_up, behind, met, buffer));
+        drop((queue, never, event, device));
+    });
+}
+
+/// A wait with a limit whose value came in time, on a queue with no room for its command buffer:
+/// past the limit it still waits, without an error, and the submit thread sleeps, so another
+/// client's command buffer is submitted at once. The limit left behind once kept that thread
+/// busy, on the lock every commit takes, for as long as the queue stayed full.
+#[test]
+fn a_met_wait_past_its_limit_holds_up_no_other_queue() {
+    each_device(Label::EventWaitMetWhileFull, |name, _, device| {
+        let limit = Duration::from_millis(100);
+        let mut arena = Arena::new(&device);
+        let (word, event) = (arena.buffer(), shared_event(&device));
+        let full = queue(&device);
+        let others: Vec<CommandQueue> = (0..3).map(|_| queue(&device)).collect();
+        let first = full.command_buffer().expect("a command buffer");
+        fill(&first, &word, 0);
+        first.commit().expect("a commit");
+        finished(name, &first);
+        // long enough for two of them to fill the queue
+        first.queue().set_run_for_test(20_000_000);
+        let busy = Busy::new(&device);
+        let mut work: Vec<CommandBuffer> = (1..=2)
+            .map(|number| {
+                let command_buffer = full.command_buffer().expect("a command buffer");
+                fill(&command_buffer, &word, number);
+                submitted(name, &device, &command_buffer);
+                command_buffer
+            })
+            .collect();
+        let held = full.command_buffer().expect("a command buffer");
+        (held.encode_wait_for_event_within(event.as_event(), 1, limit)).expect("a wait");
+        (held.encode_signal_event(event.as_event(), 2)).expect("a signal");
+        held.commit().expect("a commit");
+        within(name, || device.core().work.holding() == 1);
+        event.set_signaled_value(1);
+        std::thread::sleep(limit * 3);
+        // A submit thread that does not sleep can keep a commit out for as long as the queue is
+        // full: the queue is let go after a while, so the test fails and does not hang.
+        let (over, waiting) = std::sync::mpsc::channel::<()>();
+        let gate = &busy;
+        let (took, stalled) = std::thread::scope(|scope| {
+            let guard = scope.spawn(move || {
+                let stalled = waiting.recv_timeout(Duration::from_secs(5)).is_err();
+                if stalled {
+                    gate.open();
+                }
+                stalled
+            });
+            let took: Vec<Duration> = (others.iter())
+                .map(|queue| {
+                    let command_buffer = queue.command_buffer().expect("a command buffer");
+                    fill(&command_buffer, &word, 9);
+                    let begun = std::time::Instant::now();
+                    submitted(name, &device, &command_buffer);
+                    work.push(command_buffer);
+                    begun.elapsed()
+                })
+                .collect();
+            let _ = over.send(());
+            (took, guard.join().expect("the guard"))
+        });
+        println!("{name}: another client's commits, submitted after {took:?}");
+        assert!(!stalled, "{name}: the full queue held up the others: {took:?}");
+        assert!(!device.core().work.past_a_limit(), "{name}: the submit thread sleeps");
+        assert_eq!(device.core().work.in_flight(held.queue()).0, 2, "{name}: still full");
+        assert_eq!(held.error(), None, "{name}: met in time");
+        // the quickest of them: the machine may be loaded
+        let quickest = took.iter().min().expect("three commits");
+        assert!(*quickest < Duration::from_millis(100), "{name}: {took:?}");
+        busy.open();
+        for command_buffer in work.iter().chain([&held]) {
+            finished(name, command_buffer);
+            assert_eq!(command_buffer.error(), None, "{name}");
+        }
+        assert_eq!(event.signaled_value(), 2, "{name}: it ran");
+        drop((work, held, first, others, full));
+        drop((event, word, arena, device));
     });
 }

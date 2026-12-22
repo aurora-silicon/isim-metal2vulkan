@@ -1,6 +1,9 @@
 //! The host's side of the record format: initializing a command buffer, and decoding and
 //! checking what a producer wrote, before a replay reads it. Validation's case model and Metal
-//! executor, and the crate's tests, use it.
+//! executor, the crate's tests, and a consumer that reads back what a translated kernel's compute
+//! commands wrote (`lower::access::icb`) use it: the consumer initializes the buffer's storage,
+//! lets the kernel run, and decodes the storage once that work completed, where a write the
+//! kernel's encoding refused shows as [`CommandBufferError::EncodingFault`].
 
 use super::descriptor::CommandDescriptor;
 #[cfg(doc)]

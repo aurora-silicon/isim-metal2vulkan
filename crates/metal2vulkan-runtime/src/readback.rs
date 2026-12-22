@@ -70,3 +70,19 @@ pub(crate) unsafe fn texels(
         };
     }
 }
+
+/// The sticky error word the instance validation pass of a command buffer's acceleration-structure
+/// builds writes when an instance names an acceleration structure that is not valid for it.
+///
+/// Bound: the value only decides whether that command buffer ends with
+/// `CommandBufferError::InvalidResource`; any nonzero word reads as the error, and it is never used
+/// as an index, a length or an address.
+///
+/// # Safety
+///
+/// `word` points to the four-byte word in a mapped Shared block the command buffer keeps through
+/// its retirement, the builds that write it completed and their writes are visible to the host.
+pub(crate) unsafe fn instance_error(word: *const u32) -> bool {
+    // SAFETY: by the caller.
+    unsafe { word.read_unaligned() != 0 }
+}

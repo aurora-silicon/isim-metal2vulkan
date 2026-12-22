@@ -6,6 +6,9 @@
 pub(super) enum Key {
     // ---- Roles: resources ----
     Buffer,
+    /// `air.tensor`: a kernel's device tensor (`tensor<device T, …>`), bound at a buffer slot to
+    /// its tensor's descriptor.
+    Tensor,
     /// `air.constant`: an argument Apple's OpenCL compiler passes by value, read from a constant
     /// buffer at its location (kernels only).
     Constant,
@@ -159,6 +162,7 @@ pub(super) const BUFFER_ACCESS: &str = "air.read|air.write|air.read_write";
 #[cfg(test)]
 const KEYS: &[(&str, Key)] = &[
     ("air.buffer", Key::Buffer),
+    ("air.tensor", Key::Tensor),
     ("air.constant", Key::Constant),
     ("air.payload", Key::Payload),
     ("air.mesh_grid_properties", Key::MeshGridProperties),
@@ -330,6 +334,7 @@ impl Key {
     pub(super) fn parse(bytes: &[u8]) -> Option<Key> {
         let key = match bytes {
             b"air.buffer" => Key::Buffer,
+            b"air.tensor" => Key::Tensor,
             b"air.constant" => Key::Constant,
             b"air.payload" => Key::Payload,
             b"air.mesh_grid_properties" => Key::MeshGridProperties,
@@ -461,6 +466,7 @@ impl Key {
     pub(super) fn name(self) -> &'static str {
         match self {
             Key::Buffer => "air.buffer",
+            Key::Tensor => "air.tensor",
             Key::Constant => "air.constant",
             Key::IndirectBuffer => "air.indirect_buffer",
             Key::Texture => "air.texture",

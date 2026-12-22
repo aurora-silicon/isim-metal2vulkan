@@ -20,9 +20,12 @@
 //! tests accept and count.
 //!
 //! Metal's `ulong` `atomic_{min,max}` (the owned fixture `unk_ulong_atomics`) compare the texel's
-//! unsigned 64-bit value and return nothing. Their one exact form is a 64-bit image atomic, which
-//! no runtime enables, so they are refused on every profile (`Unsupported{ImageAtomics}`, not
-//! implemented).
+//! unsigned 64-bit value and return nothing. Their one exact form is a 64-bit image atomic: on a
+//! profile that enables `shaderImageInt64Atomics` a texture slot's is an `OpAtomicUMax` /
+//! `OpAtomicUMin` of 64 bits on the slot's `R64ui` image (`Int64ImageEXT`, `Int64Atomics`),
+//! reached at the slot's index past `pipeline::INT64_ATOMIC_ELEMENTS`, while its reads and writes
+//! keep the `Rg32ui` image; on any other profile, and through a texture buffer on every profile,
+//! they are refused (`Unsupported{ImageAtomics}`, not implemented).
 //!
 //! `llvm-as` assembles the fixtures; without them the tests skip visibly.
 
@@ -42,6 +45,7 @@ use crate::pipeline::testing::{
 use crate::spirv::interp::{run_with_images, Buffer, Config, Image, Order, Resources};
 use crate::spirv::ir::TypedModule;
 use crate::spirv::testing::committed_profiles;
+use crate::vk;
 
 use super::identity_harness;
 
@@ -52,6 +56,13 @@ const FORMAT_UNKNOWN: u32 = 0;
 const FORMAT_RG32UI: u32 = 35;
 /// `Int64ImageEXT`.
 const CAPABILITY_INT64_IMAGE: u32 = 5016;
+/// `Int64Atomics`.
+const CAPABILITY_INT64_ATOMICS: u32 = 12;
+const FORMAT_R64UI: u32 = 40;
+const OP_CONSTANT: u16 = 43;
+const OP_ACCESS_CHAIN: u16 = 65;
+const OP_IMAGE_TEXEL_POINTER: u16 = 60;
+const OP_ATOMIC_UMAX: u16 = 239;
 
 fn fixture(name: &str) -> Option<Vec<u8>> {
     match llvm_assemble(&engine_dir().join(format!("{name}.ll"))) {
@@ -466,29 +477,112 @@ fn ulong_slots_are_rg32_images_of_ulong_texels() {
     assert!(compiled > 0);
 }
 
+/// Whether `p` lowers a texture slot's `ulong` atomics: it enables `shaderImageInt64Atomics`, and
+/// its device holds `R64_UINT` storage atomics.
+fn image_int64(p: &DeviceProfile) -> bool {
+    p.fields()
+        .enabled
+        .features
+        .contains(&VkFeature::ShaderImageInt64Atomics)
+        && p.supports_format(
+            vk::Format::R64_UINT,
+            crate::device::FormatUsage::StorageImageAtomic,
+        )
+}
+
 /// `unk_ulong_atomics`: a `ulong` texture's `atomic_max` and `atomic_min` (1D, 1D array, 2D at
 /// 16-bit coordinates, 2D array, 3D, buffer) are refused on every profile,
-/// `Unsupported{ImageAtomics}` not implemented, as is `unk_ulong_atomic_rw`, which also reads and
-/// writes another `ulong` slot, where no device gap of that slot comes first.
+/// `Unsupported{ImageAtomics}` not implemented, as the buffer texture's are on every profile.
+/// `unk_ulong_atomic_rw`, which reads, writes and `atomic_max`es one 2D `ulong` slot and reads and
+/// writes another, is refused so on each profile that does not enable `shaderImageInt64Atomics`
+/// (each committed one without it, and `lavapipe` with it dropped), where no device gap of a slot
+/// comes first; on each that does, it compiles, links and validates (L3), and its module declares
+/// `Int64ImageEXT` and `Int64Atomics`, one `R64ui` storage image of 64-bit unsigned texels beside
+/// the two `Rg32ui` (or formatless) ones, and one 64-bit `OpAtomicUMax` on a texel pointer of
+/// that image, whose element is an access chain past `pipeline::INT64_ATOMIC_ELEMENTS`.
 #[test]
-fn ulong_atomics_are_refused_on_every_device() {
+fn ulong_atomics_are_image_atomics_where_enabled() {
     let Some(bc) = fixture("unk_ulong_atomics") else {
         return;
     };
     let refusal = |u: &Unsupported| {
         u.feature == Feature::ImageAtomics && matches!(u.needs, Needs::NotImplemented)
     };
-    let profiles = profiles();
-    let mut refused = 0;
+    let mut profiles = profiles();
+    profiles.push((
+        "lavapipe without image int64".into(),
+        without("lavapipe", &[VkFeature::ShaderImageInt64Atomics]),
+    ));
+    let (mut refused, mut lowered, mut withheld) = (0, 0, 0);
     for (stem, p) in &profiles {
-        for entry in ["unk_ulong_atomics", "unk_ulong_atomic_rw"] {
+        match compile(&bc, "unk_ulong_atomics", p) {
+            Err(Error::Unsupported(u)) if refusal(&u) => refused += 1,
+            other => panic!("{stem}: unk_ulong_atomics: {:?}", other.map(|_| ())),
+        }
+        let entry = "unk_ulong_atomic_rw";
+        if !image_int64(p) {
             match compile(&bc, entry, p) {
-                Err(Error::Unsupported(u)) if refusal(&u) => refused += 1,
-                Err(Error::Unsupported(u))
-                    if entry == "unk_ulong_atomic_rw" && matches!(u.needs, Needs::AnyOf(_)) => {}
+                Err(Error::Unsupported(u)) if refusal(&u) => withheld += 1,
+                Err(Error::Unsupported(u)) if matches!(u.needs, Needs::AnyOf(_)) => {}
                 other => panic!("{stem}: {entry}: {:?}", other.map(|_| ())),
             }
+            continue;
         }
+        let a = match compile(&bc, entry, p) {
+            Ok(a) => a,
+            Err(Error::Unsupported(u)) if matches!(u.needs, Needs::AnyOf(_)) => continue,
+            Err(e) => panic!("{stem}: {entry}: {e}"),
+        };
+        link_and_validate(&a, p).unwrap_or_else(|e| panic!("{stem}: {entry}: L3: {e}"));
+        lowered += 1;
+        let words = &a.module.words;
+        let all = insts(words);
+        let caps: Vec<u32> = (all.iter())
+            .filter(|(o, _)| *o == OP_CAPABILITY)
+            .map(|(_, w)| w[1])
+            .collect();
+        assert!(caps.contains(&CAPABILITY_INT64_IMAGE), "{stem}: {caps:?}");
+        assert!(caps.contains(&CAPABILITY_INT64_ATOMICS), "{stem}: {caps:?}");
+        let ints: BTreeMap<u32, (u32, u32)> = (all.iter())
+            .filter(|(o, _)| *o == OP_TYPE_INT)
+            .map(|(_, w)| (w[1], (w[2], w[3])))
+            .collect();
+        let images: Vec<&[u32]> = (all.iter())
+            .filter(|(o, _)| *o == OP_TYPE_IMAGE)
+            .map(|(_, w)| *w)
+            .collect();
+        let wide: Vec<&&[u32]> = images.iter().filter(|w| w[8] == FORMAT_R64UI).collect();
+        assert_eq!(wide.len(), 1, "{stem}: {images:?}");
+        assert_eq!(ints.get(&wide[0][2]), Some(&(64, 0)), "{stem}: {wide:?}");
+        assert_eq!(wide[0][7], 2, "{stem}: a storage image: {wide:?}");
+        for w in images.iter().filter(|w| w[8] != FORMAT_R64UI) {
+            assert_eq!(ints.get(&w[2]), Some(&(32, 0)), "{stem}: {w:?}");
+        }
+        // The one atomic: 64 bits, on a texel pointer.
+        let atomics: Vec<&&[u32]> = (all.iter())
+            .filter(|(o, _)| *o == OP_ATOMIC_UMAX)
+            .map(|(_, w)| w)
+            .collect();
+        assert_eq!(atomics.len(), 1, "{stem}");
+        assert_eq!(ints.get(&atomics[0][1]), Some(&(64, 0)), "{stem}");
+        let pointers: BTreeMap<u32, &[u32]> = (all.iter())
+            .filter(|(o, _)| *o == OP_IMAGE_TEXEL_POINTER)
+            .map(|(_, w)| (w[2], *w))
+            .collect();
+        assert!(pointers.contains_key(&atomics[0][3]), "{stem}: {atomics:?}");
+        // Some access chain into the storage array adds `INT64_ATOMIC_ELEMENTS`, a constant the
+        // module holds.
+        let first = crate::pipeline::INT64_ATOMIC_ELEMENTS;
+        assert!(
+            (all.iter()).any(|(o, w)| *o == OP_CONSTANT && w.len() == 4 && w[3] == first),
+            "{stem}: no constant {first}"
+        );
+        assert!(
+            (all.iter()).any(|(o, _)| *o == OP_ACCESS_CHAIN),
+            "{stem}: no access chain"
+        );
     }
-    assert!(refused >= profiles.len(), "{refused}");
+    assert_eq!(refused, profiles.len());
+    assert!(lowered >= 1, "no profile lowered the atomic");
+    assert!(withheld >= 1, "no profile withheld the atomic");
 }

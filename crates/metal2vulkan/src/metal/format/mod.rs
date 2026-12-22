@@ -1845,6 +1845,43 @@ pub fn views_with_usage(pf: PixelFormat, view: PixelFormat) -> bool {
     views_without_usage(pf, view) || color(pf).is_some_and(|size| color(view) == Some(size))
 }
 
+/// The integer format of a normalized color format's bits: the same channels and widths, `Uint`
+/// for a `Unorm` format and `Sint` for an `Snorm` one (`RGBA8Unorm` as `RGBA8Uint`, `R16Snorm` as
+/// `R16Sint`, `RGB10A2Unorm` as `RGB10A2Uint`). `None` for any other format: an sRGB, packed,
+/// reordered (`BGRA8Unorm`), float, integer, depth, stencil or compressed one.
+pub fn integer_twin(pf: PixelFormat) -> Option<PixelFormat> {
+    use PixelFormat as P;
+    Some(match pf {
+        P::R8Unorm => P::R8Uint,
+        P::R8Snorm => P::R8Sint,
+        P::RG8Unorm => P::RG8Uint,
+        P::RG8Snorm => P::RG8Sint,
+        P::RGBA8Unorm => P::RGBA8Uint,
+        P::RGBA8Snorm => P::RGBA8Sint,
+        P::R16Unorm => P::R16Uint,
+        P::R16Snorm => P::R16Sint,
+        P::RG16Unorm => P::RG16Uint,
+        P::RG16Snorm => P::RG16Sint,
+        P::RGBA16Unorm => P::RGBA16Uint,
+        P::RGBA16Snorm => P::RGBA16Sint,
+        P::RGB10A2Unorm => P::RGB10A2Uint,
+        _ => return None,
+    })
+}
+
+/// The format besides [`views_without_usage`]'s that a texture of `pf`, made with `usage` that
+/// lacks `PixelFormatView`, is viewed as where a shader writes it (`ShaderWrite`): its
+/// [`integer_twin`]. Metal's validation stops such a view, and plain Metal makes it, as it makes
+/// every view of the same size ([`views_with_usage`]). Apple's simulator driver relies on it:
+/// it writes the RGBA8, R16 and RG16 textures it decodes ETC2 and EAC blocks into through such a
+/// view, and makes those it places in a heap with `ShaderRead | ShaderWrite` usage alone
+/// (measured under an iOS 27.3 simulator runtime). A Vulkan image takes a view of another format
+/// only where it is made mutable and lists that format. The runtime lists this implicit twin
+/// only for single-sample textures. `None` where `usage` lacks `ShaderWrite` or `pf` has no twin.
+pub fn written_view(pf: PixelFormat, usage: TextureUsage) -> Option<PixelFormat> {
+    integer_twin(pf).filter(|_| usage.contains(TextureUsage::SHADER_WRITE))
+}
+
 /// The bit width of each channel of integer format `f`, red to alpha (a channel `f` lacks takes
 /// the first one's width; nothing is stored there): the ranges into which Metal saturates each
 /// channel of an integer texel's write, as the format's signedness reads the word. `None` for a
@@ -3145,9 +3182,11 @@ pub(crate) fn spirv_image_format(format: vk::Format) -> Option<crate::spv::Image
 }
 
 /// Every Vulkan format a Metal pixel format (every candidate of every format) or vertex format
-/// can map to, sorted and without duplicates: `FormatSupport::queries()` (some are defined by an
-/// extension or a later core version; `FormatSupport::queries_for` filters them). Consumers call
-/// `FormatSupport::queries`; crate-private.
+/// can map to, and `R64_UINT`, sorted and without duplicates: `FormatSupport::queries()` (some are
+/// defined by an extension or a later core version; `FormatSupport::queries_for` filters them).
+/// `R64_UINT` is no Metal format's: it is the view of an `RG32Uint` texture a `ulong` texture's
+/// `atomic_min` and `atomic_max` update, which needs its storage atomics (`lower::texture::slot`).
+/// Consumers call `FormatSupport::queries`; crate-private.
 pub(crate) fn queried_formats() -> Vec<vk::Format> {
     let set: BTreeSet<vk::Format> = PixelFormat::ALL
         .iter()
@@ -3158,6 +3197,7 @@ pub(crate) fn queried_formats() -> Vec<vk::Format> {
         .flatten()
         .map(|c| c.format)
         .chain(crate::metal::vertex::vertex_formats_queried())
+        .chain([vk::Format::R64_UINT])
         .collect();
     set.into_iter().collect()
 }

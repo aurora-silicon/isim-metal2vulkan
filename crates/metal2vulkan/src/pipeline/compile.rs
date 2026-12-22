@@ -2376,6 +2376,36 @@ pub(crate) fn kernel_observes_partition(
     })
 }
 
+/// What the kernel `fd` reads and writes through anything but its bound slots under `inputs`
+/// (`unbound::unbound`): from the ordered entry and the memory plan its compile analyzes
+/// (`analyze_one`), so it answers what that compile states in its interface without lowering it.
+/// The entry comes from `entries` as [`kernel_observes_partition`]'s does.
+fn kernel_unbound(
+    fd: &FunctionDescriptor,
+    inputs: InputsFrom<'_>,
+    entries: &StageEntries,
+    p: &DeviceProfile,
+    m: &mut Meter,
+) -> Result<unbound::Unbound, Error> {
+    guarded(|| {
+        with_request_shared(
+            &fd.function,
+            &fd.constants,
+            (&fd.linked, &fd.libraries),
+            inputs,
+            Shared::Entry(entries, fd),
+            |r| {
+                let ordered = ordered_entry(r, m)?;
+                let spec = &ordered.spec;
+                let memory = m.weighted(weights::MEMORY, |m| {
+                    crate::memory::plan::analyze_memory(spec, p, m)
+                })?;
+                Ok(unbound::unbound(spec, &memory))
+            },
+        )
+    })
+}
+
 /// The color attachments the specialized fragment entry `spec` writes (an output of either
 /// dual-source index) whose pixel format in `colors` is a signed integer. Empty for any other
 /// stage.

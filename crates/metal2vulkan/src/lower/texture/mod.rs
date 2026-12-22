@@ -916,6 +916,9 @@ pub struct Declared {
     /// The image variable and image type of each declared slot (the element type of a slot's
     /// level views).
     pub images: BTreeMap<u32, (GlobalId, TypeId)>,
+    /// The `R64ui` image variable and image type of each slot a `ulong` texture atomic updates
+    /// (`SlotPlan::wide`).
+    pub wide: BTreeMap<u32, (GlobalId, TypeId)>,
     /// The set-1 heap array of each declared heap class.
     pub heap: BTreeMap<ImageHandleClass, GlobalId>,
     /// The second-plane array, where the function reads a texture held as its planes
@@ -958,6 +961,23 @@ pub fn declare(
             mb.volatile(g)?;
         }
         d.images.insert(*index, (g, decl.declare(mb)?));
+        // And the `R64ui` class a `ulong` texture atomic on the slot goes through.
+        let Some(wide) = s.wide else { continue };
+        let Some(class) = slot::identity_class(&wide) else {
+            continue;
+        };
+        let g = match d.heap.get(&class) {
+            Some(g) => *g,
+            None => {
+                let g = heap_array(mb, plan.stage, class, wide)?;
+                d.heap.insert(class, g);
+                g
+            }
+        };
+        if s.volatile && volatile_decorated(plan) && decorated.insert(g) {
+            mb.volatile(g)?;
+        }
+        d.wide.insert(*index, (g, wide.declare(mb)?));
     }
     // The chroma planes of the textures held as their planes the function reads or samples, at a
     // slot or through a handle, and the alpha planes of the color attachments it reads so

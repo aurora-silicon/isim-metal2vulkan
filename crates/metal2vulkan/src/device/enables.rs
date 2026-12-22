@@ -401,9 +401,9 @@ fn facts(ext: VkExtension) -> ExtensionFacts {
         // Described, never enabled: the coverage after the depth and stencil tests is refused on
         // every device (`Feature::PostDepthCoverage`), so the core reads none of it.
         E::ExtPostDepthCoverage => fact(false, None, &[]),
-        // Described, never enabled: a `ulong` texture's atomics are refused on every device
-        // (`lower::texture::atomic`), so the core reads none of it.
-        E::ExtShaderImageAtomicInt64 => fact(false, None, &[]),
+        // A `ulong` texture's `atomic_min` and `atomic_max`: 64-bit image atomics where
+        // `shaderImageInt64Atomics` is enabled (`lower::texture::atomic`).
+        E::ExtShaderImageAtomicInt64 => fact(true, None, &[]),
         // Described, never enabled: the core reads none of its properties.
         E::ExtSampleLocations => fact(false, None, &[]),
         // Described, never enabled: a framebuffer fetch is ordered between draws alone on every

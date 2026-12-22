@@ -199,7 +199,8 @@ impl AccelerationStructure {
     }
 }
 
-/// Tensor descriptor operations (Apple's opaque tensor ABI; typed signatures only).
+/// Tensor descriptor operations (Apple's opaque tensor ABI; typed signatures only): a
+/// `tensor_inline`'s object in thread memory, and a device tensor argument's descriptor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Tensor {
     /// `air.get_descriptor_size_tensor`: `i16 (i16, i16)`.
@@ -223,6 +224,29 @@ pub enum Tensor {
     },
     /// `air.slice_private_tensor_private_tensor.s.i32`: `void (ptr, ptr, i16, ptr, ptr)`.
     Slice,
+    /// `air.get_data_pointer_global_tensor.<s|u>.<iN>.global`: `ptr addrspace(1) (ptr
+    /// addrspace(1) tensor, i16 rank, ptr indices)`, the address of a device tensor's element at
+    /// `rank` indices of the index type, read from thread memory. The call states the element type
+    /// (the `air.tensor.element_type` call-site attribute). The forms read are `s.i16`, `s.i32`,
+    /// `s.i64` and `u.i32`.
+    GlobalDataPointer {
+        /// The indices' width in bits.
+        index_bits: u8,
+        /// Whether the indices are signed (`s`).
+        signed: bool,
+    },
+    /// `air.get_extent_global_tensor.<iN>` (`i16`, `i32`, `i64`): `iN (ptr addrspace(1) tensor,
+    /// i16 rank, i16 dim)`, a device tensor's extent `dim`.
+    GlobalExtent {
+        /// The result's width in bits.
+        bits: u8,
+    },
+    /// `air.get_stride_global_tensor.<iN>` (`i32`, `i64`): `iN (ptr addrspace(1) tensor, i16 rank,
+    /// i16 dim)`, a device tensor's stride `dim`, in elements.
+    GlobalStride {
+        /// The result's width in bits.
+        bits: u8,
+    },
 }
 
 impl Tensor {
@@ -239,6 +263,27 @@ impl Tensor {
                 trailing: false,
             },
             "slice_private_tensor_private_tensor.s.i32" => Tensor::Slice,
+            "get_data_pointer_global_tensor.s.i16.global" => Tensor::GlobalDataPointer {
+                index_bits: 16,
+                signed: true,
+            },
+            "get_data_pointer_global_tensor.s.i32.global" => Tensor::GlobalDataPointer {
+                index_bits: 32,
+                signed: true,
+            },
+            "get_data_pointer_global_tensor.s.i64.global" => Tensor::GlobalDataPointer {
+                index_bits: 64,
+                signed: true,
+            },
+            "get_data_pointer_global_tensor.u.i32.global" => Tensor::GlobalDataPointer {
+                index_bits: 32,
+                signed: false,
+            },
+            "get_extent_global_tensor.i16" => Tensor::GlobalExtent { bits: 16 },
+            "get_extent_global_tensor.i32" => Tensor::GlobalExtent { bits: 32 },
+            "get_extent_global_tensor.i64" => Tensor::GlobalExtent { bits: 64 },
+            "get_stride_global_tensor.i32" => Tensor::GlobalStride { bits: 32 },
+            "get_stride_global_tensor.i64" => Tensor::GlobalStride { bits: 64 },
             _ => return None,
         })
     }
@@ -296,6 +341,18 @@ impl Tensor {
                 ],
             ),
             Tensor::Slice => Signature::new(Operand::Void, &[p, p, i16s, p, p]),
+            Tensor::GlobalDataPointer { .. } => {
+                let d = Operand::Ptr(AddrSpace::Device);
+                Signature::new(d, &[d, i16s, p])
+            }
+            Tensor::GlobalExtent { bits } | Tensor::GlobalStride { bits } => {
+                let elem = match bits {
+                    16 => Elem::I16,
+                    32 => Elem::I32,
+                    _ => Elem::I64,
+                };
+                Signature::new(num(elem, 1), &[Operand::Ptr(AddrSpace::Device), i16s, i16s])
+            }
         }
     }
 }

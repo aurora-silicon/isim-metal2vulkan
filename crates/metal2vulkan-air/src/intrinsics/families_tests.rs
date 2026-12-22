@@ -930,6 +930,28 @@ const OBSERVED: &[(&str, &str)] = &[
     ),
     ("air.get_descriptor_size_tensor", "i16 (i16, i16)"),
     ("air.get_extent_private_tensor.i32", "i32 (p0, i16, i16)"),
+    // Device tensors (`tensor<device T, …>`), as the toolchain declares them at Metal 4.0.
+    (
+        "air.get_data_pointer_global_tensor.s.i16.global",
+        "p1 (p1, i16, p0)",
+    ),
+    (
+        "air.get_data_pointer_global_tensor.s.i32.global",
+        "p1 (p1, i16, p0)",
+    ),
+    (
+        "air.get_data_pointer_global_tensor.s.i64.global",
+        "p1 (p1, i16, p0)",
+    ),
+    (
+        "air.get_data_pointer_global_tensor.u.i32.global",
+        "p1 (p1, i16, p0)",
+    ),
+    ("air.get_extent_global_tensor.i16", "i16 (p1, i16, i16)"),
+    ("air.get_extent_global_tensor.i32", "i32 (p1, i16, i16)"),
+    ("air.get_extent_global_tensor.i64", "i64 (p1, i16, i16)"),
+    ("air.get_stride_global_tensor.i32", "i32 (p1, i16, i16)"),
+    ("air.get_stride_global_tensor.i64", "i64 (p1, i16, i16)"),
     (
         "air.init_strided_private_tensor.i32.local",
         "void (p0, i16, p3, p0, p0, i8)",

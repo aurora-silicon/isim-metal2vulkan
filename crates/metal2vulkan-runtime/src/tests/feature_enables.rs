@@ -188,11 +188,14 @@ fn a_portability_device_gives_the_translator_each_portability_feature_it_states(
 
 /// The enable set is what the translator's description states as enabled on a device that
 /// reports every feature of creation's tables, lists every extension creation may enable and has
-/// the descriptor room of the attachment reads and of set 0's kernel storage buffers: it holds
+/// the descriptor room of the attachment reads, of the 64-bit atomic elements and of twice set 0's
+/// kernel storage buffers: it holds
 /// nothing creation never enables, and leaves out nothing creation enables that the translator
 /// names. Coherent tile-image reads and local reads exclude each other, so such a device takes
 /// the first, and the same device whose tile image reads are not accelerated the second: the set
-/// is what the two together enable.
+/// is what the two together enable. So too the pixel interlock and the sample interlock, which
+/// creation enables only without the pixel one: the set takes what the device without the pixel
+/// interlock enables as well.
 #[test]
 fn the_enable_set_is_what_creation_enables_on_a_device_with_everything() {
     let mut device = at_the_floor();
@@ -203,16 +206,27 @@ fn the_enable_set_is_what_creation_enables_on_a_device_with_everything() {
     device
         .tile_image
         .shader_tile_image_coherent_read_accelerated = vk::TRUE;
+    // Its queue binds sparse memory, which the sparse residency features ask.
+    for family in &mut device.families {
+        family.queue_flags |= vk::QueueFlags::SPARSE_BINDING;
+    }
     let descriptors = &mut device.vulkan12;
     // The sampled array with its second elements and the uniform texel buffers, and the storage
-    // array with its level elements and the storage texel buffers.
-    let images = 3 * TEXTURES + 2 * TEXTURES + LEVEL_ELEMENTS;
-    // The fragment stage's attachments, or the compute stage's kernel storage buffers.
+    // array with its level elements, its 64-bit atomic elements and the storage texel buffers.
+    let storage = 2 * TEXTURES + LEVEL_ELEMENTS + TEXTURES;
+    let images = 3 * TEXTURES + storage;
+    descriptors.max_per_stage_descriptor_update_after_bind_storage_images = storage;
+    descriptors.max_descriptor_set_update_after_bind_storage_images = storage;
+    // The fragment stage's attachments, or twice the compute stage's kernel storage buffers.
     descriptors.max_per_stage_update_after_bind_resources =
-        images + (device.limits.max_color_attachments).max(KERNEL_BUFFER_BINDINGS);
+        images + (device.limits.max_color_attachments).max(2 * KERNEL_BUFFER_BINDINGS);
     descriptors.max_update_after_bind_descriptors_in_all_pools = images + SAMPLER_DESCRIPTORS;
     let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
     assert!(capabilities.feedback_loop, "the attachment reads' room");
+    assert!(
+        capabilities.image_int64_atomics,
+        "the 64-bit atomic elements' room"
+    );
     assert!(capabilities.tile_image_color_read && !capabilities.local_read);
     let mut enables = shader_enables(&capabilities);
     (device.tile_image).shader_tile_image_coherent_read_accelerated = vk::FALSE;
@@ -221,6 +235,14 @@ fn the_enable_set_is_what_creation_enables_on_a_device_with_everything() {
     let local = shader_enables(&capabilities);
     enables.features.extend(local.features);
     enables.extensions.extend(local.extensions);
+    assert!(!(enables.features).contains(&VkFeature::FragmentShaderSampleInterlock));
+    (device.features.interlock).fragment_shader_pixel_interlock = vk::FALSE;
+    let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+    let sample = shader_enables(&capabilities);
+    assert!((sample.features).contains(&VkFeature::FragmentShaderSampleInterlock));
+    assert!(!(sample.features).contains(&VkFeature::FragmentShaderPixelInterlock));
+    enables.features.extend(sample.features);
+    enables.extensions.extend(sample.extensions);
     assert_eq!(enables, enable_set());
 }
 

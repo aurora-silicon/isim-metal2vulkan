@@ -259,7 +259,9 @@ fn unsupported_features(profile: &DeviceProfile) -> Vec<Unsupported> {
             feature(VkFeature::ShaderFloat64),
         ));
     }
-    if !f.fragment.pixel_interlock {
+    // With the sample interlock alone a raster order group refuses in a multisampled pipeline
+    // only (`lower::fragment::rog`): not on every pipeline.
+    if !f.fragment.pixel_interlock && !f.fragment.sample_interlock {
         out.push(Unsupported::needs_any_of(
             Feature::RasterOrderGroups,
             vec![vec![feature(VkFeature::FragmentShaderPixelInterlock)]],

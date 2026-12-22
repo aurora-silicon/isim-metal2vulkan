@@ -16,10 +16,12 @@
 //! encoder took keeps its bytes.
 //!
 //! A command buffer takes its queries in order from pools of its own ([`Queries`]),
-//! [`POOL_QUERIES`] a pool, which the device lends it ([`OcclusionPools`]); it gives them back as
+//! [`POOL_QUERIES`] a pool, which the device lends it ([`QueryPools`]); it gives them back as
 //! it retires, or as it drops uncommitted, each query it took reset on the host first
 //! (`hostQueryReset`, the floor's), so no command the GPU runs resets a query, and no work that
-//! names a pool is pending while it is reset.
+//! names a pool is pending while it is reset. The timestamps a blit encoder writes into a buffer
+//! (`BlitCommandEncoder::write_timestamp`) take their queries the same way, from the device's
+//! pools of timestamp queries (`Core::marks`).
 
 use crate::counters::{Counters, Gauge};
 use crate::device::{lock, Core};
@@ -29,29 +31,35 @@ use ash::vk;
 use std::collections::HashSet;
 use std::sync::{Mutex, PoisonError};
 
-/// The queries of an occlusion query pool.
+/// The queries of a query pool.
 pub(crate) const POOL_QUERIES: u32 = 256;
 
 /// The most pools the device keeps free: a pool given back past them is destroyed.
 pub(crate) const FREE_POOLS: usize = 16;
 
-/// An occlusion query: its pool and its index there.
+/// A query: its pool and its index there.
 #[derive(Clone, Copy)]
 pub(crate) struct Query {
-    pool: vk::QueryPool,
-    index: u32,
+    pub(crate) pool: vk::QueryPool,
+    pub(crate) index: u32,
 }
 
-/// The device's occlusion query pools that no command buffer holds: at most [`FREE_POOLS`], every
-/// query of each reset. Every pool alive is counted ([`Gauge::OcclusionPools`]).
-pub(crate) struct OcclusionPools {
+/// The device's query pools of one type that no command buffer holds: at most [`FREE_POOLS`],
+/// every query of each reset. Every pool alive is counted (`gauge`: [`Gauge::OcclusionPools`] for
+/// the occlusion queries of visibility results, [`Gauge::MarkPools`] for the timestamps blit
+/// encoders write).
+pub(crate) struct QueryPools {
     free: Mutex<Vec<vk::QueryPool>>,
+    kind: vk::QueryType,
+    gauge: Gauge,
 }
 
-impl OcclusionPools {
-    pub(crate) fn new() -> OcclusionPools {
-        OcclusionPools {
+impl QueryPools {
+    pub(crate) fn new(kind: vk::QueryType, gauge: Gauge) -> QueryPools {
+        QueryPools {
             free: Mutex::new(Vec::new()),
+            kind,
+            gauge,
         }
     }
 
@@ -63,13 +71,13 @@ impl OcclusionPools {
             return Ok(pool);
         }
         let info = vk::QueryPoolCreateInfo::default()
-            .query_type(vk::QueryType::OCCLUSION)
+            .query_type(self.kind)
             .query_count(POOL_QUERIES);
         // SAFETY: the info is complete.
         let pool = unsafe { core.device.create_query_pool(&info, None) }
             .map_err(Error::vulkan("vkCreateQueryPool"))?;
         times::reset(&core.device, pool, 0, POOL_QUERIES);
-        core.counters.rise(Gauge::OcclusionPools);
+        core.counters.rise(self.gauge);
         Ok(pool)
     }
 
@@ -86,7 +94,7 @@ impl OcclusionPools {
         drop(free);
         // SAFETY: no pending work names the pool, and no call reads it.
         unsafe { core.device.destroy_query_pool(pool, None) };
-        core.counters.fall(Gauge::OcclusionPools);
+        core.counters.fall(self.gauge);
     }
 
     /// At the device's teardown, once it is idle: destroys every free pool.
@@ -95,12 +103,12 @@ impl OcclusionPools {
         for pool in free.drain(..) {
             // SAFETY: the device is idle, and no call reads the pool.
             unsafe { device.destroy_query_pool(pool, None) };
-            counters.fall(Gauge::OcclusionPools);
+            counters.fall(self.gauge);
         }
     }
 }
 
-/// A command buffer's occlusion queries: the pools it took, in order, and how many of the last
+/// A command buffer's queries of one type: the pools it took, in order, and how many of the last
 /// one's queries it took.
 #[derive(Default)]
 pub(crate) struct Queries {
@@ -109,15 +117,15 @@ pub(crate) struct Queries {
 }
 
 impl Queries {
-    /// The next query: of the last pool taken, or the first of a pool taken now where every one
-    /// of that pool's is taken.
+    /// The next query: of the last pool taken, or the first of a pool taken now from `from`, the
+    /// device's pools of the type, where every one of that pool's is taken.
     ///
     /// Err: [`Error::Vulkan`] where the device makes no pool.
-    pub(crate) fn take(&mut self, core: &Core) -> Result<Query, Error> {
+    pub(crate) fn take(&mut self, core: &Core, from: &QueryPools) -> Result<Query, Error> {
         let pool = match self.pools.last() {
             Some(&pool) if self.next < POOL_QUERIES => pool,
             _ => {
-                let pool = core.occlusion.take(core)?;
+                let pool = from.take(core)?;
                 self.pools.push(pool);
                 self.next = 0;
                 pool
@@ -130,16 +138,16 @@ impl Queries {
         })
     }
 
-    /// As its command buffer retires, or drops uncommitted: gives every pool back to the device,
-    /// each query it took reset.
-    pub(crate) fn give_back(self, core: &Core) {
+    /// As its command buffer retires, or drops uncommitted: gives every pool back to `to`, the
+    /// device's pools of the type, each query it took reset.
+    pub(crate) fn give_back(self, core: &Core, to: &QueryPools) {
         let last = self.pools.len().saturating_sub(1);
         for (at, pool) in self.pools.into_iter().enumerate() {
             let used = match at == last {
                 true => self.next,
                 false => POOL_QUERIES,
             };
-            core.occlusion.give_back(core, pool, used);
+            to.give_back(core, pool, used);
         }
     }
 }
@@ -180,6 +188,18 @@ impl Results {
     /// end the rendering before the segment does.
     pub(crate) fn counting(&self) -> bool {
         matches!(self.segment, Some((_, _, true)))
+    }
+
+    /// Takes the segment no draw has begun a query of out of the way of draws that are not the
+    /// app's, for [`resume`](Self::resume) after them.
+    pub(crate) fn hold(&mut self) -> Option<(u64, Query)> {
+        debug_assert!(!self.counting());
+        self.segment.take().map(|(offset, query, _)| (offset, query))
+    }
+
+    /// Puts back what [`hold`](Self::hold) took.
+    pub(crate) fn resume(&mut self, held: Option<(u64, Query)>) {
+        self.segment = held.map(|(offset, query)| (offset, query, false));
     }
 
     /// A segment of `query` at `offset` starts, of mode `Counting` where `counted`, the one before it

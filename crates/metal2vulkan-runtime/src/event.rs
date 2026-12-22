@@ -22,7 +22,7 @@ use crate::reaper::{Free, Job};
 use ash::vk;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 /// `MTLEvent`: a timeline semaphore that counts the event's signals, each count standing for its
@@ -84,7 +84,10 @@ pub(crate) struct EventState {
     pub(crate) pending: VecDeque<(u64, u64)>,
     /// In the completion thread's watch list: while signals are pending.
     pub(crate) watched: bool,
-    listeners: Vec<(u64, Listener)>,
+    /// Each with the value it waits for and its number, which [`ListenerHandle`] names it by.
+    listeners: Vec<(u64, u64, Listener)>,
+    /// The number of the next listener.
+    next_listener: u64,
     /// The device was lost while signals were pending: they never come.
     lost: bool,
 }
@@ -110,6 +113,7 @@ impl Device {
                     pending: VecDeque::new(),
                     watched: false,
                     listeners: Vec::new(),
+                    next_listener: 0,
                     lost: false,
                 }),
                 changed: Condvar::new(),
@@ -202,7 +206,7 @@ impl Event {
             }
             state.floor = value;
             inner.changed.notify_all();
-            state.listeners.iter().any(|(at, _)| *at <= value)
+            state.listeners.iter().any(|(at, ..)| *at <= value)
         };
         let core = &inner.core;
         core.work.poke();
@@ -310,25 +314,71 @@ impl SharedEvent {
         value: u64,
         listener: impl FnOnce(u64) + Send + 'static,
     ) -> Result<(), Error> {
+        self.add_listener(value, listener).map(|_| ())
+    }
+
+    /// As [`notify_listener`](Self::notify_listener), with a handle that takes the listener back:
+    /// a listener of a value that never comes is otherwise held as long as the event.
+    ///
+    /// Err: [`Error::Quiesced`] after [`Device::quiesce`], when no listener runs again.
+    pub fn add_listener(
+        &self,
+        value: u64,
+        listener: impl FnOnce(u64) + Send + 'static,
+    ) -> Result<ListenerHandle, Error> {
         let inner = &self.event.inner;
         let core = &inner.core;
         if core.closed() {
             return Err(Error::Quiesced);
         }
-        let reached = {
+        let (number, reached) = {
             let mut state = lock(&inner.state);
-            state.listeners.push((value, Box::new(listener)));
-            value <= state.observed.max(state.floor)
+            let number = state.next_listener;
+            state.next_listener += 1;
+            state.listeners.push((value, number, Box::new(listener)));
+            (number, value <= state.observed.max(state.floor))
         };
         if reached {
             core.done.fire(core, Arc::clone(inner));
         }
-        Ok(())
+        Ok(ListenerHandle {
+            event: Arc::downgrade(inner),
+            number,
+        })
+    }
+
+    /// The listeners that wait for a value.
+    pub fn listener_count(&self) -> usize {
+        lock(&self.event.inner.state).listeners.len()
     }
 
     /// `MTLSharedEvent` as an `MTLEvent`, for the encode calls.
     pub fn as_event(&self) -> &Event {
         &self.event
+    }
+}
+
+/// A listener [`SharedEvent::add_listener`] added. Dropping it leaves the listener in place.
+pub struct ListenerHandle {
+    event: Weak<EventInner>,
+    number: u64,
+}
+
+impl ListenerHandle {
+    /// Takes the listener off its event. True where it never runs then; false where it ran, runs or
+    /// is about to, or its event is gone.
+    pub fn cancel(self) -> bool {
+        let Some(event) = self.event.upgrade() else {
+            return false;
+        };
+        let listener = {
+            let mut state = lock(&event.state);
+            (state.listeners.iter())
+                .position(|&(_, number, _)| number == self.number)
+                .map(|at| state.listeners.remove(at))
+        };
+        // what the listener holds is dropped with no lock held
+        listener.is_some()
     }
 }
 
@@ -443,8 +493,8 @@ impl EventInner {
         fire.extend(
             state
                 .listeners
-                .extract_if(.., |(at, _)| *at <= value)
-                .map(|(_, listener)| (listener, value)),
+                .extract_if(.., |(at, ..)| *at <= value)
+                .map(|(.., listener)| (listener, value)),
         );
         if state.pending.is_empty() {
             state.watched = false;

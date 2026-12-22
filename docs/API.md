@@ -995,8 +995,9 @@ A `RenderPipeline` holds:
 - `vertex_input`: Vulkan bindings and attributes. Outside the identity domains every attribute is
   pulled in the shader through a checked descriptor view: nothing bounds fixed-function input
   without buffer robustness (VUID-vkCmdDraw-None-02721), which the translator never leaves an
-  access to. Under the identity domains nothing is pulled, as the pulled fetch reads through a
-  descriptor: every attribute is fetched in fixed function
+  access to. Under the identity domains `FloatRGB9E5`, which no fixed-function input fetches, is
+  pulled through its layout's device address at the layout's pushed stride, on every device, and
+  every other attribute is fetched in fixed function
   (a fetch outside its buffer reads what the device gives), an unnormalized signed-integer format
   into a variable declared `int`, the constant step at vertex rate on a binding of stride 0 (no
   divisor); an attribute fixed-function input cannot take is refused,
@@ -1004,10 +1005,10 @@ A `RenderPipeline` holds:
   `vertexAttributeInstanceRateDivisor` or the `maxVertexAttribDivisor` it passes; a device that
   lacks only `supportsNonZeroFirstInstance` takes the divisor, and the consumer refuses each draw
   through it at a base instance other than 0),
-  `Unsupported{Format}` (a format the device cannot fetch as `VERTEX_BUFFER`,
-  and `FloatRGB9E5`) or `Unsupported{VertexInputLayout}` (an offset or stride off the format's
-  alignment or past the device's limits, more attributes or layouts than its limits, or the
-  constant step's stride of 0 under the portability subset);
+  `Unsupported{Format}` (a format the device cannot fetch as `VERTEX_BUFFER`) or
+  `Unsupported{VertexInputLayout}` (an offset or stride off the format's alignment or past the
+  device's limits, more attributes or layouts than its limits, or the constant step's stride of 0
+  under the portability subset);
 - `graphics`: the fixed-function state (topology, attachment formats and blend states, sample
   count, dynamic states, input attachments, ...). Build
   `VkPipelineColorBlendStateCreateInfo::pAttachments` from `graphics.color_blend_attachments()`.

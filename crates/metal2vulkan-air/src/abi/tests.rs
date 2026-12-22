@@ -667,6 +667,88 @@ fn a_by_value_argument_is_a_constant_buffer_of_its_own_size() {
     );
 }
 
+/// A device tensor at location `location` (`air.tensor`, as Apple's toolchain writes a
+/// `tensor<device float, dextents<int, 2>>` parameter), with access key `access` and address space
+/// `space`.
+fn tensor_arg<'a>(i: u64, location: u64, access: &'a str, space: u64) -> Vec<O<'a>> {
+    vec![
+        I(i),
+        S("air.tensor"),
+        S("air.location_index"),
+        I(location),
+        I(1),
+        S(access),
+        S("air.address_space"),
+        I(space),
+        S("air.arg_type_name"),
+        S("tensor<float, dextents<int, 2>>"),
+        S("air.arg_name"),
+        S("t"),
+    ]
+}
+
+/// A device tensor (`air.tensor`) is a device buffer at its location that the kernel only reads:
+/// its pointer is the tensor's descriptor. Only the measured node is read, `air.read_write` in
+/// device space and only in a kernel: another access, another address space, a key the measured
+/// node does not carry, or a vertex function's tensor is refused, naming it.
+#[test]
+fn a_device_tensor_is_a_read_only_device_buffer_at_its_location() {
+    let k = Kernel::with(&[
+        tensor_arg(0, 5, "air.read_write", 1),
+        texture_arg(1),
+        sampler_arg(2),
+        gid_arg(3),
+    ]);
+    let abi = k.decode().expect("a device tensor decodes");
+    let p = &abi.entries[0].params[0];
+    assert_eq!(
+        p.role,
+        ParamRole::Buffer(BufferArg {
+            location: Slot {
+                index: AbiInt::Const(5),
+                count: AbiInt::Const(1),
+            },
+            access: Access::Read,
+            space: AddrSpace::Device,
+            buffer_size: None,
+            layout: None,
+            raster_order_group: None,
+        })
+    );
+    assert_eq!(p.name, Some(DiagName::new("t")));
+    for access in ["air.read", "air.write"] {
+        let k = Kernel::with(&[
+            tensor_arg(0, 5, access, 1),
+            texture_arg(1),
+            sampler_arg(2),
+            gid_arg(3),
+        ]);
+        expect_abi(k.decode(), AbiError::UnknownKey);
+    }
+    let k = Kernel::with(&[
+        tensor_arg(0, 5, "air.read_write", 3),
+        texture_arg(1),
+        sampler_arg(2),
+        gid_arg(3),
+    ]);
+    expect_abi(k.decode(), AbiError::BadValue);
+    let mut sized = tensor_arg(0, 5, "air.read_write", 1);
+    sized.extend([S("air.arg_type_size"), I(4)]);
+    let k = Kernel::with(&[sized, texture_arg(1), sampler_arg(2), gid_arg(3)]);
+    expect_abi(k.decode(), AbiError::UnknownKey);
+    // A vertex function takes none, where a kernel's same node reaches the type check.
+    let tensor = tensor_arg(0, 5, "air.read_write", 1);
+    let position: &[O<'_>] = &[S("air.position")];
+    expect_abi(
+        single_io("air.vertex", &tensor, Some(position)),
+        AbiError::UnknownKey,
+    );
+    expect_abi(
+        single_io("air.kernel", &tensor, None),
+        AbiError::RoleTypeMismatch,
+    );
+}
+
 /// `buffer_arg(i)` without its `air.address_space` key and value, as an older compiler writes a
 /// buffer's node (the AIR 2.2 of macOS 13's system libraries).
 fn buffer_arg_without_space<'a>(i: u64) -> Vec<O<'a>> {

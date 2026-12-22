@@ -659,6 +659,9 @@ pub(crate) struct Image {
     /// The view of the storage-texture array's element, where shaders write it and the device
     /// stores its format through a storage image without a format.
     storage: Option<vk::ImageView>,
+    /// The `R64_UINT` storage view of its 64-bit atomic element (`Plan::int64_atomics`), where it
+    /// has one.
+    int64: Option<vk::ImageView>,
     /// The layout the image is in outside a copy, which its elements name.
     home: vk::ImageLayout,
     /// A draw may read an attachment of its own pass through a texture over the image (a colour
@@ -1340,7 +1343,7 @@ impl Image {
         let (d, shape, plan) = &shadowing.made;
         // SAFETY: the device is live, and the texture's plan checked the shadow's usage against
         // its image format query for the shape (`plan`).
-        let (image, backing, bytes, _, _) = unsafe { make(core, d, shape, plan, Bind::Pooled) }
+        let (image, backing, bytes, _, _, _) = unsafe { make(core, d, shape, plan, Bind::Pooled) }
             .map_err(|unmade| unmade.error(d))?;
         core.counters.rise(Gauge::Shadows);
         core.counters.rise_by(Gauge::ShadowBytes, bytes);
@@ -1351,6 +1354,7 @@ impl Image {
             bytes,
             sampled: None,
             storage: None,
+            int64: None,
             home: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
             attachment_reads: false,
             shadowing: None,
@@ -1390,7 +1394,7 @@ impl Drop for Image {
                 bytes: self.bytes,
             },
             false => Free::Texture {
-                views: [self.sampled, self.storage],
+                views: [self.sampled, self.storage, self.int64],
                 image: self.image,
                 backing: self.backing,
             },
@@ -1418,6 +1422,11 @@ pub(crate) enum Backing {
     /// (`Device::import_d3d11_surface`, on Windows), of its bytes, counted in the surface imports
     /// gauges.
     Import(vk::DeviceMemory, u64),
+    /// A sparse image's ([`Device::new_sparse_texture`](crate::Device::new_sparse_texture)):
+    /// bound tile by tile to the consumer's sparse memory
+    /// ([`Device::bind_sparse`](crate::Device::bind_sparse)), which the consumer holds; nothing
+    /// of the runtime's to free.
+    Sparse,
 }
 
 /// The unit of a copy between an image and bytes or another image: the aspect, an element's
@@ -1658,6 +1667,26 @@ impl Device {
         heap_fit(self.core(), descriptor, private, &requirements, dedicated)
     }
 
+    /// No Metal counterpart: whether a texture of `descriptor` that [`Device::new_texture`] makes
+    /// holds its pixel format in that format's own Vulkan format
+    /// (`metal::format::direct_format`, `FormatEmulation::Direct`) as its image's format, and,
+    /// for a format with an sRGB sibling (`metal::format::srgb_sibling`, which Metal views a
+    /// texture as whatever its usage), lists the sibling's among its views, and, where its usage
+    /// writes it, has a storage view (a plan whose format does not store is made without one, its
+    /// writes refused where they are bound: `Gap::StorageElement`). The answer is the plan
+    /// `new_texture` makes, its descriptor checks, format query and image format query
+    /// (`vkGetPhysicalDeviceImageFormatProperties2`), with nothing made: `false` where that plan
+    /// is refused or holds the format another way.
+    ///
+    /// For a consumer that can hold a format another way where the device does not hold it: a
+    /// simulator client that decodes ETC2 and EAC blocks into an uncompressed twin asks it of each
+    /// descriptor, and keeps the blocks only where this answers `true`.
+    pub fn holds_texture_directly(&self, descriptor: &TextureDescriptor) -> bool {
+        self.prepare(descriptor).is_ok_and(|(_, plan, usage)| {
+            plane_read(descriptor, &plan).is_ok() && holds_directly(descriptor, usage, &plan)
+        })
+    }
+
     /// The memory requirements of the device's image of `descriptor`, and whether the device
     /// requires an allocation of its own for it.
     ///
@@ -1711,7 +1740,8 @@ impl Device {
     /// the format over a buffer is never in place. The device answers: each image is made, read
     /// with `vkGetImageSubresourceLayout` and destroyed, never bound, once per format for the
     /// device's life. The answer differs by device, as Metal's does by GPU, and is below Metal's 16
-    /// on a device that lays a linear row at the row itself.
+    /// on a device that lays a linear row at the row itself, but for native AGX
+    /// ([`Device::require_native_agx`]), which answers at least 16, as Apple's GPUs do.
     ///
     /// A texture over a buffer ([`Buffer::new_texture`]) whose pitch is its row rounded up to the
     /// answer is in place where its place in the buffer's memory is also a multiple of the linear
@@ -1761,6 +1791,8 @@ impl Device {
             answer = answer.max(linear_rounding(&rows, texel));
         }
         let answer = answer.unwrap_or(16);
+        // Native AGX answers as Apple's GPUs do: at least 16.
+        let answer = if crate::render::native_agx() { answer.max(16) } else { answer };
         lock(&core.linear_alignments).insert(pixel_format, answer);
         Ok(answer)
     }
@@ -2079,6 +2111,7 @@ impl Device {
             bytes: 0,
             sampled,
             storage,
+            int64: None,
             home,
             attachment_reads: false,
             shadowing: None,
@@ -2117,6 +2150,7 @@ impl Device {
                         &core.counters,
                         index,
                         (sampled, storage, None),
+                        None,
                         None,
                     )
                 }?;
@@ -2249,6 +2283,12 @@ impl Device {
                     pixel_format: d.pixel_format,
                 }));
             }
+            // A second plane's image is bound whole: no sparse texture holds one.
+            Some(_) if matches!(source, Source::Sparse { .. }) => {
+                return Err(Error::Unsupported(Gap::SparseResource {
+                    pixel_format: Some(d.pixel_format),
+                }));
+            }
             Some(second) => {
                 let bind = match &source {
                     Source::Heap(block, heap, offset) => {
@@ -2295,6 +2335,12 @@ impl Device {
             Source::Plain | Source::Heap(..) | Source::HeapOwn(..) => {
                 (None, vk::ImageLayout::UNDEFINED, plan.home())
             }
+            Source::Sparse { .. } => {
+                // Its image is made with the sparse flags, which the 64-bit atomic view's image
+                // format query does not ask about: it is made without that view, as before it.
+                plan.without_int64();
+                (None, vk::ImageLayout::UNDEFINED, plan.home())
+            }
             Source::Managed(bytes, places) => {
                 check_places(&d, plan.unit, bytes, places)?;
                 let named = Named {
@@ -2305,6 +2351,9 @@ impl Device {
                 (Some(named), vk::ImageLayout::UNDEFINED, plan.home())
             }
             Source::Over(buffer, offset, bytes_per_row, _) => {
+                // Its linear image is queried and made without the 64-bit atomic view, and so is
+                // the image of its own a copied one takes.
+                plan.without_int64();
                 let checked =
                     check_over(core, &d, &shape, &mut plan, buffer, *offset, *bytes_per_row)?;
                 if let (Err(cause), Unplaced::Refuse) = (checked, unplaced) {
@@ -2337,6 +2386,8 @@ impl Device {
         let mut resolve_reach = None;
         let (bind, mut block) = match source {
             Source::Plain | Source::Managed(..) => (Bind::Pooled, None),
+            // Its tiles read zero until the consumer binds them: no clear, no block.
+            Source::Sparse { aliased } => (Bind::Sparse { aliased }, None),
             Source::Heap(block, heap, offset) => {
                 // Its writes change the block's bytes unseen by the copies over buffers
                 // (`crate::over::PrivateOvers`).
@@ -2417,7 +2468,8 @@ impl Device {
             // SAFETY: as above.
             made = unsafe { make(core, &d, &shape, &plan, Bind::Pooled) };
         }
-        let (image, backing, bytes, sampled, storage) = made.map_err(|unmade| unmade.error(&d))?;
+        let (image, backing, bytes, sampled, storage, int64) =
+            made.map_err(|unmade| unmade.error(&d))?;
         // The import's range the image's memory is: its bytes from its place.
         let imported = acquired.map(|(buffer, offset)| Imported {
             buffer,
@@ -2513,6 +2565,7 @@ impl Device {
             bytes,
             sampled,
             storage,
+            int64,
             home,
             attachment_reads,
             shadowing,
@@ -2617,6 +2670,7 @@ impl Device {
                         index,
                         (element, storage, plane),
                         looped,
+                        int64,
                     )
                 }?;
                 Some((index, owner))
@@ -2873,6 +2927,18 @@ struct Plan {
     /// query makes the plane with the sampled and feedback usages at the texture's extent
     /// ([`planned`]).
     plane_loop: bool,
+    /// The texture's image takes an `R64_UINT` storage view, the element shaders reach at the
+    /// texture's index past `metal2vulkan::pipeline::INT64_ATOMIC_ELEMENTS` (`crate::arrays`), and
+    /// lists that format after its own (`view_formats`): an `RG32Uint` texture of shader-atomic
+    /// usage with a storage view, of one sample and not a cube, on a device with 64-bit image
+    /// atomics (`Core::image_int64_atomics`) whose optimal tiling's features hold `R64_UINT`'s
+    /// storage image and storage atomics, where the device's image format query makes the optimal
+    /// image so at the texture's samples, extent and layers ([`planned`]). `R32G32_UINT` and
+    /// `R64_UINT` are of one compatibility class, 64-bit. A `ulong` texture's `atomic_min` and
+    /// `atomic_max` update the texel through that view; its reads, writes, copies and other views
+    /// stay `R32G32_UINT`. A texture in place over a buffer's bytes and a surface's plane take none
+    /// ([`Plan::without_int64`]), and neither does a texture view.
+    int64_atomics: bool,
 }
 
 impl Plan {
@@ -2955,6 +3021,7 @@ impl Plan {
             linear_resolves: false,
             linear_loop: false,
             linear_inputs: false,
+            int64_atomics: false,
             view_formats: self.view_formats.clone(),
             ..*self
         }
@@ -2971,6 +3038,7 @@ impl Plan {
             linear_resolves: false,
             linear_loop: false,
             linear_inputs: false,
+            int64_atomics: false,
             ..self.unextended()
         }
     }
@@ -3024,6 +3092,7 @@ impl Plan {
             linear_resolves: false,
             linear_loop: false,
             linear_inputs: false,
+            int64_atomics: false,
             ..*self
         }
     }
@@ -3035,6 +3104,20 @@ impl Plan {
         let (format, components) = formats::second_plane(d.pixel_format)?;
         let render = self.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT);
         (self.read || render).then(|| self.second_plane(format.into(), components.into()))
+    }
+
+    /// Takes the 64-bit atomic view out of the plan (`int64_atomics`): `R64_UINT` out of the
+    /// formats the image lists, and none listed where only its own is left, as a plan lists none
+    /// where it has no view of another format. A linear image in place over a buffer's bytes and
+    /// a surface's plane image are made without it.
+    fn without_int64(&mut self) {
+        if std::mem::take(&mut self.int64_atomics) {
+            self.view_formats
+                .retain(|&format| format != vk::Format::R64_UINT);
+            if self.view_formats.len() == 1 {
+                self.view_formats.clear();
+            }
+        }
     }
 
     /// The plan without the storage usage for its views of another format (`extended`).
@@ -3426,6 +3509,8 @@ fn memory_cause(own: Own) -> OverCause {
         },
         #[cfg(unix)]
         Own::Sparse { .. } | Own::Chunk => OverCause::DmaBufs,
+        // A sparse resident buffer has no memory an image binds to: its texture is the copy.
+        Own::Residency => OverCause::ImageMemory,
         Own::Export { .. } => OverCause::Dedicated,
         Own::Surface { .. } => OverCause::Surface,
     }
@@ -4146,10 +4231,61 @@ fn planned(
             plan.plane_loop = fits(&core.image_format_properties(&info));
         }
     }
+    // An `RG32Uint` texture of shader-atomic usage on a device with 64-bit image atomics lists
+    // `R64_UINT` after its own format, for its 64-bit atomic element's view, where the device's
+    // image format query makes the optimal image mutable with that list at the texture's samples,
+    // extent and layers (`Plan::int64_atomics`); else it has no such view, and a `ulong` texture's
+    // atomic through a slot bound to it reaches a null element.
+    if int64_candidate(core, d, usage, &plan) {
+        let own = plan.image_format();
+        let mut formats = match plan.view_formats.is_empty() {
+            true => vec![own],
+            false => plan.view_formats.clone(),
+        };
+        formats.push(vk::Format::R64_UINT);
+        let mut list = vk::ImageFormatListCreateInfo::default().view_formats(&formats);
+        let info = vk::PhysicalDeviceImageFormatInfo2::default()
+            .format(own)
+            .ty(shape.image_type)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(plan.image_usage())
+            .flags(plan.flags(shape) | vk::ImageCreateFlags::MUTABLE_FORMAT)
+            .push_next(&mut list);
+        if fits(&core.image_format_properties(&info)) {
+            plan.view_formats = formats;
+            plan.int64_atomics = true;
+        }
+    }
     if !plan.read && !attachment_reads {
         plan.sampled = None;
     }
     Ok(plan)
+}
+
+/// Whether a texture of `d` and `usage`, of `plan`, may take a 64-bit atomic view
+/// (`Plan::int64_atomics`): an `RG32Uint` texture of shader-atomic usage with a storage view of its
+/// own format, of one sample, of a type but a cube or a cube array (no slot that takes the atomic
+/// binds one), on a device with 64-bit image atomics (`Core::image_int64_atomics`) whose optimal
+/// tiling's features hold `R64_UINT`'s storage image and storage atomics.
+fn int64_candidate(core: &Core, d: &TextureDescriptor, usage: TextureUsage, plan: &Plan) -> bool {
+    use TextureType as T;
+    let wanted =
+        vk::FormatFeatureFlags2::STORAGE_IMAGE | vk::FormatFeatureFlags2::STORAGE_IMAGE_ATOMIC;
+    core.image_int64_atomics
+        && d.pixel_format == PixelFormat::RG32Uint
+        && usage.contains(TextureUsage::SHADER_ATOMIC)
+        && plan.storage
+        && plan.format == vk::Format::R32G32_UINT
+        && plan.attachment_word.is_none()
+        && plan.samples == vk::SampleCountFlags::TYPE_1
+        && matches!(
+            d.texture_type,
+            T::Type1D | T::Type1DArray | T::Type2D | T::Type2DArray | T::Type3D
+        )
+        && core
+            .format_features(vk::Format::R64_UINT)
+            .1
+            .contains(wanted)
 }
 
 /// `form`'s `plan` of a texture of `d` and `usage`, with the formats its image lists for its views
@@ -4164,7 +4300,7 @@ fn listed(
     extend: bool,
 ) -> Plan {
     let pf = d.pixel_format;
-    let (mut view_formats, stored) = view_formats(profile, pf, usage, &plan);
+    let (mut view_formats, stored) = view_formats(profile, d, usage, &plan);
     // A texture that renders through its word is an image of the word's format that lists its
     // own (`Plan::attachment_word`).
     if let Some(word) = plan.attachment_word {
@@ -4211,22 +4347,32 @@ fn viewed(emulation: FormatEmulation) -> bool {
     )
 }
 
-/// The formats an image of `plan`, of a texture of `pf` and `usage`, lists for its views, its own
-/// first: those Metal views such a texture as (its sRGB sibling, and with `PixelFormatView` usage
-/// every format `metal::format::views_with_usage` takes) that the device holds for the usage in a
-/// viewed form of the image format's class. Empty where there is none but its own: the image is
-/// then not mutable. With whether the device stores one of the others ([`stores`]).
+/// The simulator writes decoded ETC2 and EAC texels through single-sample integer views.
+/// Listing an implicit integer view on a multisample target disables M5 colour compression.
+fn implicit_written_view(d: &TextureDescriptor, usage: TextureUsage) -> Option<PixelFormat> {
+    formats::written_view(d.pixel_format, usage).filter(|_| !multisampled(d.texture_type))
+}
+
+/// The formats an image of `plan`, of a texture of `d` and `usage`, lists for its views, its own
+/// first: those Metal views such a texture as (its sRGB sibling, the integer twin of a single-sample
+/// texture a shader writes, and with `PixelFormatView` usage every format
+/// `metal::format::views_with_usage` takes) that the device holds for the usage in a viewed form
+/// of the image format's class. Empty where there is none but its own: the image is then not
+/// mutable. With whether the device stores one of the others ([`stores`]).
 fn view_formats(
     profile: &metal2vulkan::device::DeviceProfile,
-    pf: PixelFormat,
+    d: &TextureDescriptor,
     usage: TextureUsage,
     plan: &Plan,
 ) -> (Vec<vk::Format>, bool) {
+    let pf = d.pixel_format;
     let others: Vec<PixelFormat> = match usage.contains(TextureUsage::PIXEL_FORMAT_VIEW) {
         true => (PixelFormat::ALL.iter().copied())
             .filter(|&view| view != pf && formats::views_with_usage(pf, view))
             .collect(),
-        false => formats::srgb_sibling(pf).into_iter().collect(),
+        false => (formats::srgb_sibling(pf).into_iter())
+            .chain(implicit_written_view(d, usage))
+            .collect(),
     };
     let mut list = vec![plan.format];
     let mut stored = false;
@@ -4246,6 +4392,24 @@ fn view_formats(
         list.clear();
     }
     (list, stored)
+}
+
+/// Whether `plan`, of a texture of `d` and the usage it takes, holds the pixel format in its own
+/// Vulkan format as its image's, lists its sRGB sibling's among its views where it has one, and
+/// has a storage view where the usage writes it ([`Device::holds_texture_directly`]).
+fn holds_directly(d: &TextureDescriptor, usage: TextureUsage, plan: &Plan) -> bool {
+    let pf = d.pixel_format;
+    let own = formats::direct_format(pf).map(vk::Format::from);
+    let sibling_listed = formats::srgb_sibling(pf).is_none_or(|sibling| {
+        formats::direct_format(sibling)
+            .is_some_and(|format| plan.view_formats.contains(&format.into()))
+    });
+    let written = usage.contains(TextureUsage::SHADER_WRITE) && !multisampled(d.texture_type);
+    plan.emulation == FormatEmulation::Direct
+        && own == Some(plan.format)
+        && plan.image_format() == plan.format
+        && sibling_listed
+        && (!written || plan.storage || plan.twin.is_some())
 }
 
 /// Whether the device stores a texture held as `mapping` through a storage image declared without
@@ -4475,6 +4639,7 @@ fn form(
         linear_loop: false,
         linear_inputs: false,
         plane_loop: false,
+        int64_atomics: false,
     })
 }
 
@@ -4609,12 +4774,13 @@ fn whole(aspects: vk::ImageAspectFlags) -> vk::ImageSubresourceRange {
     }
 }
 
-/// The image, its memory and the memory's bytes, and its views (the sampled view and the storage
-/// view).
+/// The image, its memory and the memory's bytes, and its views (the sampled view, the storage
+/// view and the 64-bit atomic element's view, `Plan::int64_atomics`).
 type Objects = (
     vk::Image,
     Backing,
     u64,
+    Option<vk::ImageView>,
     Option<vk::ImageView>,
     Option<vk::ImageView>,
 );
@@ -4721,7 +4887,7 @@ fn second_plane(
     size_within(shape.extent, shape.layers, &properties)?;
     // SAFETY: the device is live, and its image format query makes the plan's image over the
     // shape.
-    let (image, backing, bytes, sampled, _) =
+    let (image, backing, bytes, sampled, _, _) =
         unsafe { make(core, d, shape, plan, bind) }.map_err(|unmade| unmade.error(d))?;
     core.counters.rise(Gauge::Textures);
     let plane = Arc::new(Image {
@@ -4731,6 +4897,7 @@ fn second_plane(
         bytes,
         sampled,
         storage: None,
+        int64: None,
         home: plan.home,
         attachment_reads: false,
         shadowing: None,
@@ -5031,6 +5198,33 @@ fn over_bind(
     }
 }
 
+impl Device {
+    /// The texture of an image of sparse residency of `descriptor`, at `index`, sparse aliased
+    /// where `aliased` holds, bound to nothing, and its image
+    /// ([`Device::new_sparse_texture`](crate::Device::new_sparse_texture)).
+    ///
+    /// Err: as [`Device::new_texture`]; [`Gap::SparseResource`] for a format of two planes.
+    pub(crate) fn sparse_texture(
+        &self,
+        descriptor: &TextureDescriptor,
+        index: Option<u32>,
+        aliased: bool,
+    ) -> Result<(Texture, vk::Image), Error> {
+        let source = Source::Sparse { aliased };
+        let texture = self.texture(descriptor, Reach::Index(index), source, None)?;
+        let image = texture.image();
+        Ok((texture, image))
+    }
+}
+
+/// A sparse texture's image ([`Device::sparse_texture`]) of `core`'s device, whose tiles bind;
+/// `None` for every other texture.
+pub(crate) fn sparse_image(texture: &Texture, core: &Arc<Core>) -> Option<vk::Image> {
+    let image = texture.object().image_of()?;
+    (Arc::ptr_eq(&image.core, core) && matches!(image.backing, Backing::Sparse))
+        .then_some(image.image)
+}
+
 /// Where shaders reach a texture the device makes.
 enum Reach {
     /// At its own index, given exactly where its usage reaches shaders.
@@ -5054,6 +5248,9 @@ enum Source<'a> {
     /// A buffer, the texture's offset in it, its rows' pitch, and what the making does where the
     /// device's linear image does not take it.
     Over(&'a Buffer, u64, u64, Unplaced),
+    /// An image of sparse residency, bound to nothing ([`Device::sparse_texture`]): sparse
+    /// aliased where `aliased` holds.
+    Sparse { aliased: bool },
 }
 
 /// What [`Device::texture`] does with a texture over a buffer that it would not make in place.
@@ -5101,6 +5298,9 @@ enum Bind {
         heap: HeapRange,
         offset: u64,
     },
+    /// Nowhere: an image of sparse residency, sparse aliased where `aliased` holds, whose tiles
+    /// the consumer binds ([`Source::Sparse`]).
+    Sparse { aliased: bool },
 }
 
 /// The image of a texture of `d`, of `shape`, as `plan` makes it.
@@ -5226,6 +5426,9 @@ struct Made {
     image: Option<vk::Image>,
     backing: Option<Backing>,
     views: Vec<vk::ImageView>,
+    /// Of `views`, the 64-bit atomic element's (`Plan::int64_atomics`), where [`Made::views`]
+    /// made one.
+    int64: Option<vk::ImageView>,
 }
 
 impl Made {
@@ -5257,6 +5460,15 @@ impl Made {
             Bind::InPlace { handle, .. } => {
                 linear_info(info, plan, handle, &mut external, explicit.as_mut())
             }
+            Bind::Sparse { aliased } => {
+                let mut flags = info.flags
+                    | vk::ImageCreateFlags::SPARSE_BINDING
+                    | vk::ImageCreateFlags::SPARSE_RESIDENCY;
+                if aliased {
+                    flags |= vk::ImageCreateFlags::SPARSE_ALIASED;
+                }
+                info.flags(flags)
+            }
             Bind::Pooled | Bind::Heap { .. } => info,
         };
         let started = crate::host_time();
@@ -5280,6 +5492,22 @@ impl Made {
         let requirements = needs.memory_requirements;
         (core.counters).timed(Part::ImageCreate, requirements.size, created, false);
         let bits = requirements.memory_type_bits;
+        // A sparse image binds no memory at its make: the consumer binds its tiles.
+        if let Bind::Sparse { .. } = bind {
+            self.backing = Some(Backing::Sparse);
+            let usage = info.usage;
+            // SAFETY: the image is sparse, whose views it takes unbound, of the plan's format, and
+            // has `info`'s usage.
+            let (sampled, storage) = unsafe { self.views(core, image, shape, plan, usage) }?;
+            return Ok((
+                image,
+                Backing::Sparse,
+                requirements.size,
+                sampled,
+                storage,
+                self.int64,
+            ));
+        }
         // A place in a texture block where the image takes the blocks' memory type and the device
         // does not require an allocation of its own for it (preferring one is no reason): one of
         // its own length where it is longer than a block.
@@ -5332,6 +5560,7 @@ impl Made {
                     requirements.size,
                     sampled,
                     storage,
+                    self.int64,
                 ));
             }
             (Backing::InBlock, memory, base + at)
@@ -5398,12 +5627,21 @@ impl Made {
         // SAFETY: the image is bound, of the plan's format, and has `info`'s usage.
         let usage = info.usage;
         let (sampled, storage) = unsafe { self.views(core, image, shape, plan, usage) }?;
-        Ok((image, backing, requirements.size, sampled, storage))
+        Ok((
+            image,
+            backing,
+            requirements.size,
+            sampled,
+            storage,
+            self.int64,
+        ))
     }
 
     /// Makes `image`'s views of `plan`: its sampled view, where it has one and the image's
     /// `usage` the sampled usage, and its storage view, where it has one; of the usage its own
-    /// format's views take ([`Plan::own_views`]).
+    /// format's views take ([`Plan::own_views`]). Where the plan takes a 64-bit atomic view
+    /// (`Plan::int64_atomics`) and `usage` the storage usage, it makes that view too, `R64_UINT`
+    /// of the storage usage alone, kept as `int64`.
     ///
     /// # Safety
     ///
@@ -5444,6 +5682,18 @@ impl Made {
             )?),
             None => None,
         };
+        // The 64-bit atomic element's view: `R64_UINT`, of the 64-bit class the image's own format
+        // shares, which the image lists; of the storage usage alone, the one that format's
+        // optimal features hold of the image's (`VUID-VkImageViewCreateInfo-usage-02275`).
+        if plan.int64_atomics && plan.storage && usage.contains(vk::ImageUsageFlags::STORAGE) {
+            let format = (vk::Format::R64_UINT, Some(vk::ImageUsageFlags::STORAGE));
+            self.int64 = Some(view(
+                storage_view_type(shape.view_type),
+                format,
+                vk::ComponentMapping::default(),
+                vk::ImageAspectFlags::COLOR,
+            )?);
+        }
         Ok((sampled, storage))
     }
 
@@ -5480,7 +5730,7 @@ impl Made {
                     core.counters.fall(Gauge::Blocks);
                     core.counters.surface_import_freed(bytes);
                 }
-                Some(Backing::InBlock | Backing::Drawable) | None => {}
+                Some(Backing::InBlock | Backing::Drawable | Backing::Sparse) | None => {}
             }
         }
     }
@@ -6283,7 +6533,9 @@ impl Texture {
     /// that is not empty and lacks `PixelFormatView`, as Metal's validation stops them, but one
     /// held in the texture image's own Vulkan format, its component mapping alone another (an
     /// `A8Unorm` view of an `R8Unorm` texture), which Metal's validation stops and is made, as
-    /// plain Metal makes it;
+    /// plain Metal makes it, as is a single-sample written texture's integer twin
+    /// (`metal::format::written_view`: `RGBA8Uint` of an `RGBA8Unorm` texture of `ShaderWrite`
+    /// usage);
     /// [`Gap::TextureView`] for another kind Metal makes, naming it, and of a texture buffer
     /// [`TextureViewKind::TextureBuffer`] for one of another pixel format or texture type;
     /// [`Gap::TwoPlaneUse`] of [`TwoPlaneGap::Swizzle`] for a view of `RGB10A8_2P_XR10` that
@@ -6470,13 +6722,16 @@ impl Texture {
         };
         // Without `PixelFormatView` usage Metal's validation stops a view of any other format but
         // the sRGB sibling and a combined format's stencil, and plain Metal makes it of any format
-        // the usage would view: such a view is made where its Vulkan format is the image's own.
+        // the usage would view: such a view is made where its Vulkan format is the image's own,
+        // and of a single-sample written texture's integer twin
+        // (`metal::format::written_view`).
         let flagged = p.usage.is_empty() || p.usage.contains(TextureUsage::PIXEL_FORMAT_VIEW);
         if !formats::views_with_usage(p.pixel_format, pixel_format) {
             return refused();
         }
-        let own_format_only =
-            !flagged && !formats::views_without_usage(p.pixel_format, pixel_format);
+        let own_format_only = !flagged
+            && !formats::views_without_usage(p.pixel_format, pixel_format)
+            && implicit_written_view(p, p.usage) != Some(pixel_format);
         let every_slice = slice_count == self::slices(p);
         let fits = match texture_type {
             T::Type2D => slice_count == 1,
@@ -6700,6 +6955,7 @@ impl Texture {
                         index,
                         (element, storage, plane_element),
                         looped,
+                        None,
                     )
                 }?;
                 Some((index, owner))
@@ -7629,7 +7885,7 @@ pub(crate) trait TextureObject {
             None => {
                 // SAFETY: the device is live, and the texture's plan checked the image's usage
                 // against its image format query for the shape (`Plan::resolves`).
-                let (image, backing, bytes, _, _) =
+                let (image, backing, bytes, _, _, _) =
                     unsafe { make(core, d, shape, plan, Bind::Pooled) }
                         .map_err(|unmade| unmade.error(d))?;
                 core.counters.rise(Gauge::ResolveImages);
@@ -7726,8 +7982,9 @@ pub(crate) trait TextureObject {
             }));
         }
         // SAFETY: the device is live, and the plan was checked against its image format query.
-        let (image, backing, bytes, _, _) = unsafe { make(core, &d, &shape, &plan, Bind::Pooled) }
-            .map_err(|unmade| unmade.error(&d))?;
+        let (image, backing, bytes, _, _, _) =
+            unsafe { make(core, &d, &shape, &plan, Bind::Pooled) }
+                .map_err(|unmade| unmade.error(&d))?;
         core.counters.rise(Gauge::PlaneStandIns);
         core.counters.rise_by(Gauge::PlaneStandInBytes, bytes);
         let mut stand_in = StandIn {
@@ -9380,7 +9637,9 @@ impl Device {
     /// suffices; the larger of the two. Metal's query names no usage, and a texture buffer of the
     /// format made both to be read and to be written may be held as words, a 4-byte element,
     /// where one made otherwise is the format's own view (`metal::format::texel_buffer_form`), so
-    /// the answer is the larger of those two views' alignments. The answer differs by device, as Metal's does by GPU, and is never more
+    /// the answer is the larger of those two views' alignments. Native AGX
+    /// ([`Device::require_native_agx`]) takes 16 bytes where the device's are less, and no single
+    /// element's, as Apple's GPUs do. The answer differs by device, as Metal's does by GPU, and is never more
     /// than 256, Vulkan's bound on both, so it divides the multiple of 256 every buffer the
     /// consumer places by [`Device::heap_buffer_size_and_align`]'s rule starts at. No Vulkan call
     /// is made. Metal documents the alignment for the offset and the row's bytes; the runtime
@@ -9740,7 +9999,8 @@ impl Device {
         &self,
         d: &TextureDescriptor,
     ) -> Result<crate::surface::PlanePlan, Error> {
-        let plan = self.prepare(d)?.1.unextended();
+        let mut plan = self.prepare(d)?.1.unextended();
+        plan.without_int64();
         if plan.attachment_word.is_some() {
             return Err(Error::Unsupported(Gap::TextureFormat {
                 pixel_format: d.pixel_format,
@@ -9788,8 +10048,10 @@ impl Device {
             if index.is_some() && !reached(d.pixel_format, usage) {
                 return Err(Error::Refused(Refusal::TextureIndex { index }));
             }
-            // The plane's image is made by the surface's rule ([`Device::plane_plan`]).
-            let plan = plan.unextended();
+            // The plane's image is made by the surface's rule ([`Device::plane_plan`]), which
+            // lists no format for a 64-bit atomic view.
+            let mut plan = plan.unextended();
+            plan.without_int64();
             let missing = plan.linear_usage() & !made.usage;
             if !missing.is_empty() {
                 return Err(Error::Unsupported(Gap::SurfaceUsage {
@@ -9850,6 +10112,7 @@ impl Device {
             bytes: made.bytes,
             sampled,
             storage,
+            int64: None,
             home,
             attachment_reads: looped || shadowing.is_some(),
             shadowing,
@@ -9896,6 +10159,7 @@ impl Device {
                         index,
                         (element, storage, None),
                         looped,
+                        None,
                     )
                 }?;
                 Some((index, owner))
@@ -9973,3 +10237,7 @@ mod listed_tests;
 #[cfg(test)]
 #[path = "tests/sampled_view.rs"]
 mod sampled_view_tests;
+
+#[cfg(test)]
+#[path = "tests/holds_directly.rs"]
+mod holds_directly_tests;

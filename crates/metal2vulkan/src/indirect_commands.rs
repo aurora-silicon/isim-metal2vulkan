@@ -1,7 +1,11 @@
 //! The indirect-command record format: what the CPU's command encoders write and what a replay
-//! reads (`bind::indirect_commands` is the public path). No translated function writes it: every
-//! encoder operation is `Unsupported{GpuEncodedIndirectCommands, NotImplemented}`
-//! (`lower::access::object`).
+//! reads (`bind::indirect_commands` is the public path). Under the identity domains a translated
+//! function's compute commands write it too (`lower::access::icb`): `set_compute_pipeline_state`,
+//! `set_kernel_buffer`, `set_threadgroup_memory_length`, `set_barrier`, `clear_barrier`, both
+//! concurrent dispatches and `reset`, each at the offsets [`layout`] names, and a write the
+//! header's capacity or counts refuse sets the header's encoding fault instead
+//! ([`layout::FAULT_AT`]). Every other compute operation, and every render operation, writes no
+//! record of this format: render commands take `pipeline::IndirectDrawLayout`'s records.
 //!
 //! The records are ordinary buffer storage, a header and one fixed-size record per command; they
 //! are not Vulkan command buffers or device-generated-command tokens.
@@ -52,7 +56,43 @@ pub const COMMAND_BUFFER_HEADER_BYTES: usize = 16;
 /// The byte offsets of the header's and a record's fields, which the CPU's encoder writes and the
 /// device replay reads (`bind::replay`).
 pub(crate) mod layout {
-    use super::{THREADGROUP_COUNT, THREADGROUP_WORD};
+    use super::{BUFFER_WORDS, HEADER_WORDS, THREADGROUP_COUNT, THREADGROUP_WORD};
+
+    /// The header's capacity (`u32`): the records the buffer holds.
+    pub(crate) const CAPACITY_AT: u64 = 0;
+    /// The header's encoding fault (`u32`): 0, or a write a producer refused set it
+    /// ([`FAULT_REFUSED_WRITE`]), sticky until the host initializes the header again.
+    pub(crate) const FAULT_AT: u64 = 4;
+    /// The header's packed binding counts (`u32`): a compute buffer's kernel buffer count in the
+    /// low byte ([`KERNEL_COUNT_MASK`]) and its threadgroup-memory count in the high byte
+    /// ([`THREADGROUP_COUNT_SHIFT`]).
+    pub(crate) const COUNTS_AT: u64 = 12;
+    /// The mask of a compute header's kernel buffer count in its packed counts.
+    pub(crate) const KERNEL_COUNT_MASK: u32 = 0xff;
+    /// The shift of a compute header's threadgroup-memory count in its packed counts.
+    pub(crate) const THREADGROUP_COUNT_SHIFT: u32 = 24;
+    /// The fault a kernel's encoding sets for a write its command's index, buffer slot or
+    /// threadgroup-memory index puts past the header's capacity or counts, which Metal leaves
+    /// undefined: the write itself writes nothing.
+    pub(crate) const FAULT_REFUSED_WRITE: u32 = 1;
+
+    /// A record's action tag (`u32`): 0 none, then the dispatches' and the draws' tags
+    /// ([`DISPATCH_THREADGROUPS`], [`DISPATCH_THREADS`]).
+    pub(crate) const ACTION: u64 = 0;
+    /// The action tag of `concurrentDispatchThreadgroups:threadsPerThreadgroup:`.
+    pub(crate) const DISPATCH_THREADGROUPS: u32 = 1;
+    /// The action tag of `concurrentDispatchThreads:threadsPerThreadgroup:`.
+    pub(crate) const DISPATCH_THREADS: u32 = 2;
+    /// A record's barrier flag (`u32`, 0 or 1).
+    pub(crate) const BARRIER: u64 = 4;
+    /// A record's pipeline word (`u64`): the pipeline the command executes with, 0 for none.
+    pub(crate) const PIPELINE: u64 = 8;
+    /// A record's buffer slots: one stage's 32 after another ([`super::BufferStage`]'s words), a
+    /// slot an address and an attribute stride (`u64` each, [`BUFFER_BYTES`] together); a compute
+    /// command's kernel buffers are the first stage's.
+    pub(crate) const BUFFERS: u64 = (HEADER_WORDS * 4) as u64;
+    /// The bytes of one buffer slot.
+    pub(crate) const BUFFER_BYTES: u64 = (BUFFER_WORDS * 4) as u64;
 
     /// A record's six action arguments (`u32` each): a dispatch's grid and local size, or a
     /// draw's primitive type, vertex start, vertex count, instance count, and base instance.
@@ -615,7 +655,7 @@ fn action_words(action: &Action) -> (u32, [u32; layout::DRAW_ARGUMENT_WORDS]) {
     match *action {
         Action::Empty => (0, arguments([])),
         Action::DispatchThreadgroups { grid, local_size } => (
-            1,
+            layout::DISPATCH_THREADGROUPS,
             arguments([
                 grid[0],
                 grid[1],
@@ -626,7 +666,7 @@ fn action_words(action: &Action) -> (u32, [u32; layout::DRAW_ARGUMENT_WORDS]) {
             ]),
         ),
         Action::DispatchThreads { grid, local_size } => (
-            2,
+            layout::DISPATCH_THREADS,
             arguments([
                 grid[0],
                 grid[1],

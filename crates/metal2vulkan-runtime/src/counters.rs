@@ -689,6 +689,8 @@ pub(crate) enum Gauge {
     TimestampPools,
     /// [`Gauges::occlusion_pools`].
     OcclusionPools,
+    /// [`Gauges::mark_pools`].
+    MarkPools,
     /// [`Gauges::buffer_set_pools`].
     BufferSetPools,
     /// [`Gauges::input_set_pools`].
@@ -1211,6 +1213,7 @@ struct Atomics {
     textures_copied_over: AtomicU64,
     timestamp_pools: AtomicU64,
     occlusion_pools: AtomicU64,
+    mark_pools: AtomicU64,
     buffer_set_pools: AtomicU64,
     input_set_pools: AtomicU64,
     second_plane_sets: AtomicU64,
@@ -2322,6 +2325,7 @@ impl Counters {
             Gauge::TexturesCopiedOver => &a.textures_copied_over,
             Gauge::TimestampPools => &a.timestamp_pools,
             Gauge::OcclusionPools => &a.occlusion_pools,
+            Gauge::MarkPools => &a.mark_pools,
             Gauge::BufferSetPools => &a.buffer_set_pools,
             Gauge::InputSetPools => &a.input_set_pools,
             Gauge::SecondPlaneSets => &a.second_plane_sets,
@@ -2867,6 +2871,7 @@ impl Counters {
             textures_copied_over: a.textures_copied_over.load(Relaxed),
             timestamp_pools: a.timestamp_pools.load(Relaxed),
             occlusion_pools: a.occlusion_pools.load(Relaxed),
+            mark_pools: a.mark_pools.load(Relaxed),
             buffer_set_pools: a.buffer_set_pools.load(Relaxed),
             input_set_pools: a.input_set_pools.load(Relaxed),
             second_plane_sets: a.second_plane_sets.load(Relaxed),
@@ -4891,6 +4896,11 @@ pub struct Gauges {
     /// results: a command buffer takes them as its encoders set `Boolean` and `Counting` modes,
     /// and gives them back as it retires; at most 16 are kept free, and the rest destroyed.
     pub occlusion_pools: u64,
+    /// The device's timestamp query pools, each of 256 queries, for the timestamps blit encoders
+    /// write into buffers ([`BlitCommandEncoder::write_timestamp`](crate::BlitCommandEncoder::write_timestamp)):
+    /// a command buffer takes them as its encoders write timestamps, and gives them back as it
+    /// retires; at most 16 are kept free, and the rest destroyed.
+    pub mark_pools: u64,
     /// The device's pools of sets of set 0, each of 256 sets, on a device whose kernels bind
     /// their buffers as storage buffers there (`Metrics::bound_dispatches`): command buffers
     /// share them, each taking sets in runs as its dispatches write sets and giving them back as

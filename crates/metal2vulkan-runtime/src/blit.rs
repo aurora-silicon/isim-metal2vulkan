@@ -42,7 +42,7 @@ use crate::command::{Building, CommandBuffer};
 use crate::copy_out;
 use crate::counters::Metric;
 use crate::device::Core;
-use crate::encoder::Resource;
+use crate::encoder::{Resource, Stages};
 use crate::error::{ChromaPairsGap, Error, Gap, Refusal, TextureBytesCause, TwoPlaneGap};
 use crate::fence::Fence;
 use crate::hazard::Access;
@@ -1032,6 +1032,89 @@ impl BlitCommandEncoder {
         Ok(())
     }
 
+    /// No Metal 3 counterpart (Metal 4's `writeTimestampIntoHeap:atIndex:` and the encoders'
+    /// `writeTimestampWithGranularity:...`, whose counter heap a client keeps in a buffer): the
+    /// GPU's timestamp once every earlier command of the queue has completed, in its raw ticks
+    /// ([`Device::timestamp_ticks`](crate::Device::timestamp_ticks)), as the 8 bytes at `offset`
+    /// of `buffer`. One `vkCmdWriteTimestamp2` at `ALL_COMMANDS` (its first synchronization scope
+    /// is every earlier command, at every stage) into a timestamp query of the command buffer's
+    /// own (`crate::visibility`), then one `vkCmdCopyQueryPoolResults` of it, 64-bit and waiting
+    /// for it, into the buffer, between a fill's two barriers. The command buffer keeps the buffer
+    /// until it retires.
+    ///
+    /// Err: [`Refusal::OtherDevice`] for another device's buffer; [`Refusal::FillRange`] for 8
+    /// bytes past the buffer's end; [`Gap::FillAlignment`] for an offset in the bytes shaders
+    /// reach that is no multiple of 8 (Vulkan copies 64-bit results to such offsets only);
+    /// [`Error::Vulkan`] where the device makes no query pool or the command buffer cannot
+    /// record.
+    pub fn write_timestamp(&mut self, buffer: &Buffer, offset: u64) -> Result<(), Error> {
+        let (core, building) = self.parts();
+        if !buffer.is_of(core) {
+            return Err(Error::Refused(Refusal::OtherDevice));
+        }
+        let (vk_buffer, base) = buffer.device_range();
+        let end = offset.saturating_add(8);
+        let (at, _) = fill_range(base, buffer.length(), offset..end)?;
+        if at % 8 != 0 {
+            return Err(Error::Unsupported(Gap::FillAlignment { start: offset, end }));
+        }
+        // As a fill: the write's segment marks what it does and takes the copies back owed to it.
+        building.open_segment()?;
+        building.keep(buffer);
+        let mut backs = Vec::new();
+        building.managed_reach(buffer, &mut backs);
+        building.managed_backs(backs)?;
+        building.wrote_managed(buffer);
+        if building.aliased() {
+            building.places([(buffer.object().placement(), Access::Write)].into_iter())?;
+        }
+        let query = building.take_mark()?;
+        let overs = [(Reached::Buffer(buffer.span()), Access::Write)];
+        building.overs_before(overs, false)?;
+        let command = building.ordered_command()?;
+        building.overs_after(overs, false);
+        if buffer.is_shared() {
+            building.wrote_host();
+        }
+        building.wrote_shared_buffer(buffer);
+        let earlier = [memory_barrier(Reach::Commands)];
+        let written = [written()];
+        let device = &core.device;
+        let flags = vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT;
+        // SAFETY: the command buffer records outside any render pass and keeps the buffer until it
+        // retires, and its own query pools until then; the query was reset on the host before any
+        // submission of it; the 8 bytes lie in the buffer's device range at a multiple of 8.
+        unsafe {
+            device.cmd_pipeline_barrier2(
+                command,
+                &vk::DependencyInfo::default().memory_barriers(&earlier),
+            );
+            device.cmd_write_timestamp2(
+                command,
+                vk::PipelineStageFlags2::ALL_COMMANDS,
+                query.pool,
+                query.index,
+            );
+            device.cmd_copy_query_pool_results(
+                command,
+                query.pool,
+                query.index,
+                1,
+                vk_buffer,
+                at,
+                8,
+                flags,
+            );
+            device.cmd_pipeline_barrier2(
+                command,
+                &vk::DependencyInfo::default().memory_barriers(&written),
+            );
+        }
+        building.count(Metric::BlitBarriers);
+        building.count(Metric::BlitBarriers);
+        Ok(())
+    }
+
     /// `resetCommandsInBuffer:withRange:`: commands `range` of `buffer` reset, each drawing nothing
     /// with every slot bound to nothing, by copies from the device's template of reset commands of
     /// the buffer's layout (`crate::indirect`): one `vkCmdCopyBuffer`, a region for each run of
@@ -1438,6 +1521,13 @@ impl BlitCommandEncoder {
             building.count(Metric::BlitBarriers);
         }
         Ok(())
+    }
+
+    /// `barrierAfterQueueStages:beforeStages:`: each copy records a barrier first that orders
+    /// every earlier command before it; what the call owes (`Building::owe_queue`), the next
+    /// command pays.
+    pub fn barrier_after_queue_stages(&mut self, after: Stages, before: Stages) {
+        self.building().owe_queue(after, before);
     }
 
     /// `updateFence:`: encoders that wait on `fence` after this one, of any queue, see what this

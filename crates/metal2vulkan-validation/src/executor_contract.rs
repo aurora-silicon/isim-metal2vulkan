@@ -157,7 +157,8 @@ fn encoder_operation_is_executable(operation: crate::air::calls::CommandEncoderO
 
 /// The requirements a module's `air.*` calls state by their names alone: an implicit imageblock
 /// texture whose format no literal names, an indirect command no executor encodes, and a 64-bit
-/// texture atomic, which the runtime refuses ([`calls_ulong_texture_atomic`]).
+/// texture atomic, which the runtime refuses on a device without 64-bit image atomics
+/// ([`calls_ulong_texture_atomic`]).
 pub fn unsupported_air_requirements(
     calls: &BTreeMap<String, usize>,
 ) -> BTreeSet<ToolingRequirement> {

@@ -6,9 +6,10 @@
 //! 8/16-bit format to 4 components reads past the attribute, which at the end of a buffer is
 //! out of bounds and may replace the whole attribute.
 //!
-//! Under the identity domains there is only the first: every attribute is fetched in fixed
-//! function, bounded only as the device bounds it, and what fixed-function input cannot take is
-//! refused ([`attribute_fetch`]).
+//! Under the identity domains every attribute is fetched in fixed function, bounded only as the
+//! device bounds it, but `FloatRGB9E5`, the one format fixed-function input never fetches, which
+//! is pulled through its buffer's device address; what fixed-function input cannot take otherwise
+//! is refused ([`attribute_fetch`]).
 
 use crate::device::requirements::{FormatUsage, VkFeature, VkLimit};
 use crate::device::DeviceProfile;
@@ -162,9 +163,15 @@ pub enum AttributeFetch {
 /// - `PerPatch`/`PerPatchControlPoint`: tessellation, refused. A `PerInstance` rate of 0 is an
 ///   invalid descriptor.
 ///
-/// Nothing is pulled: every attribute is fetched in fixed function, and the device bounds the
-/// fetch as it bounds any (Vulkan bounds fixed-function vertex input only under robust buffer
-/// access, which no profile enables, so a fetch outside its buffer reads what the device
+/// `FloatRGB9E5`, which fixed-function input never fetches (`fixed_function_format`), is
+/// [`AttributeFetch::Pulled`] at every step but the two refused above, on every profile: the shader
+/// reads its word through the layout's device address at the layout's pushed stride, at the
+/// vertex's or instance's element (`lower::stage_io::fetch`), and decodes it. Its per-instance rate
+/// is the shader's division, so it needs no divisor.
+///
+/// Nothing else is pulled: every other attribute is fetched in fixed function, and the device
+/// bounds the fetch as it bounds any (Vulkan bounds fixed-function vertex input only under robust
+/// buffer access, which no profile enables, so a fetch outside its buffer reads what the device
 /// gives). `PerVertex` is vertex rate, `PerInstance` with rate 1 instance rate, and
 /// `PerInstance` with rate `n > 1` instance rate with divisor `n` where the profile has
 /// `vertexAttributeInstanceRateDivisor` and `n ≤ maxVertexAttribDivisor`: Vulkan fetches at
@@ -181,10 +188,8 @@ pub enum AttributeFetch {
 /// what it needs: a per-instance rate above 1 ([`Feature::VertexStepRate`], with the missing
 /// `vertexAttributeInstanceRateDivisor` feature or the `maxVertexAttribDivisor` limit; a device
 /// that lacks only `supportsNonZeroFirstInstance` takes the divisor, and the consumer refuses a
-/// draw through it at a base instance other than 0), a format
-/// the profile cannot fetch as `VERTEX_BUFFER` ([`Feature::Format`], with that format usage), and
-/// `FloatRGB9E5`, whose fixed-function fetch a conformant device's answer differs from
-/// (`Feature::Format`, not implemented).
+/// draw through it at a base instance other than 0), and a format
+/// the profile cannot fetch as `VERTEX_BUFFER` ([`Feature::Format`], with that format usage).
 pub fn attribute_fetch(
     format: VertexFormat,
     step: VertexStepFunction,
@@ -204,6 +209,7 @@ pub(crate) fn fetch_as(
     profile: &DeviceProfile,
 ) -> Result<AttributeFetch, Error> {
     let f = profile.fields();
+    let pulled = !fixed_function_format(vk_format);
     let (input_rate, divisor) = match step {
         VertexStepFunction::PerVertex => (vk::VertexInputRate::VERTEX, 1),
         VertexStepFunction::PerInstance => match step_rate {
@@ -216,8 +222,12 @@ pub(crate) fn fetch_as(
             // A Metal draw may have a nonzero base instance, and a divisor other than 1 takes a
             // nonzero `firstInstance` only where the device reports `supportsNonZeroFirstInstance`
             // (VUID-vkCmdDraw-pNext-09461). Where it does not, the divisor still: the consumer
-            // refuses each draw through it at a base instance other than 0.
-            n if f.fragment.vertex_attribute_divisor && n <= f.limits.max_vertex_attrib_divisor => {
+            // refuses each draw through it at a base instance other than 0. A pulled attribute's
+            // shader divides the instance index itself.
+            n if pulled
+                || (f.fragment.vertex_attribute_divisor
+                    && n <= f.limits.max_vertex_attrib_divisor) =>
+            {
                 (vk::VertexInputRate::INSTANCE, n)
             }
             n => return Err(divided(profile, n).into()),
@@ -234,11 +244,11 @@ pub(crate) fn fetch_as(
             return Err(Unsupported::tessellation(TessellationCause::PatchStep).into())
         }
     };
+    if pulled {
+        return Ok(AttributeFetch::Pulled);
+    }
     // No buffer robustness is enabled, so nothing bounds fixed-function input
     // (VUID-vkCmdDraw-None-02721): the device's own bounds stand.
-    if !fixed_function_format(vk_format) {
-        return Err(Unsupported::not_implemented(Feature::Format).into());
-    }
     if !profile.supports_format(vk_format, FormatUsage::VertexBuffer) {
         return Err(Unsupported::needs(
             Feature::Format,
@@ -280,7 +290,8 @@ fn divided(profile: &DeviceProfile, n: u32) -> Unsupported {
 /// each component `m · 2^(e - 24)` is an `f32`, and the missing fourth one is 1, Metal's and
 /// Vulkan's alike. So the module's decode (`lower::stage_io::fetch`) answers what a conformant
 /// fixed-function fetch answers, on a device whose fetch does not (lavapipe's reports the bit
-/// and answers 0 in the fourth component and other values in the first three) too.
+/// and answers 0 in the fourth component and other values in the first three) too, and on one
+/// that does not report the bit at all: such an attribute is pulled ([`fetch_as`]).
 fn fixed_function_format(vk_format: vk::Format) -> bool {
     vk_format != vk::Format::E5B9G9R9_UFLOAT_PACK32
 }
@@ -532,12 +543,24 @@ mod tests {
         );
     }
 
-    /// Under the identity domains `FloatRGB9E5` is refused at every step on a device that reports
-    /// `E5B9G9R9_UFLOAT_PACK32`'s `VERTEX_BUFFER` (`fixed_function_format`), while `FloatRG11B10`,
-    /// the other packed float format, is fixed function there.
+    /// Under the identity domains `FloatRGB9E5` is pulled at every step, on a device that reports
+    /// `E5B9G9R9_UFLOAT_PACK32`'s `VERTEX_BUFFER` (`fixed_function_format`) and on one that does
+    /// not, while `FloatRG11B10`, the other packed float format, is fixed function where the
+    /// device fetches it. Its per-instance rate above 1 needs no divisor (the shader divides), and
+    /// the steps every attribute refuses stay refused.
     #[test]
-    fn shared_exponent_attributes_are_not_fixed_function_where_the_device_fetches_them() {
+    fn shared_exponent_attributes_are_pulled_on_every_device() {
         let mut desc = floor();
+        desc.features
+            .remove(&VkFeature::VertexAttributeInstanceRateDivisor);
+        desc.formats
+            .formats
+            .remove(&vk::Format::E5B9G9R9_UFLOAT_PACK32);
+        let without = Device::from_queries(desc.clone()).unwrap();
+        assert!(!without.profile().supports_format(
+            vk::Format::E5B9G9R9_UFLOAT_PACK32,
+            FormatUsage::VertexBuffer
+        ));
         for f in [
             vk::Format::E5B9G9R9_UFLOAT_PACK32,
             vk::Format::B10G11R11_UFLOAT_PACK32,
@@ -550,20 +573,39 @@ mod tests {
                 },
             );
         }
-        let dev = Device::from_queries(desc).unwrap();
-        assert!(dev.profile().supports_format(
+        let with = Device::from_queries(desc).unwrap();
+        assert!(with.profile().supports_format(
             vk::Format::E5B9G9R9_UFLOAT_PACK32,
             FormatUsage::VertexBuffer
         ));
         use VertexStepFunction as S;
-        for (step, rate) in [(S::PerVertex, 1), (S::PerInstance, 1)] {
+        for dev in [&without, &with] {
+            for (step, rate) in [
+                (S::PerVertex, 1),
+                (S::PerInstance, 1),
+                (S::PerInstance, 3),
+                (S::Constant, 0),
+            ] {
+                assert_eq!(
+                    attribute_fetch(VertexFormat::FloatRGB9E5, step, rate, dev.profile()),
+                    Ok(AttributeFetch::Pulled),
+                    "{step:?} at rate {rate}"
+                );
+            }
             assert_eq!(
-                attribute_fetch(VertexFormat::FloatRGB9E5, step, rate, dev.profile()),
-                Err(Unsupported::not_implemented(Feature::Format).into()),
-                "{step:?}"
+                attribute_fetch(VertexFormat::FloatRGB9E5, S::PerInstance, 0, dev.profile()),
+                Err(Error::InvalidDescriptor(DescriptorError::VertexStepRate {
+                    step_rate: 0
+                }))
             );
+            assert_eq!(
+                attribute_fetch(VertexFormat::FloatRGB9E5, S::PerPatch, 1, dev.profile()),
+                Err(Unsupported::tessellation(TessellationCause::PatchStep).into())
+            );
+        }
+        for (step, rate) in [(S::PerVertex, 1), (S::PerInstance, 1)] {
             assert!(matches!(
-                attribute_fetch(VertexFormat::FloatRG11B10, step, rate, dev.profile()),
+                attribute_fetch(VertexFormat::FloatRG11B10, step, rate, with.profile()),
                 Ok(AttributeFetch::FixedFunction {
                     format: vk::Format::B10G11R11_UFLOAT_PACK32,
                     ..

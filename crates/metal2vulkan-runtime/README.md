@@ -2028,6 +2028,13 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
   does not run. No grant and no resource ID reaches the level elements.
   `Metrics::level_field_commands` counts the dispatches and draws that push a texture's level
   count, these and those of a function that asks `get_num_mip_levels` of a storage texture.
+- On a device with 64-bit image atomics (64-bit image atomics, in Floor), binding 1's elements
+  131,072 to 196,607 are the 64-bit atomic elements (`pipeline::INT64_ATOMIC_ELEMENTS`): element
+  `i + 131,072` is the `R64_UINT` storage view of texture `i` where it is an `RG32Uint` texture
+  of `ShaderAtomic` usage whose image takes that view, written and made null with the texture's
+  other elements, and a null descriptor otherwise. A `ulong` texture's `atomic_min` and
+  `atomic_max` through a texture slot index it with the slot's index. No grant and no resource ID
+  reaches them; a device without the atomics holds none.
 - A `get_num_mip_levels` of a `read_write` texture a function loads from an argument buffer is the
   level count of the sampled view the sampled array holds at the same element, a texture view's
   own over the view's levels. Every texture such a member may hold is made with `ShaderRead`
@@ -3924,7 +3931,9 @@ while the driver's exit handler waited on a lock, with every runtime thread alre
   once a host wait has seen its submission's progress value, so a pair the device never
   wrote (a submission it cancelled at a reset) reads as no times at once; and
   `Texture::get_bytes`'s copy out of its staging span, whose bytes reach only the caller's
-  buffer, at offsets and lengths from the call's checked region. The parameter ring
+  buffer, at offsets and lengths from the call's checked region; and the sticky error word of a
+  command buffer's acceleration-structure instance validation, which decides only whether that
+  command buffer ends `InvalidResource`. The parameter ring
   and an indirect dispatch's arguments are read only by the GPU: the runtime writes the ring and
   never reads it back, and never reads the arguments.
 - Guest processes are not isolated from each other. One device serves every guest process, and
@@ -4141,6 +4150,11 @@ while the driver's exit handler waited on a lock, with every runtime thread alre
   only at `memory_barrier`, and begins with one where anything was read or written since the last.
 - An encoder that wrote anything owes one barrier at its end. The next command records it, or the
   segment's own end barrier pays it, so a command buffer of one writing encoder has one barrier.
+- `barrier_after_queue_stages` (`barrierAfterQueueStages:beforeStages:`, on each encoder) owes one
+  barrier before the next command where a dispatch read or wrote anything since the last barrier,
+  reaching every later command unless both sets are `Stages::DISPATCH` alone; with an empty set it
+  owes none. Render passes, blits and acceleration structure builds order themselves against every
+  earlier command, so it adds no barrier around them, and in a render pass the rendering goes on.
 - A barrier within a segment orders dispatches after dispatches: compute shader writes before it,
   compute shader reads and writes after it, and indirect argument reads only where the dispatch
   after it is indirect. An indirect dispatch after a write that no barrier since has ordered
@@ -5307,14 +5321,21 @@ cache is answered compile-required on both.
   launch there made its set in 0.06 s from a full blob, and in 0.83-2.03 s around a replacement. The
   bound's host memory on that host: a full cache's seed holds about twice its data from device start
   (above).
-- Ray tracing's bound acceleration structure is not built (ray tracing is out of scope,
-  docs/REFUSALS.md's `RayTracing` row). The runtime makes no acceleration structure, no encoder
-  binds one (`setAccelerationStructure:atBufferIndex:`), and nothing supplies the instance count
-  of a bound instance structure that the translator's intersection reads. Device creation enables
-  neither `rayQuery` nor `accelerationStructure`, so a function that takes an acceleration
-  structure is refused when its state is made, as the translator refuses it on a device without
-  them (`Unsupported{RayTracing}` naming the two features, the translator's
-  `tests::engine_ray_tracing`).
+- A translated kernel does not intersect. The runtime makes and builds acceleration structures
+  (`Device::new_acceleration_structure`, `CommandBuffer::encode_build_acceleration_structure`
+  and its refit and copy) where the consumer asks for them (`DeviceOptions::ray_tracing`) and the
+  device offers `VK_KHR_acceleration_structure` with its `accelerationStructure` feature, but
+  device creation never enables `VK_KHR_ray_query`, and the translator's profile is made of the
+  floor's shader enables alone, so it names neither `rayQuery` nor `accelerationStructure`
+  (`Device::lowers_ray_queries` is false on every device). So a function that intersects, or reads
+  an acceleration structure argument for anything but its instance count, is refused when its
+  state is made, as the translator refuses it on a device without them (`Unsupported{RayTracing}`
+  naming the features, the translator's `tests::engine_ray_tracing`). Beyond that feature: no
+  encoder binds a structure to a translated kernel's slot (set 0 holds buffers alone), no
+  primitive structure is wrapped in the identity instance the translator's lowering traverses, the
+  binder supplies no bound instance structure's `InstanceCount`, and an instance structure is
+  built only through a driver's own instance builder (`isim_cmd_build_instances`), which no
+  standard Vulkan driver has.
 - A sample at a texel offset the shader computes, on a device without `maintenance8` (Chosen by a
   query): the sample branches over the offset's values, one branch per combination of the 16
   values of each lane the shader computes (256 for a 2D offset), each with its value as
@@ -5427,9 +5448,11 @@ cache is answered compile-required on both.
 - A 64-bit texture atomic (`atomic_min` or `atomic_max` on a `ulong` texture), which Metal's
   feature set tables give the Apple8 family and later ("GPU devices in the Apple8 family support
   64-bit atomic minimum and maximum using ulong, on both buffers and textures, only on macOS"),
-  is refused on every device: a state over a function that calls one is `Error::Translation` of
-  `Unsupported{ImageAtomics}`, not implemented. Its one exact form is a 64-bit image atomic
-  (`shaderImageInt64Atomics`), which device creation does not enable; no form over 32-bit
+  is a 64-bit image atomic on a device where creation enables `shaderImageInt64Atomics` (64-bit
+  image atomics, in Floor), through a texture slot of a 1D, 2D or 3D texture or an array of
+  them. Elsewhere it is refused: a state over a function that calls one is `Error::Translation`
+  of `Unsupported{ImageAtomics}`, not implemented, on a device without the feature, and through
+  an argument buffer's texture, a texture buffer or a cube on every device; no form over 32-bit
   atomics is exact.
 - A derivative in a kernel (`dfdx`, `dfdy`, `fwidth` and their `fast_` spellings) is refused on
   every device: a state over a function that calls one is `Error::Translation` of
@@ -5788,7 +5811,11 @@ cache is answered compile-required on both.
     format into an attribute declared `int`, `UChar4Normalized_BGRA` as `B8G8R8A8_UNORM`, the
     10:10:10:2 formats as `A2B10G10R10`, `FloatRG11B10` as `B10G11R11_UFLOAT_PACK32`. The
     validation crate's device profiles of RADV, ANV, NVIDIA and lavapipe report the bit for
-    every one of them but `FloatRGB9E5`, which only lavapipe's reports;
+    every one of them but `FloatRGB9E5`, which only lavapipe's reports. `FloatRGB9E5` is the one
+    format fixed-function input never fetches: on every device its attribute alone is read in the
+    shader through its layout's device address at the layout's stride and decoded there (each
+    component `m * 2^(e - 24)`, exact, and 1 in the fourth, as Metal reads it), beside the
+    state's fixed-function attributes;
   - steps: per vertex, and per instance at rate 1, map to the vertex and instance input rates,
     and per instance at a rate above 1 to the instance input rate with the rate as its divisor
     where the device has the step rates (Floor, Step rates): Vulkan fetches element
@@ -5817,15 +5844,13 @@ cache is answered compile-required on both.
     vertex input does not fetch at is refused (Known gaps of render encoders); a state made for
     indirect command buffers fetches at every stride (Indirect command buffers).
 - What has no fixed-function equivalent on the floor is refused at creation by the translator,
-  `Error::Translation` naming what it needs, and never pulled into the shader:
+  `Error::Translation` naming what it needs, and never pulled into the shader (but `FloatRGB9E5`):
   - a per-instance step rate above 1 on a device without the step rates, or past its
     `maxVertexAttribDivisor` (`VertexStepRate`, naming `vertexAttributeInstanceRateDivisor` or
     the limit): Vulkan divides the instance index only with that feature and a rate within that
     limit;
   - a format the device's query does not report for `VERTEX_BUFFER` (`Format`, with the format),
-    and `FloatRGB9E5` on every device (`Format`, not implemented: of those profiles only
-    lavapipe's reports the format, and its fetch answers 0 for the fourth component, where Metal
-    and Vulkan give 1);
+    but `FloatRGB9E5`, which is read in the shader (above);
   - an offset or stride that is not a multiple of the format's component size, which Metal takes,
     and one past `maxVertexInputAttributeOffset` or `maxVertexInputBindingStride`, and more
     attributes or layouts than `maxVertexInputAttributes` or `maxVertexInputBindings`
@@ -6001,9 +6026,12 @@ cache is answered compile-required on both.
   render states.
 - On a device without `fragmentShaderPixelInterlock` (Pixel interlock, under Floor), a fragment
   function's raster order group on memory it reads and writes is refused at creation, an
-  `Error::Translation` naming `RasterOrderGroups` and `fragmentShaderPixelInterlock`. Of the venues
-  run, KosmicKrisp on the M3 Max and RADV on the RX 550 list neither the extension nor the feature
-  (vulkaninfo).
+  `Error::Translation` naming `RasterOrderGroups` and `fragmentShaderPixelInterlock`, except in a
+  render pipeline of one sample on a device that reports `fragmentShaderSampleInterlock` (Sample
+  interlock, under Floor), which orders it there. Of the venues run, KosmicKrisp on the M3 Max and
+  RADV on the RX 550 list neither the extension nor the feature (vulkaninfo); Borealis on Apple's
+  GPUs reports the sample interlock alone, so it refuses such a group in a multisampled pipeline
+  only.
 - A fragment function that reads `[[sample_mask, post_depth_coverage]]`, the coverage after the
   early depth and stencil tests, is refused at creation on every device, an `Error::Translation`
   naming `PostDepthCoverage` (`NotImplemented`). Vulkan's one form for it is
@@ -7554,9 +7582,11 @@ pass's end orders its writes before every later command.
   vertex layout that must draw from base instance 0 (`DrawInput`).
 - Commands draw with the executing encoder's render states whatever the descriptor's other
   `inherit*` properties say. Not built: commands the CPU encodes (`indirectRenderCommandAtIndex:`),
-  `copyIndirectCommandBuffer:sourceRange:destination:destinationIndex:`, compute commands, and a
-  function's draws other than plain or indexed triangles and plain or indexed patch draws, which
-  the translator refuses (`Unsupported{GpuEncodedIndirectCommands, NotImplemented}`).
+  `copyIndirectCommandBuffer:sourceRange:destination:destinationIndex:`, compute commands (the
+  translator lowers a kernel's compute command writes into `indirect_commands` records, which this
+  runtime does not run), and a function's draws other than plain or indexed triangles and plain or
+  indexed patch draws, which the translator refuses
+  (`Unsupported{GpuEncodedIndirectCommands, NotImplemented}`).
 - Mesh draw commands (`MTLIndirectCommandTypeDrawMeshThreadgroups` and
   `MTLIndirectCommandTypeDrawMeshThreads`, alone or beside other types) are refused as
   `CommandTypes`. Two general gaps come before them: the conformance suite's three mesh command
@@ -7727,7 +7757,7 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
 | `VK_KHR_shader_maximal_reconvergence` | device, where listed | SIMD groups that reconverge as Metal's do |
 | `VK_KHR_shader_subgroup_uniform_control_flow` | device, where listed | SIMD groups' reconvergence where maximal reconvergence is not offered |
 | `VK_KHR_shader_quad_control` | device, where listed | a fragment function's group operations over other lanes, through the quad-control feature below |
-| `VK_EXT_fragment_shader_interlock` | device, where listed | a fragment function's raster order groups on memory it reads and writes, through the pixel-interlock feature below |
+| `VK_EXT_fragment_shader_interlock` | device, where listed | a fragment function's raster order groups on memory it reads and writes, through the pixel-interlock feature below, or the sample-interlock one in a pipeline of one sample |
 | `VK_EXT_shader_stencil_export` | device, where listed | a fragment function's `[[stencil]]` output as the fragment's stencil reference (`FragStencilRefEXT`); a device without it draws the output, and a blit's copy into a multisample texture's stencil, by bits (the known gaps); RADV, ANV, lavapipe, KosmicKrisp and the UHD 630's Windows driver list it, NVIDIA's 615 and 620 drivers do not |
 | `VK_KHR_portability_enumeration` | instance, where offered | listing portability devices, each checked against the floor as any other |
 | `VK_KHR_portability_subset` | device, where listed | Vulkan requires it enabled where a device lists it; the device is asked for the portability features below |
@@ -7755,6 +7785,7 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
 | `VK_KHR_maintenance5` | device, with indirect command buffers | the preprocess buffers' usage flag (`VkBufferUsageFlags2CreateInfoKHR`), through `maintenance5`, enabled with the extension above alone |
 | `VK_KHR_fragment_shader_barycentric` | device, where reported | a fragment function's `[[barycentric_coord]]`, through the barycentric feature below; `Device::extensions` names it only where that feature is enabled |
 | `VK_EXT_mesh_shader` | device, with the mesh stages | Metal's object and mesh functions, as task and mesh shaders, through the mesh-stage features below (Mesh stages, below); `Device::extensions` names it only with all three |
+| `VK_EXT_shader_image_atomic_int64` | device, where reported, with room for the 64-bit atomic elements | a `ulong` texture's `atomic_min` and `atomic_max`, through the image-int64-atomic feature below (64-bit image atomics, below); `Device::extensions` names it only with that feature |
 
 ### Features
 
@@ -7881,6 +7912,17 @@ sample; elsewhere it refuses the function at creation, an `Error::Translation` n
 |---|---|---|
 | `shaderResourceMinLod` | `VkPhysicalDeviceFeatures` | a sample's `min_lod_clamp`, the device's own level-of-detail clamp |
 
+### Sampler reductions
+
+A sampler state of a minimum or maximum `reductionMode`, on a GPU that has one
+(`Device::new_sampler_state_reading`), is the device's own reduction. Where the device reports the
+feature below, device creation enables it; elsewhere such a state is refused, an
+`Error::Translation` naming `SamplerReductionMode` and `samplerFilterMinmax`.
+
+| Reduction feature | Structure | Used for |
+|---|---|---|
+| `samplerFilterMinmax` | `VkPhysicalDeviceVulkan12Features` | a sampler state's minimum or maximum `reductionMode` |
+
 ### Fill modes
 
 The triangle fill mode `Lines` has one form, a pipeline's `polygonMode` `LINE`. Where the device
@@ -7919,9 +7961,10 @@ both, and the translator builds the function; elsewhere it refuses the function 
 ### Pixel interlock
 
 A fragment function's raster order group on memory the function reads and writes (a buffer, a
-texture or an argument buffer's member) has one form: its body runs inside the ordered pixel
-interlock (`PixelInterlockOrderedEXT`), after every earlier fragment of its pixel, as Metal orders
-the group. Where the device lists `VK_EXT_fragment_shader_interlock` and reports the feature below,
+texture or an argument buffer's member) has one form on a device: its body runs inside the ordered
+pixel interlock (`PixelInterlockOrderedEXT`), after every earlier fragment of its pixel, as Metal
+orders the group, or on a device with the sample interlock alone inside that (Sample interlock,
+below). Where the device lists `VK_EXT_fragment_shader_interlock` and reports the feature below,
 device creation enables both, and the translator builds the function; elsewhere it refuses the
 function at creation, an `Error::Translation` naming `RasterOrderGroups` (Known gaps of render
 pipeline states). The interlock chooses no other form: a framebuffer fetch, a stencil output, an
@@ -7932,6 +7975,46 @@ render encoders). No other feature of the extension is enabled.
 | Pixel-interlock feature | Structure | Used for |
 |---|---|---|
 | `fragmentShaderPixelInterlock` | `VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT` | a fragment function's raster order groups on memory it reads and writes |
+
+### Sample interlock
+
+Where the device lists `VK_EXT_fragment_shader_interlock` and reports the feature below without the
+pixel interlock, device creation enables it (a device with both is given the pixel interlock alone,
+and the translator's profile takes the pixel one of a description that has both). In a render
+pipeline of one sample every fragment of a pixel covers its one sample, so the ordered sample
+interlock (`SampleInterlockOrderedEXT`) orders what the pixel interlock would, and the translator
+builds a raster order group's function inside it. In a multisampled pipeline the sample interlock
+orders only fragments that cover a common sample, and two fragments of one pixel whose coverage does
+not meet would run unordered where Metal orders them: the translator refuses the function at
+creation as on a device with neither, an `Error::Translation` naming `RasterOrderGroups` and
+`fragmentShaderPixelInterlock`, and so does link for a function compiled for one sample.
+
+| Sample-interlock feature | Structure | Used for |
+|---|---|---|
+| `fragmentShaderSampleInterlock` | `VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT` | a fragment function's raster order groups on memory it reads and writes, in a render pipeline of one sample |
+
+### Sparse residency
+
+The textures and buffers of Metal's sparse heaps and its placement sparse resources have one form:
+a Vulkan sparse resident image or buffer, bound to nothing at its make, whose tiles the consumer
+binds to sparse memory and unbinds (`Device::new_sparse_texture`, `Device::new_sparse_block`,
+`Device::new_sparse_memory`, `Device::bind_sparse`). Where the device's queue family binds sparse
+memory and the device reports `sparseBinding`, device creation enables each feature below the
+device reports; a resource whose kind the device lacks (a buffer, a 2D or 3D image, a sample count)
+is refused at its make, `Gap::SparseResource`. A tile no memory backs reads zero and drops writes
+only where the device reports `residencyNonResidentStrict`, which the consumer reads
+(`SparseSupport::non_resident_strict`). The features change no other path.
+
+| Sparse feature | Structure | Used for |
+|---|---|---|
+| `sparseBinding` | `VkPhysicalDeviceFeatures` | binding a sparse resource's memory on the queue |
+| `sparseResidencyBuffer` | `VkPhysicalDeviceFeatures` | a sparse buffer, its tiles bound one by one |
+| `sparseResidencyImage2D` | `VkPhysicalDeviceFeatures` | a sparse 2D texture, its tiles and mip tail bound one by one |
+| `sparseResidencyImage3D` | `VkPhysicalDeviceFeatures` | a sparse 3D texture |
+| `sparseResidency2Samples` | `VkPhysicalDeviceFeatures` | a sparse 2D texture of 2 samples |
+| `sparseResidency4Samples` | `VkPhysicalDeviceFeatures` | a sparse 2D texture of 4 samples |
+| `sparseResidencyAliased` | `VkPhysicalDeviceFeatures` | sparse memory bound in two places at once, as Metal's mapping copies leave it |
+| `shaderResourceResidency` | `VkPhysicalDeviceFeatures` | a function's residency queries of a sparse texture's texels |
 
 ### Barycentrics
 
@@ -7945,6 +8028,31 @@ pipeline states). So `Device::extensions` names the extension only with its feat
 | Barycentric feature | Structure | Used for |
 |---|---|---|
 | `fragmentShaderBarycentric` | `VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR` | a fragment function's `[[barycentric_coord]]`, read from the device's own weights |
+
+### 64-bit image atomics
+
+A `ulong` texture's `atomic_min` and `atomic_max` have one form: one 64-bit image atomic
+(`OpAtomicUMin`, `OpAtomicUMax`, relaxed, device scope) on the bound texture's `R64_UINT` storage
+view. Where the device lists `VK_EXT_shader_image_atomic_int64`, reports the feature below and its
+update-after-bind limits hold 65,536 more storage images beside set 1's arrays and twice set 0's
+kernel storage buffers (Vulkan's least, 500,000, does), device creation enables both, and the
+storage-texture array holds the 64-bit atomic elements past its level elements (Set 1 and index
+grants); elsewhere it enables neither, the array holds none, and the translator refuses such an
+atomic at creation, an `Error::Translation` naming `ImageAtomics`. Under the private native driver
+(`ISIM_AGX_ICD`) it enables neither. `sparseImageInt64Atomics` is never enabled.
+
+An `RG32Uint` texture of `ShaderAtomic` usage with a storage view, of one sample and not a cube,
+takes the element's view where the device's optimal tiling of `R64_UINT` holds storage images and
+storage atomics and its image format query makes the image mutable with `R32G32_UINT` and
+`R64_UINT` listed (both of the 64-bit class): its image is so made, and the view takes the storage
+usage alone. Its reads, writes, copies and other views stay `R32G32_UINT`, the low word in red and
+the high in green, which is the `ulong` texel's layout. A texture in place over a buffer's bytes, a
+surface's plane and a texture view take no such view; an atomic through a slot bound to one, or to
+any texture without it, reaches a null element, which drops the update and reads 0.
+
+| Image-int64-atomic feature | Structure | Used for |
+|---|---|---|
+| `shaderImageInt64Atomics` | `VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT` | a `ulong` texture's `atomic_min` and `atomic_max`, as 64-bit image atomics on its `R64_UINT` view |
 
 ### Limits
 

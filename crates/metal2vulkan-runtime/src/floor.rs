@@ -50,8 +50,9 @@ pub(crate) const CALIBRATED_TIMESTAMP_EXTENSIONS: [&CStr; 2] = [
 
 /// The device extensions device creation enables where the device lists them: the SIMD groups'
 /// reconvergence modes, each for the optional features of its own, quad control and the fragment
-/// shader interlock, for `shaderQuadControl` and `fragmentShaderPixelInterlock` where the device
-/// reports them, the shader stencil export, through which a fragment function's `[[stencil]]`
+/// shader interlock, for `shaderQuadControl` and `fragmentShaderPixelInterlock` (or, without it,
+/// `fragmentShaderSampleInterlock`) where the device reports them, the shader stencil export,
+/// through which a fragment function's `[[stencil]]`
 /// output is the fragment's stencil reference (`FragStencilRefEXT`), the portability subset, which
 /// Vulkan requires enabled where a device lists it, with the portability features the floor asks
 /// of such a device and those of the others the translator names that it states, the vertex attribute divisor's two extensions, for the step-rate feature
@@ -278,6 +279,18 @@ pub const TILE_IMAGE_EXTENSIONS: &[&CStr] = &[ash::ext::shader_tile_image::NAME]
 /// fetching draw after an earlier draw of the pass.
 pub const LOCAL_READ_EXTENSIONS: &[&CStr] = &[ash::khr::dynamic_rendering_local_read::NAME];
 
+/// The device extension of 64-bit image atomics (`VK_EXT_shader_image_atomic_int64`), through which
+/// a `ulong` texture's `atomic_min` and `atomic_max` are each one 64-bit image atomic on the
+/// texture's `R64_UINT` storage view. Device creation enables it, with its feature
+/// `shaderImageInt64Atomics` ([`IMAGE_INT64_ATOMICS`]), where the device lists it, reports that
+/// feature and its descriptor limits hold the storage-texture array's 64-bit atomic elements
+/// beside set 1's other arrays and twice set 0's kernel storage buffers
+/// ([`image_int64_atomics_fit`]), and not otherwise (`Capabilities::image_int64_atomics`); never
+/// under the private native driver (`crate::render::private_icd`), whose set 1 is laid out without
+/// those elements. A device without it refuses such an atomic (the translator's
+/// `Unsupported{ImageAtomics}`).
+pub const IMAGE_INT64_ATOMIC_EXTENSIONS: &[&CStr] = &[ash::ext::shader_image_atomic_int64::NAME];
+
 /// The device extension of a sampler's border colour through a view's component mapping
 /// (`VK_EXT_border_color_swizzle`), after `VK_EXT_custom_border_color`, which it requires and of
 /// which no feature is enabled: device creation enables both, with the border swizzle's two
@@ -392,6 +405,8 @@ pub(crate) fn shader_extension(name: &CStr) -> Option<VkExtension> {
         Some(VkExtension::ExtShaderTileImage)
     } else if name == ash::khr::dynamic_rendering_local_read::NAME {
         Some(VkExtension::KhrDynamicRenderingLocalRead)
+    } else if name == ash::ext::shader_image_atomic_int64::NAME {
+        Some(VkExtension::ExtShaderImageAtomicInt64)
     } else {
         None
     }
@@ -550,7 +565,8 @@ pub struct Features {
     pub quad_control: vk::PhysicalDeviceShaderQuadControlFeaturesKHR<'static>,
     /// `VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT`, of
     /// `VK_EXT_fragment_shader_interlock`: read only where the device lists it, and then only
-    /// `fragmentShaderPixelInterlock` enabled.
+    /// `fragmentShaderPixelInterlock` enabled, or `fragmentShaderSampleInterlock` where the device
+    /// reports it without the pixel interlock (`SAMPLE_INTERLOCK`).
     pub interlock: vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT<'static>,
     /// `VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR`, of
     /// `VK_KHR_fragment_shader_barycentric`: read where the device lists it, and enabled where it
@@ -613,6 +629,11 @@ pub struct Features {
     /// `VK_KHR_dynamic_rendering_local_read` ([`LOCAL_READ_EXTENSIONS`]): read where the device
     /// lists it, and `dynamicRenderingLocalRead` enabled where [`Capabilities::local_read`] holds.
     pub local_read: vk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR<'static>,
+    /// `VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT`, of `VK_EXT_shader_image_atomic_int64`
+    /// ([`IMAGE_INT64_ATOMIC_EXTENSIONS`]): read where the device lists it, and
+    /// `shaderImageInt64Atomics` enabled where [`Capabilities::image_int64_atomics`] holds; never
+    /// `sparseImageInt64Atomics`.
+    pub image_int64: vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT<'static>,
 }
 
 /// One feature: the Vulkan structure that reports it, its member as ash spells it, the member, and
@@ -699,6 +720,9 @@ macro_rules! feature {
     };
     (@structure local_read) => {
         "VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR"
+    };
+    (@structure image_int64) => {
+        "VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT"
     };
     (@translator) => {
         None
@@ -949,6 +973,13 @@ pub(crate) const STEP_RATES: &[Feature] = &[feature!(
 pub(crate) const MIN_LOD_CLAMPS: &[Feature] =
     &[feature!(core.shader_resource_min_lod => ShaderResourceMinLod)];
 
+/// The feature device creation enables where the device reports it, for a sampler state of a
+/// minimum or maximum `reductionMode` on a GPU that has one (`Device::new_sampler_state_reading`),
+/// which the translator refuses on a device without it (`Feature::SamplerReductionMode`). No answer
+/// chooses a second form.
+pub(crate) const REDUCTIONS: &[Feature] =
+    &[feature!(vulkan12.sampler_filter_minmax => SamplerFilterMinmax)];
+
 /// The feature device creation enables where the device reports it, for the triangle fill mode
 /// `Lines` (`setTriangleFillMode:`), a pipeline's `polygonMode` `LINE`, which the render encoder
 /// refuses on a device without it (`DrawKind::FillMode`). No answer chooses a second form.
@@ -972,13 +1003,43 @@ pub(crate) const QUAD_CONTROL: &[Feature] =
 /// The feature of `VK_EXT_fragment_shader_interlock` (one of [`OPTIONAL_EXTENSIONS`]), which
 /// device creation enables where the device lists the extension and reports it: a fragment
 /// function's raster order group on memory the function reads and writes runs inside the ordered
-/// pixel interlock, the one form the translator builds; on a device without it the translator
-/// refuses the group (`RasterOrderGroups`). Under the identity domains the interlock chooses no
-/// other form: a framebuffer fetch, a stencil output and a blend the function computes take the
-/// forms they take without it. No answer chooses a second form, and no other feature of the
-/// extension is enabled.
+/// pixel interlock, the form the translator builds wherever the device has it; on a device without
+/// it the translator takes [`SAMPLE_INTERLOCK`]'s form where that applies, and refuses the group
+/// (`RasterOrderGroups`) elsewhere. Under the identity domains the interlock chooses no other form:
+/// a framebuffer fetch, a stencil output and a blend the function computes take the forms they take
+/// without it. No other feature of the extension is enabled beside it.
 pub(crate) const PIXEL_INTERLOCK: &[Feature] =
     &[feature!(interlock.fragment_shader_pixel_interlock => FragmentShaderPixelInterlock)];
+
+/// The feature of `VK_EXT_fragment_shader_interlock` that device creation enables where the device
+/// lists the extension and reports it without [`PIXEL_INTERLOCK`]'s: a fragment function's raster
+/// order group on memory the function reads and writes, in a render pipeline of one sample, runs
+/// inside the ordered sample interlock, which orders there every fragment of the pixel, as the
+/// pixel interlock would; in a multisampled pipeline it orders only fragments that cover a common
+/// sample, so there the translator refuses the group (`RasterOrderGroups`, naming the pixel
+/// interlock), as on a device with neither. A device with both is given the pixel interlock alone.
+pub(crate) const SAMPLE_INTERLOCK: &[Feature] =
+    &[feature!(interlock.fragment_shader_sample_interlock => FragmentShaderSampleInterlock)];
+
+/// The sparse residency features, which device creation enables where the device's queue family
+/// binds sparse memory and the device reports `sparseBinding`, each as the device reports it: the
+/// textures and buffers of Metal's sparse heaps and placement sparse resources
+/// ([`crate::Device::new_sparse_texture`], [`crate::Device::new_sparse_block`]), whose tiles the
+/// consumer maps to sparse memory ([`crate::Device::bind_sparse`]); a device without the one a
+/// resource needs refuses it (`Gap::SparseResource`). `shaderResourceResidency` is the
+/// translator's: a function's residency queries read the device's residency codes. The features
+/// change no other path: only a resource made with Vulkan's sparse flags binds sparse, and only
+/// those calls make one. No answer chooses a second form.
+pub(crate) const SPARSE_RESOURCES: &[Feature] = &[
+    feature!(core.sparse_binding),
+    feature!(core.sparse_residency_buffer),
+    feature!(core.sparse_residency_image2_d),
+    feature!(core.sparse_residency_image3_d),
+    feature!(core.sparse_residency2_samples),
+    feature!(core.sparse_residency4_samples),
+    feature!(core.sparse_residency_aliased),
+    feature!(core.shader_resource_residency => ShaderResourceResidency),
+];
 
 /// The feature of `VK_KHR_fragment_shader_barycentric` ([`BARYCENTRIC_EXTENSIONS`]): enabled with
 /// the extension where the device lists it and reports the feature, and neither otherwise. A
@@ -1001,6 +1062,14 @@ pub(crate) const TILE_IMAGE: &[Feature] = &[feature!(
 /// reads ([`Capabilities::local_read`]).
 pub(crate) const LOCAL_READS: &[Feature] =
     &[feature!(local_read.dynamic_rendering_local_read => DynamicRenderingLocalRead)];
+
+/// The feature of 64-bit image atomics ([`IMAGE_INT64_ATOMIC_EXTENSIONS`]): enabled with the
+/// extension where [`Capabilities::image_int64_atomics`] holds, and neither otherwise. A `ulong`
+/// texture's `atomic_min` or `atomic_max` is then one 64-bit image atomic on the bound texture's
+/// 64-bit atomic element, the one form the translator builds; on a device without it the
+/// translator refuses the function (`ImageAtomics`). No answer chooses a second form.
+pub(crate) const IMAGE_INT64_ATOMICS: &[Feature] =
+    &[feature!(image_int64.shader_image_int64_atomics => ShaderImageInt64Atomics)];
 
 /// The features of `VK_EXT_border_color_swizzle` ([`BORDER_SWIZZLE_EXTENSIONS`]): enabled together
 /// where the device lists the extensions and reports `borderColorSwizzleFromImage` (Vulkan requires
@@ -1086,10 +1155,13 @@ pub(crate) const ENABLED: &[&[Feature]] = &[
     ATTACHMENT_READS,
     STEP_RATES,
     MIN_LOD_CLAMPS,
+    REDUCTIONS,
     FILL_MODES,
     ALPHA_TO_ONE,
     QUAD_CONTROL,
     PIXEL_INTERLOCK,
+    SAMPLE_INTERLOCK,
+    SPARSE_RESOURCES,
     BARYCENTRICS,
     BORDER_SWIZZLE,
     LINEAR_ATTACHMENTS,
@@ -1100,6 +1172,7 @@ pub(crate) const ENABLED: &[&[Feature]] = &[
     MESH_STAGES,
     TILE_IMAGE,
     LOCAL_READS,
+    IMAGE_INT64_ATOMICS,
 ];
 
 /// Each feature of a table device creation enables ([`ENABLED`]) that the translator names, with
@@ -1120,6 +1193,7 @@ pub(crate) fn creation_extensions() -> impl Iterator<Item = &'static CStr> {
         .chain(MESH_EXTENSIONS)
         .chain(TILE_IMAGE_EXTENSIONS)
         .chain(LOCAL_READ_EXTENSIONS)
+        .chain(IMAGE_INT64_ATOMIC_EXTENSIONS)
         .copied()
 }
 
@@ -1374,14 +1448,25 @@ pub struct Capabilities {
     /// Vulkan 1.3, whose extension reads every attachment. Where it does not, a multisampled pass
     /// reads its colours through the feedback loop.
     pub local_read_multisampled: bool,
+    /// The device lists [`IMAGE_INT64_ATOMIC_EXTENSIONS`] and reports `shaderImageInt64Atomics`,
+    /// its descriptor limits hold the storage-texture array's 64-bit atomic elements
+    /// ([`image_int64_atomics_fit`]), and its driver is not the private native one: set 1's
+    /// storage-texture array holds, past its level elements, element
+    /// `metal2vulkan::pipeline::INT64_ATOMIC_ELEMENTS + i`, the `R64_UINT` storage view of the
+    /// `RG32Uint` texture of shader-atomic usage at index `i` (a null descriptor elsewhere), and a
+    /// `ulong` texture's `atomic_min` and `atomic_max` are 64-bit image atomics on it. Where it
+    /// does not hold, the array holds no such element and those atomics are refused.
+    pub image_int64_atomics: bool,
     /// The features device creation enables: every one the floor requires, each of the optional,
     /// step-rate, min-LOD, fill-mode, alpha-to-one, quad-control, pixel-interlock, linear-attachment
-    /// and fault-report ones the device reports, the attachment-read ones where
+    /// and fault-report ones the device reports, the sample-interlock one where the device reports
+    /// it without the pixel interlock, the attachment-read ones where
     /// [`feedback_loop`](Self::feedback_loop) holds, the border-swizzle ones where the device reports
     /// both, the barycentric one where the device lists its extension and reports it, the
     /// mesh stages' three where the device lists `VK_EXT_mesh_shader` and reports all three,
     /// the tile image's colour read where [`tile_image_color_read`](Self::tile_image_color_read)
-    /// holds, and `dynamicRenderingLocalRead` where [`local_read`](Self::local_read) holds.
+    /// holds, `dynamicRenderingLocalRead` where [`local_read`](Self::local_read) holds, and
+    /// `shaderImageInt64Atomics` where [`image_int64_atomics`](Self::image_int64_atomics) holds.
     pub features: Features,
     /// The device extensions device creation enables: [`DEVICE_EXTENSIONS`], then each of
     /// [`OPTIONAL_EXTENSIONS`] the device lists, then [`ATTACHMENT_READ_EXTENSIONS`] where
@@ -1393,7 +1478,9 @@ pub struct Capabilities {
     /// lists it and reports its three features (`taskShader`, `meshShader` and
     /// `multiDrawIndirect`), then [`TILE_IMAGE_EXTENSIONS`] where
     /// [`tile_image_color_read`](Self::tile_image_color_read) holds, then
-    /// [`LOCAL_READ_EXTENSIONS`] where [`local_read`](Self::local_read) holds.
+    /// [`LOCAL_READ_EXTENSIONS`] where [`local_read`](Self::local_read) holds, then
+    /// [`IMAGE_INT64_ATOMIC_EXTENSIONS`] where
+    /// [`image_int64_atomics`](Self::image_int64_atomics) holds.
     pub extensions: Vec<&'static CStr>,
     /// The first queue family with graphics and compute, whose timestamps the floor checked.
     pub queue_family: u32,
@@ -1432,6 +1519,7 @@ impl std::fmt::Debug for Capabilities {
             .field("tile_image_color_read", &self.tile_image_color_read)
             .field("local_read", &self.local_read)
             .field("local_read_multisampled", &self.local_read_multisampled)
+            .field("image_int64_atomics", &self.image_int64_atomics)
             .field("extensions", &self.extensions)
             .field("queue_family", &self.queue_family)
             .field("indirect_commands", &self.indirect_commands)
@@ -1627,6 +1715,10 @@ unsafe fn query(
         let extended_dynamic_state_listed = listed(ash::ext::extended_dynamic_state::NAME);
         let mesh_listed = listed(ash::ext::mesh_shader::NAME);
         let local_read_listed = listed(ash::khr::dynamic_rendering_local_read::NAME);
+        // Not under the private native driver, whose set 1 holds no 64-bit atomic elements: its
+        // feature stays false there.
+        let image_int64_listed = listed(ash::ext::shader_image_atomic_int64::NAME)
+            && crate::render::private_icd().is_none();
 
         let Features {
             core,
@@ -1654,6 +1746,7 @@ unsafe fn query(
             mesh,
             tile_image,
             local_read,
+            image_int64,
         } = &mut queried.features;
         let mut promoted = Promoted::default();
         let mut features = vk::PhysicalDeviceFeatures2::default()
@@ -1765,6 +1858,9 @@ unsafe fn query(
         if local_read_listed {
             features = features.push_next(&mut *local_read);
         }
+        if image_int64_listed {
+            features = features.push_next(&mut *image_int64);
+        }
         instance.get_physical_device_features2(physical, &mut features);
         *core = features.features;
         if below {
@@ -1794,6 +1890,7 @@ unsafe fn query(
         mesh.p_next = std::ptr::null_mut();
         tile_image.p_next = std::ptr::null_mut();
         local_read.p_next = std::ptr::null_mut();
+        image_int64.p_next = std::ptr::null_mut();
 
         queried.families = instance.get_physical_device_queue_family_properties(physical);
         queried.memory = instance.get_physical_device_memory_properties(physical);
@@ -1885,15 +1982,31 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
     let Some((queue_family, _)) = family.filter(|_| missing.is_empty()) else {
         return Err(BelowFloor { missing });
     };
+    // Sparse residency where the queue binds sparse memory and the device reports the binding.
+    let sparse = family
+        .is_some_and(|(_, family)| (family.queue_flags).contains(vk::QueueFlags::SPARSE_BINDING))
+        && reported.core.sparse_binding == vk::TRUE;
+    if sparse {
+        for feature in SPARSE_RESOURCES {
+            *(feature.field)(&mut features) = *(feature.field)(&mut reported);
+        }
+    }
     for feature in (OPTIONAL.iter().chain(PORTABILITY_STATED))
         .chain(STEP_RATES)
         .chain(MIN_LOD_CLAMPS)
+        .chain(REDUCTIONS)
         .chain(FILL_MODES)
         .chain(ALPHA_TO_ONE)
         .chain(QUAD_CONTROL)
         .chain(PIXEL_INTERLOCK)
     {
         *(feature.field)(&mut features) = *(feature.field)(&mut reported);
+    }
+    // The sample interlock only where the device has no pixel interlock (`SAMPLE_INTERLOCK`).
+    if (PIXEL_INTERLOCK.iter()).all(|feature| *(feature.field)(&mut features) != vk::TRUE) {
+        for feature in SAMPLE_INTERLOCK {
+            *(feature.field)(&mut features) = *(feature.field)(&mut reported);
+        }
     }
     let listed =
         |extension: &CStr| (device.extensions.iter()).any(|name| name.as_c_str() == extension);
@@ -1953,8 +2066,25 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
             *(feature.field)(&mut features) = *(feature.field)(&mut reported);
         }
     }
+    // Set 1's storage-texture array holds the 64-bit atomic elements where the device takes the
+    // atomics and its limits hold them with twice the kernel storage buffers, so they cost no
+    // other form its room.
+    let image_int64_atomics = IMAGE_INT64_ATOMIC_EXTENSIONS
+        .iter()
+        .all(|&name| listed(name))
+        && (IMAGE_INT64_ATOMICS.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE)
+        && image_int64_atomics_fit(device);
+    if image_int64_atomics {
+        for feature in IMAGE_INT64_ATOMICS {
+            *(feature.field)(&mut features) = vk::TRUE;
+        }
+    }
+    let atomic_elements = match image_int64_atomics {
+        true => TEXTURES,
+        false => 0,
+    };
     if listed(ash::ext::pipeline_robustness::NAME)
-        && kernel_buffers_fit(device, KERNEL_BUFFER_BINDINGS)
+        && kernel_buffers_fit(device, atomic_elements, KERNEL_BUFFER_BINDINGS)
     {
         for feature in PIPELINE_ROBUSTNESS {
             *(feature.field)(&mut features) = *(feature.field)(&mut reported);
@@ -1992,6 +2122,7 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
         tile_image_color_read,
         local_read,
         local_read_multisampled: local_read && device.local_read_multisampled,
+        image_int64_atomics,
         features,
         extensions: DEVICE_EXTENSIONS
             .iter()
@@ -2015,6 +2146,11 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
                     .filter(|_| tile_image_color_read),
             )
             .chain(LOCAL_READ_EXTENSIONS.iter().filter(|_| local_read))
+            .chain(
+                IMAGE_INT64_ATOMIC_EXTENSIONS
+                    .iter()
+                    .filter(|_| image_int64_atomics),
+            )
             .copied()
             .chain(
                 CALIBRATED_TIMESTAMP_EXTENSIONS
@@ -2030,7 +2166,7 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
         queue_family,
         memory: device.memory,
         indirect_commands,
-        constant_views: kernel_buffers_fit(device, 2 * KERNEL_BUFFER_BINDINGS),
+        constant_views: kernel_buffers_fit(device, atomic_elements, 2 * KERNEL_BUFFER_BINDINGS),
     })
 }
 
@@ -2220,9 +2356,29 @@ pub(crate) fn flag_names(flags: vk::MemoryPropertyFlags) -> String {
 /// (`DeviceProfile::binds_kernel_buffers`, `DeviceProfile::binds_constant_buffers`) cannot count,
 /// as set 1 is the runtime's: [`PIPELINE_ROBUSTNESS`] is enabled only where it holds for
 /// [`KERNEL_BUFFER_BINDINGS`], and [`Capabilities::constant_views`] answers it for twice that.
-fn kernel_buffers_fit(device: &Queried, bindings: u32) -> bool {
-    let storage = 2 * TEXTURES + LEVEL_ELEMENTS;
+/// The storage-texture array holds `atomic_elements` past its level elements: its 64-bit atomic
+/// elements where [`Capabilities::image_int64_atomics`] holds, else none.
+fn kernel_buffers_fit(device: &Queried, atomic_elements: u32, bindings: u32) -> bool {
+    let storage = 2 * TEXTURES + LEVEL_ELEMENTS + atomic_elements;
     device.vulkan12.max_per_stage_update_after_bind_resources >= SAMPLED_IMAGES + storage + bindings
+}
+
+/// Whether the device's descriptor limits hold set 1 with the storage-texture array's 64-bit
+/// atomic elements past its level elements, [`TEXTURES`] of them
+/// ([`Capabilities::image_int64_atomics`]): the storage-image limits, the per-stage resources with
+/// a fragment stage's colour attachments and with twice set 0's kernel storage buffers, and every
+/// pool's descriptors. The floor's own limits ([`limits`]) leave them out. Vulkan's least
+/// update-after-bind limits, 500,000 of each, hold them.
+fn image_int64_atomics_fit(device: &Queried) -> bool {
+    let descriptors = &device.vulkan12;
+    let storage = 2 * TEXTURES + LEVEL_ELEMENTS + TEXTURES;
+    descriptors.max_per_stage_descriptor_update_after_bind_storage_images >= storage
+        && descriptors.max_descriptor_set_update_after_bind_storage_images >= storage
+        && descriptors.max_per_stage_update_after_bind_resources
+            >= SAMPLED_IMAGES + storage + device.limits.max_color_attachments
+        && descriptors.max_update_after_bind_descriptors_in_all_pools
+            >= SAMPLED_IMAGES + storage + SAMPLER_DESCRIPTORS
+        && kernel_buffers_fit(device, TEXTURES, 2 * KERNEL_BUFFER_BINDINGS)
 }
 
 /// Each limit the floor sets: its Vulkan name, the device's value, and the least value the runtime

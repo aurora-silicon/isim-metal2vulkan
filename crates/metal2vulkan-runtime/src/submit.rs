@@ -92,6 +92,7 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::Duration;
 
 /// The command buffers one submission ends at most. A larger group is fewer submissions, until
 /// the group grows past what a completion can release: on the UHD 630, sixteen ran a burst of 160
@@ -1628,6 +1629,13 @@ impl Work {
         })
     }
 
+    /// For the device tests: whether a held head's limit has passed, which the submit thread is
+    /// then not asleep for.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fn past_a_limit(&self) -> bool {
+        (self.lock().gives_up()).is_some_and(|at| at < times::host_time())
+    }
+
     /// For the device tests: the queues whose head's next segment the submit thread holds for an
     /// event's value ([`WorkState::mark_holds`]).
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -2152,6 +2160,35 @@ impl WorkState {
             let marked = (fifo.held_since).is_some_and(|(seq, next, _)| (seq, next) == at);
             if !marked && !ready(&pending.gpu.segments[pending.next]) {
                 fifo.held_since = Some((at.0, at.1, now));
+            }
+        }
+    }
+
+    /// The host time at which the first held head with a limit ([`Segment::limit`]) gives up.
+    fn gives_up(&self) -> Option<u64> {
+        self.fifos.iter().filter_map(Fifo::gives_up).min()
+    }
+
+    /// Ends each head held to its limit at `now`: the next pass retires it. One whose wait is met
+    /// by then goes on, and its limit is done with: it may still wait for room, and a limit left
+    /// in the past would keep the submit thread from sleeping until there is some.
+    fn expire(&mut self, now: u64) {
+        for fifo in &mut self.fifos {
+            if fifo.gives_up().is_none_or(|at| now < at) {
+                continue;
+            }
+            if let Some(entry) = fifo.entries.front_mut() {
+                let met = entry.pending.as_mut().is_some_and(|pending| {
+                    let segment = &mut pending.gpu.segments[pending.next];
+                    let met = ready(segment);
+                    if met {
+                        segment.limit = None;
+                    }
+                    met
+                });
+                if !met {
+                    entry.error = Some(CommandBufferError::WaitTimeout);
+                }
             }
         }
     }
@@ -2755,6 +2792,15 @@ impl Fifo {
         (self.entries.front()).and_then(|entry| entry.pending.as_ref())
     }
 
+    /// The host time at which its head, held for an event's value, gives up, where it has a limit.
+    fn gives_up(&self) -> Option<u64> {
+        let head = self.entries.front().filter(|entry| entry.error.is_none())?;
+        let pending = head.pending.as_ref()?;
+        let limit = pending.gpu.segments[pending.next].limit?;
+        let (seq, next, since) = self.held_since?;
+        ((seq, next) == (pending.seq, pending.next)).then(|| since.saturating_add(limit))
+    }
+
     /// Whether it holds a group that goes now: at teardown (`stop`), where a host wait is to come
     /// for one of its command buffers or one behind it, or with room ([`room`]). A round of the
     /// completion thread sends none: it holds what it saw complete when it began, so held work
@@ -2970,10 +3016,19 @@ pub(crate) fn run(core: Arc<Core>) {
             return;
         }
         while !state.dirty {
-            state = work
-                .changed
-                .wait(state)
-                .unwrap_or_else(PoisonError::into_inner);
+            let Some(at) = state.gives_up() else {
+                state = (work.changed.wait(state)).unwrap_or_else(PoisonError::into_inner);
+                continue;
+            };
+            let now = times::host_time();
+            if now >= at {
+                state.expire(now);
+                break;
+            }
+            let left = Duration::from_nanos(at - now);
+            state = (work.changed.wait_timeout(state, left))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
         }
         state.dirty = false;
         // For the device tests: a pause holds the thread here, between passes (`Work::pause`).

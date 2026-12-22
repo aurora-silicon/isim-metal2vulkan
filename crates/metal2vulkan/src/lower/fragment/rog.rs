@@ -47,8 +47,17 @@
 //!
 //! **Mode** ([`mode`]). `PixelInterlockOrderedEXT` where the profile has
 //! `fragmentShaderPixelInterlock`: it orders every invocation covering the pixel, which covers
-//! Metal's pixel- and sample-rate ordering. Otherwise the function is refused
-//! `Unsupported{RasterOrderGroups, AnyOf[[FragmentShaderPixelInterlock]]}`.
+//! Metal's pixel- and sample-rate ordering. Without it, `SampleInterlockOrderedEXT` where the
+//! profile has `fragmentShaderSampleInterlock` and the function compiles for a pipeline of one
+//! sample (`LoweringInputs::multisampled` clear): there every invocation that covers the pixel
+//! covers its one sample, so the sample interlock orders the invocations the pixel interlock
+//! would. In a multisampled pipeline the sample interlock orders only invocations that cover a
+//! common sample, and two fragments of one pixel whose coverage does not meet would run unordered
+//! where Metal orders them. So otherwise, for a multisampled pipeline and on a device with
+//! neither interlock, the function is refused
+//! `Unsupported{RasterOrderGroups, AnyOf[[FragmentShaderPixelInterlock]]}`
+//! ([`pixel_interlock_refused`]), and link refuses so a function compiled for one sample under the
+//! sample interlock in a pipeline of more (`pipeline::link`).
 
 use std::collections::BTreeSet;
 
@@ -141,14 +150,26 @@ pub(super) fn mode(cx: &SelectCx<'_>) -> Result<ExecMode, Error> {
         // Metal orders raster order groups between fragments only.
         return Err(Unsupported::not_implemented(Feature::RasterOrderGroups).into());
     }
-    if cx.profile.fields().fragment.pixel_interlock {
+    let fragment = cx.profile.fields().fragment;
+    if fragment.pixel_interlock {
         return Ok(ExecMode::PixelInterlockOrdered);
     }
-    Err(Unsupported::needs_any_of(
+    if fragment.sample_interlock && !cx.inputs.multisampled {
+        // One sample per pixel: the pixel's invocations are its sample's.
+        return Ok(ExecMode::SampleInterlockOrdered);
+    }
+    Err(pixel_interlock_refused())
+}
+
+/// The refusal of a raster order group that only the pixel interlock orders as Metal does: on a
+/// device without either interlock, and with the sample interlock alone in a multisampled pipeline
+/// ([module docs](self)).
+pub(crate) fn pixel_interlock_refused() -> Error {
+    Unsupported::needs_any_of(
         Feature::RasterOrderGroups,
         vec![vec![Capability::Feature(
             VkFeature::FragmentShaderPixelInterlock,
         )]],
     )
-    .into())
+    .into()
 }

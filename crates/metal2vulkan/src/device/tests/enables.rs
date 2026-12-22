@@ -63,8 +63,8 @@ fn recommendations_are_closed_fixed_points_on_every_committed_profile() {
         }
         // Every listed feature with a member is recommended (the committed profiles list only
         // exposed features whose extensions' requirements are listed), except the features of the
-        // extensions the core reads nothing of: `VK_EXT_depth_bias_control`, `VK_KHR_shader_fma`,
-        // `VK_EXT_shader_float8` and `VK_EXT_shader_image_atomic_int64`.
+        // extensions the core reads nothing of: `VK_EXT_depth_bias_control`, `VK_KHR_shader_fma`
+        // and `VK_EXT_shader_float8`.
         let unread = [
             VkFeature::DepthBiasControl,
             VkFeature::FloatRepresentation,
@@ -72,7 +72,6 @@ fn recommendations_are_closed_fixed_points_on_every_committed_profile() {
             VkFeature::ShaderFmaFloat16,
             VkFeature::ShaderFmaFloat32,
             VkFeature::ShaderFloat8,
-            VkFeature::ShaderImageInt64Atomics,
             VkFeature::RasterizationOrderColorAttachmentAccess,
             VkFeature::RasterizationOrderDepthAttachmentAccess,
             VkFeature::RasterizationOrderStencilAttachmentAccess,
@@ -81,7 +80,6 @@ fn recommendations_are_closed_fixed_points_on_every_committed_profile() {
             VkExtension::ExtDepthBiasControl,
             VkExtension::KhrShaderFma,
             VkExtension::ExtShaderFloat8,
-            VkExtension::ExtShaderImageAtomicInt64,
             VkExtension::ExtRasterizationOrderAttachmentAccess,
         ] {
             assert!(!rec.extensions.contains(&e), "{stem}: {e:?}");

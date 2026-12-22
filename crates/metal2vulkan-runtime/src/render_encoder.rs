@@ -113,7 +113,7 @@ use crate::counters::{Gauge, Metric};
 use crate::depth_stencil::{BitDraws, DepthStencilState, Face, Tests, EVERY_FRAGMENT};
 use crate::device::Core;
 use crate::encoder::{
-    check_alignment, check_usage, merge, Declared, Resource, ResourceUsage, BUFFER_SLOTS,
+    check_alignment, check_usage, merge, Declared, Resource, ResourceUsage, Stages, BUFFER_SLOTS,
     SAMPLER_SLOTS, TEXTURE_SLOTS,
 };
 use crate::error::{
@@ -134,7 +134,8 @@ use crate::pass::{
 use crate::pipeline::{address_word, FieldValue, PUSH_STAGES};
 use crate::record::{memory_barrier, Reach};
 use crate::render::{
-    BindingStride, DrawBinding, DrawPlace, Draws, OffsetLayout, OffsetUse, Raster,
+    BindingStride, DrawBinding, DrawPlace, Draws, NativePatchCall, NativeTile, OffsetLayout, TileArguments,
+    OffsetUse, Raster,
     RenderPipelineState, FRAGMENT, MESH, OBJECT, TABLES, VERTEX,
 };
 use crate::ring::{Placed, CHUNK};
@@ -143,7 +144,7 @@ use crate::shadow::{self, Area, Copied, Held, Planned};
 use crate::texture::{StorageGap, Texture, TextureInner, TextureObject};
 use crate::visibility::Results;
 use ash::vk;
-use metal2vulkan::bind::alpha_test_code;
+use metal2vulkan::bind::{alpha_test_code, METAL_MESH_GRID_AXIS, METAL_MESH_GRID_TOTAL};
 use metal2vulkan::metal::format::{integer_channels_word, FormatEmulation, BICUBIC_TEXELS_UNBOUND};
 use metal2vulkan::metal::state::{self, input_assembly, DepthStencilDescriptor};
 use metal2vulkan::metal::{
@@ -501,13 +502,9 @@ impl Facts {
         (srgb, max_stride): ([u128; 2], u32),
     ) -> Result<(), Error> {
         self.vertex.clear();
-        for &DrawBinding {
-            binding,
-            index,
-            stride,
-        } in &draws.bindings
-        {
-            let (buffer, offset) = match tables[VERTEX].buffers.get(index as usize) {
+        for &input in &draws.bindings {
+            let DrawBinding { binding, index, stride } = input;
+            let (buffer, offset) = match tables[input.table()].buffers.get(index as usize) {
                 Some(Bound::Buffer { buffer, offset, .. }) => vertex_range(index, buffer, *offset)?,
                 Some(Bound::Bytes(placed, ..)) => (placed.buffer, placed.offset),
                 Some(Bound::Empty) | None => {
@@ -515,6 +512,9 @@ impl Facts {
                 }
             };
             let stride = match stride {
+                BindingStride::FragmentConstants
+                | BindingStride::MeshConstants
+                | BindingStride::ObjectConstants => 0,
                 BindingStride::Static(stride) => u64::from(stride),
                 BindingStride::PerBind { alignment, end } => {
                     let bound = tables[VERTEX].stride(index);
@@ -527,6 +527,9 @@ impl Facts {
                         }));
                     }
                     bound
+                }
+                BindingStride::NativePerBind => {
+                    crate::render::native_bind_stride(tables[VERTEX].stride(index))?
                 }
             };
             self.vertex.push((binding, buffer, offset, stride));
@@ -561,8 +564,9 @@ impl Facts {
             }
         }
         for &(table, slot, access) in &draws.textures {
-            // A twin's storage view the content encodes the writes of.
-            if srgb[table] >> slot & 1 == 1 {
+            // A twin's storage view the content encodes the writes of (vertex and fragment tables
+            // only: an object or mesh table's write has no twin).
+            if srgb.get(table).is_some_and(|mask| mask >> slot & 1 == 1) {
                 continue;
             }
             let read = draws.storage_reads.contains(&(table, slot));
@@ -618,7 +622,7 @@ impl Facts {
         self.managed = (draws.buffers.iter())
             .any(|&(table, slot, _)| tables[table].buffer(slot).is_some_and(copied))
             || (draws.bindings.iter())
-                .any(|&DrawBinding { index, .. }| tables[VERTEX].buffer(index).is_some_and(copied))
+                .any(|&input| tables[input.table()].buffer(input.index).is_some_and(copied))
             || (draws.textures.iter()).any(|&(table, slot, access)| {
                 access.writes()
                     && (tables[table].texture(slot)).is_some_and(|t| t.managed_over().is_some())
@@ -1022,7 +1026,8 @@ struct Depths {
 /// indirect command buffer's indexed triangle draws, `useResource:`, `useHeap:`, and every
 /// visibility result mode, an `Accumulate` pass's written as a `Reset` pass's are
 /// ([`VisibilityResultType::Accumulate`](crate::VisibilityResultType::Accumulate)). Not built,
-/// and so not methods: the store action options setters, tile functions, and
+/// and so not methods: the store action options setters, tile functions but native AGX
+/// ones ([`dispatch_threads_per_tile`](Self::dispatch_threads_per_tile)), and
 /// `setTessellationFactorScale:` (read by a pipeline that enables the scale, which is
 /// refused). A draw of what the runtime does not build is [`Gap::Draw`], naming its
 /// [`DrawKind`].
@@ -1043,6 +1048,16 @@ pub struct RenderCommandEncoder {
     /// The vertex function's argument tables, then the fragment function's, then a mesh state's
     /// object function's and mesh function's ([`crate::render::OBJECT`], [`crate::render::MESH`]).
     tables: [Tables; TABLES],
+    /// A tile function's argument tables (`setTile*`), made at the first; a tile dispatch puts
+    /// them in the fragment function's place ([`with_tile`](Self::with_tile)).
+    tile: Option<Box<Tables>>,
+    /// The thread grid of the tile dispatch being drawn
+    /// ([`dispatch_threads_per_tile`](Self::dispatch_threads_per_tile)); `None` for any other draw.
+    tile_threads: Option<[u32; 2]>,
+    /// The threadgroup memory arguments set for tile functions
+    /// ([`set_tile_threadgroup_memory_length`](Self::set_tile_threadgroup_memory_length)), made at
+    /// the first.
+    tile_arguments: Option<Box<TileArguments>>,
     /// Whether any table's texture slot holds a texture of `Memoryless` storage
     /// ([`Tables`]'s `memoryless`): a draw tests it alone where none does.
     memoryless: bool,
@@ -1068,6 +1083,12 @@ pub struct RenderCommandEncoder {
     folded: bool,
     /// The tessellation factor buffer and its offset, borrowed likewise.
     factors: Option<(Lent<Buffer>, u64)>,
+    /// `setTessellationFactorBuffer:`'s instance stride and `setTessellationFactorScale:`'s
+    /// scale (1 until set), which a native AGX patch draw reads (`isim_cmd_draw_patches`).
+    factor_stride: u32,
+    factor_scale: f32,
+    /// The control points the last direct patch draw named, which a native AGX patch draw passes on.
+    patch_control_points: u32,
     /// The addresses of the patch index buffer and the control-point index buffer the push bytes
     /// hold, each 0 where the last draw had none.
     patch_indices: [u64; 2],
@@ -1127,7 +1148,9 @@ pub struct RenderCommandEncoder {
     visibility: Option<Lent<Buffer>>,
     /// The visibility results' segments and their queries.
     results: Results,
-    /// A draw since the rendering began wrote memory: a memory barrier ends the rendering.
+    /// A draw since the rendering began wrote memory, or may have: a memory barrier ends the
+    /// rendering. A native AGX program (`render::agx`) may: what its functions write is not known
+    /// (its `Draws::writes_memory` is false), so a barrier after its draws ends the rendering too.
     wrote: bool,
     /// A draw since the encoder last ordered its draws rendered.
     drew: bool,
@@ -1173,7 +1196,14 @@ pub struct RenderCommandEncoder {
     push_filled: bool,
     /// Buffer slots whose object stayed bound but whose offset changed, by stage.
     dirty_offsets: [u32; TABLES],
+    /// The native lane's state and pending words (`crate::lane`), boxed: the encoder moves at
+    /// every open and close (`tests::command`).
+    lane: Box<crate::lane::Lane>,
 }
+
+mod lane;
+#[cfg(unix)]
+pub(crate) mod tile;
 
 impl CommandBuffer {
     /// `renderCommandEncoderWithDescriptor:`: begins `descriptor`'s pass, its first barrier, and
@@ -1214,6 +1244,9 @@ impl CommandBuffer {
                     building: Some(building),
                     command,
                     tables: std::array::from_fn(|_| Tables::new()),
+                    tile: None,
+                    tile_threads: None,
+                    tile_arguments: None,
                     memoryless: false,
                     pipeline: None,
                     base: None,
@@ -1222,6 +1255,9 @@ impl CommandBuffer {
                     chroma: Chroma::default(),
                     folded: false,
                     factors: None,
+                    factor_stride: 0,
+                    factor_scale: 1.0,
+                    patch_control_points: 0,
                     patch_indices: [0; 2],
                     renders_into: false,
                     depths: Depths::default(),
@@ -1273,6 +1309,7 @@ impl CommandBuffer {
                     blocks: Default::default(),
                     push_filled: false,
                     dirty_offsets: [0; TABLES],
+                    lane: Box::default(),
                     pass,
                 })
             }
@@ -1281,6 +1318,184 @@ impl CommandBuffer {
                 Err(error)
             }
         }
+    }
+}
+
+/// An entry point of the private ICD, which the device holds loaded; `None` without one.
+#[cfg(unix)]
+fn private_symbol(name: &std::ffi::CStr) -> Option<*mut libc::c_void> {
+    let icd = crate::render::private_icd()?;
+    // SAFETY: NOLOAD selects the ICD already held by this device, which outlives the handle.
+    let p = unsafe {
+        let handle = libc::dlopen(icd.as_ptr(), libc::RTLD_NOW | libc::RTLD_NOLOAD);
+        if handle.is_null() {
+            return None;
+        }
+        let p = libc::dlsym(handle, name.as_ptr());
+        libc::dlclose(handle);
+        p
+    };
+    (!p.is_null()).then_some(p)
+}
+
+#[cfg(unix)]
+impl CommandBuffer {
+    /// Private native render pass with an explicit imageblock of `size` bytes a pixel
+    /// (`pass::block_slots`). The extra attachments are cleared, transient and never made visible
+    /// to the app. The caller supplies the requested square tile side in pixels and a granted
+    /// texture index for each, held until command buffer completion.
+    #[doc(hidden)]
+    pub fn native_imageblock_encoder(
+        &self,
+        device: &crate::Device,
+        descriptor: &RenderPassDescriptor,
+        side: u32,
+        size: u32,
+        indices: &[u32],
+    ) -> Result<RenderCommandEncoder, Error> {
+        use crate::render::{native_agx, not_native};
+        use metal2vulkan::metal::{PixelFormat, TextureType, TextureUsage};
+        let slots = crate::pass::block_slots(size);
+        // The private attachments follow the last colour, as in the pipelines that name them.
+        let first = (descriptor.color_attachments.iter())
+            .rposition(|a| a.texture.is_some())
+            .map_or(0, |last| last + 1);
+        let targets = || {
+            let (depth, stencil) = (&descriptor.depth_attachment, &descriptor.stencil_attachment);
+            (descriptor.color_attachments.iter())
+                .map(|a| (&a.texture, a.level))
+                .chain([(&depth.texture, depth.level), (&stencil.texture, stencil.level)])
+                .filter_map(|(texture, level)| Some((texture.as_ref()?.descriptor(), level)))
+        };
+        if slots.is_empty() || slots.len() != indices.len() || !native_agx() || !device.core().feedback_loop || !matches!(side, 16 | 32)
+            || first == 0 || first + slots.len() > descriptor.color_attachments.len()
+            || targets().any(|(t, _)| t.sample_count != 1)
+            || descriptor.render_target_array_length > 1
+        {
+            return Err(not_native(format!(
+                "an explicit imageblock of {size} bytes in {side} pixel tiles after {first} colours of \
+                 a pass with {} layers",
+                descriptor.render_target_array_length
+            )));
+        }
+        // The pass's area is its smallest attachment's level.
+        let extent = |of: fn(&crate::TextureDescriptor) -> u32| {
+            targets().map(|(t, level)| (of(t) >> level).max(1)).min().unwrap_or(1)
+        };
+        let (width, height) = (extent(|t| t.width), extent(|t| t.height));
+        let mut pass = descriptor.clone();
+        for (i, (&(_, bytes), &index)) in slots.iter().zip(indices).enumerate() {
+            let format = match bytes {
+                4 => PixelFormat::R32Uint,
+                8 => PixelFormat::RG32Uint,
+                _ => PixelFormat::RGBA32Uint,
+            };
+            let mut desc = crate::TextureDescriptor::new(
+                TextureType::Type2D, format, width, height,
+            );
+            desc.usage = TextureUsage::RENDER_TARGET;
+            desc.storage_mode = crate::StorageMode::Memoryless;
+            let scratch = &mut pass.color_attachments[first + i];
+            *scratch = Default::default();
+            scratch.texture = Some(device.new_texture(&desc, Some(index))?);
+            scratch.load_action = crate::LoadAction::Clear;
+            scratch.store_action = crate::StoreAction::DontCare;
+            scratch.clear_color = crate::ClearColor::new(0.0, 0.0, 0.0, 0.0);
+        }
+        // The first actual rendering begins lazily, after pipeline binding.
+        let mut encoder;
+        if size == 4 {
+            let p = private_symbol(c"isim_cmd_begin_imageblock_word")
+                .ok_or_else(|| not_native("the driver has no isim_cmd_begin_imageblock_word"))?;
+            encoder = self.render_command_encoder(&pass)?;
+            // SAFETY: the symbol has the BeginWord ABI and is used only by this pass.
+            let begin = unsafe { std::mem::transmute::<*mut libc::c_void, crate::pass::BeginWord>(p) };
+            encoder.pass.native.get_or_insert_default().imageblock = Some((side, begin));
+        } else {
+            let accepted = crate::agx_compiler::accepted()
+                .is_some_and(|forms| forms.split(|&b| b == b' ').any(|form| form == b"IB"));
+            let p = private_symbol(c"isim_cmd_begin_tile_pass").filter(|_| accepted);
+            let p = p.ok_or_else(|| {
+                not_native("the driver takes no explicit imageblock past 4 bytes (IB)")
+            })?;
+            encoder = self.render_command_encoder(&pass)?;
+            // SAFETY: the symbol has the BeginTile ABI and is used only by this pass.
+            let begin = unsafe { std::mem::transmute::<*mut libc::c_void, crate::pass::BeginTile>(p) };
+            let tile = crate::pass::IsimTilePass {
+                version: crate::pass::ISIM_TILE_PASS_BLOCK_VERSION, side, imageblock: size, threadgroup: 0,
+            };
+            encoder.pass.native.get_or_insert_default().tile = Some((tile, begin));
+        }
+        let native = encoder.pass.native.get_or_insert_default();
+        native.block = size;
+        native.size = Some((side, 0));
+        Ok(encoder)
+    }
+
+    /// Private native render pass of square tiles of `side` pixels that reserves `threadgroup`
+    /// bytes (`threadgroupMemoryLength`) in each for its tile functions' `[[threadgroup(n)]]`
+    /// arguments. `block`: the pass also has the explicit imageblock of
+    /// [`native_imageblock_encoder`](Self::native_imageblock_encoder), its bytes a pixel (0 for
+    /// none) and the texture indices for its private attachments.
+    ///
+    /// The driver refuses a pass it cannot give the memory: the command buffer then fails.
+    #[doc(hidden)]
+    pub fn native_tile_pass_encoder(
+        &self,
+        device: &crate::Device,
+        descriptor: &RenderPassDescriptor,
+        side: u32,
+        block: (u32, &[u32]),
+        threadgroup: u32,
+    ) -> Result<RenderCommandEncoder, Error> {
+        use crate::pass::{BeginTile, IsimTilePass, ISIM_TILE_PASS_BLOCK_VERSION, ISIM_TILE_PASS_VERSION};
+        use crate::render::{native_agx, not_native};
+        let missing = || Error::Vulkan {
+            call: "isim_cmd_begin_tile_pass (tile threadgroup memory)",
+            result: vk::Result::ERROR_FEATURE_NOT_PRESENT,
+        };
+        if !native_agx() || !device.core().feedback_loop {
+            return Err(not_native("a tile pass on a device without the feedback loop"));
+        }
+        // Under form TC a tile function with threadgroup memory runs as a kernel, which has its
+        // own: the pass reserves none (`tile`).
+        let kernels = crate::agx_compiler::accepted()
+            .is_some_and(|forms| forms.split(|&b| b == b' ').any(|form| form == b"TC"));
+        if !matches!(side, 16 | 32) || threadgroup % 16 != 0 || (threadgroup == 0 && !kernels)
+            || descriptor.render_target_array_length > 1
+        {
+            return Err(missing());
+        }
+        let (size, indices) = block;
+        if kernels && (size != 0 || side == 32) {
+            let mut encoder = match size {
+                0 => self.render_command_encoder(descriptor)?,
+                _ => self.native_imageblock_encoder(device, descriptor, side, size, indices)?,
+            };
+            encoder.pass.native.get_or_insert_default().size = Some((side, threadgroup));
+            return Ok(encoder);
+        }
+        let p = private_symbol(c"isim_cmd_begin_tile_pass").ok_or_else(missing)?;
+        // SAFETY: the symbol has the BeginTile ABI and is used only by this pass.
+        let begin = unsafe { std::mem::transmute::<*mut libc::c_void, BeginTile>(p) };
+        let mut encoder = match size {
+            0 => self.render_command_encoder(descriptor)?,
+            _ => self.native_imageblock_encoder(device, descriptor, side, size, indices)?,
+        };
+        let (version, imageblock) = match size {
+            0 | 4 => (ISIM_TILE_PASS_VERSION, size / 4),
+            _ => (ISIM_TILE_PASS_BLOCK_VERSION, size),
+        };
+        let tile = IsimTilePass {
+            version,
+            side,
+            imageblock,
+            threadgroup: if kernels { 0 } else { threadgroup },
+        };
+        let native = encoder.pass.native.get_or_insert_default();
+        native.tile = Some((tile, begin));
+        native.size = Some((side, threadgroup));
+        Ok(encoder)
     }
 }
 
@@ -1664,6 +1879,17 @@ impl RenderCommandEncoder {
         self.facts.held = false;
         self.push_filled = false;
         self.dirty_offsets = [0; TABLES];
+        self.lane.disarm();
+    }
+
+    /// A buffer, bytes or texture bound changed ([`changed`](Self::changed)), which the native
+    /// lane follows: it looks at `what` ([`crate::lane::VB`], [`crate::lane::RESOURCES`]) again at
+    /// its next draw, and the ordinary path finds its facts again.
+    fn rebound(&mut self, what: u8) {
+        self.facts.held = false;
+        self.push_filled = false;
+        self.dirty_offsets = [0; TABLES];
+        self.lane.dirty |= what;
     }
 
     /// `setRenderPipelineState:`. The command buffer keeps the state until it retires.
@@ -1692,6 +1918,9 @@ impl RenderCommandEncoder {
         (self.command_buffer).bound(state.inner.tag.load(Relaxed), true);
         let compiled = &state.inner.compiled;
         self.renders_into = compiled.renders_into(&self.pass);
+        if !self.renders_into && crate::render::native_agx() {
+            return self.set_native_for_pass(state);
+        }
         let lacked = match self.renders_into {
             true => Some(0),
             false => compiled.lacked_past(&self.pass),
@@ -1714,6 +1943,28 @@ impl RenderCommandEncoder {
         self.renders_into = failed.is_none() || lacked == 0;
         // SAFETY: as above.
         let lent = unsafe { self.building().lend_render_pipeline(&drawn) };
+        self.set_base(lent);
+        failed.map_or(Ok(()), Err)
+    }
+
+    /// [`set_render_pipeline_state`](Self::set_render_pipeline_state) of a native state whose own
+    /// content does not render into the pass: its content for the pass's colours
+    /// ([`RenderPipelineState::native_for_pass`]), or the state itself, whose draws
+    /// [`route`](Self::route) refuses.
+    fn set_native_for_pass(&mut self, state: &RenderPipelineState) -> Result<(), Error> {
+        let building = (self.building.as_deref())
+            .expect("an encoder holds its command buffer's recording until it ends");
+        let made = state.native_for_pass(&building.device, &self.pass);
+        let (drawn, failed) = match made {
+            Ok(made) => (made, None),
+            Err(error) => (None, Some(error)),
+        };
+        self.renders_into = drawn.is_some();
+        // SAFETY: the encoder holds the borrow, and it ends before its command buffer commits.
+        let lent = unsafe {
+            self.building()
+                .lend_render_pipeline(drawn.as_ref().unwrap_or(state))
+        };
         self.set_base(lent);
         failed.map_or(Ok(()), Err)
     }
@@ -1841,7 +2092,9 @@ impl RenderCommandEncoder {
         }
         let mut srgb = [0u128; 2];
         for &(table, slot, access) in &draws.textures {
-            let encodes = lowered[table]
+            // Vertex and fragment tables only: an object or mesh table's write has no twin.
+            let encodes = table < srgb.len()
+                && lowered[table]
                 && access.writes()
                 && !draws.storage_reads.contains(&(table, slot))
                 && (self.tables[table].texture(slot)).is_some_and(|t| t.encodes());
@@ -2001,7 +2254,7 @@ impl RenderCommandEncoder {
             None => Bound::Empty,
         };
         self.tables[table].buffers[slot] = bound;
-        self.changed();
+        self.rebound(crate::lane::VB);
         Ok(())
     }
 
@@ -2120,7 +2373,7 @@ impl RenderCommandEncoder {
         let placed = self.building().write_ring_placed(bytes)?;
         // At most one chunk, 64 KiB.
         self.tables[table].buffers[slot] = Bound::Bytes(placed, bytes.len() as u32, stride);
-        self.changed();
+        self.rebound(crate::lane::VB);
         Ok(())
     }
 
@@ -2187,7 +2440,7 @@ impl RenderCommandEncoder {
         };
         self.tables[table].set_texture(index, lent);
         self.memoryless = self.tables.iter().any(|t| t.memoryless != 0);
-        self.changed();
+        self.rebound(crate::lane::RESOURCES);
         Ok(())
     }
 
@@ -2405,6 +2658,150 @@ impl RenderCommandEncoder {
         self.set_sampler_state(MESH, sampler, clamps, index)
     }
 
+    /// Runs `f` with the tile function's argument tables in the fragment function's place, then
+    /// puts them back: a native tile function is its pipeline's fragment stage
+    /// (`crate::render::NativeTile`), whose bindings a draw pushes. Each swap finds the draw's
+    /// facts and fills its push bytes again.
+    fn with_tile<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let mut tile = self.tile.take().unwrap_or_else(|| Box::new(Tables::new()));
+        std::mem::swap(&mut self.tables[FRAGMENT], &mut *tile);
+        self.memoryless = self.tables.iter().any(|t| t.memoryless != 0);
+        self.changed();
+        let out = f(self);
+        std::mem::swap(&mut self.tables[FRAGMENT], &mut *tile);
+        self.tile = Some(tile);
+        self.memoryless = self.tables.iter().any(|t| t.memoryless != 0);
+        self.changed();
+        out
+    }
+
+    /// `setTileBuffer:offset:atIndex:` (`setTileBuffers:offsets:withRange:` is a loop of it), as
+    /// [`set_fragment_buffer`](Self::set_fragment_buffer) for the tile function, which only
+    /// [`dispatch_threads_per_tile`](Self::dispatch_threads_per_tile) runs.
+    ///
+    /// Err: as [`set_vertex_buffer`](Self::set_vertex_buffer).
+    pub fn set_tile_buffer(
+        &mut self,
+        buffer: Option<&Buffer>,
+        offset: u64,
+        index: u32,
+    ) -> Result<(), Error> {
+        self.with_tile(|e| e.set_buffer(FRAGMENT, buffer, offset, 0, index))
+    }
+
+    /// `setTileBufferOffset:atIndex:`.
+    ///
+    /// Err: as [`set_vertex_buffer_offset`](Self::set_vertex_buffer_offset).
+    pub fn set_tile_buffer_offset(&mut self, offset: u64, index: u32) -> Result<(), Error> {
+        self.with_tile(|e| e.set_buffer_offset(FRAGMENT, offset, 0, index))
+    }
+
+    /// `setTileBytes:length:atIndex:`, as [`set_vertex_bytes`](Self::set_vertex_bytes) for the
+    /// tile function.
+    ///
+    /// Err: as [`set_vertex_bytes`](Self::set_vertex_bytes).
+    pub fn set_tile_bytes(&mut self, bytes: &[u8], index: u32) -> Result<(), Error> {
+        self.with_tile(|e| e.set_bytes(FRAGMENT, bytes, 0, index))
+    }
+
+    /// `setTileTexture:atIndex:` (`setTileTextures:withRange:` is a loop of it), as
+    /// [`set_vertex_texture`](Self::set_vertex_texture) for the tile function.
+    ///
+    /// Err: as [`set_vertex_texture`](Self::set_vertex_texture).
+    pub fn set_tile_texture(&mut self, texture: Option<&Texture>, index: u32) -> Result<(), Error> {
+        self.with_tile(|e| e.set_texture(FRAGMENT, texture, index))
+    }
+
+    /// `setTileSamplerState:atIndex:` (`setTileSamplerStates:withRange:` is a loop of it), as
+    /// [`set_vertex_sampler_state`](Self::set_vertex_sampler_state) for the tile function.
+    ///
+    /// Err: as [`set_vertex_sampler_state`](Self::set_vertex_sampler_state).
+    pub fn set_tile_sampler_state(
+        &mut self,
+        sampler: Option<&SamplerState>,
+        index: u32,
+    ) -> Result<(), Error> {
+        self.with_tile(|e| e.set_sampler_state(FRAGMENT, sampler, None, index))
+    }
+
+    /// `setTileSamplerState:lodMinClamp:lodMaxClamp:atIndex:`, as
+    /// [`set_vertex_sampler_state_with_lod_clamps`](Self::set_vertex_sampler_state_with_lod_clamps)
+    /// for the tile function.
+    ///
+    /// Err: as
+    /// [`set_vertex_sampler_state_with_lod_clamps`](Self::set_vertex_sampler_state_with_lod_clamps).
+    pub fn set_tile_sampler_state_with_lod_clamps(
+        &mut self,
+        sampler: Option<&SamplerState>,
+        lod_min_clamp: f32,
+        lod_max_clamp: f32,
+        index: u32,
+    ) -> Result<(), Error> {
+        let clamps = Some((lod_min_clamp, lod_max_clamp));
+        self.with_tile(|e| e.set_sampler_state(FRAGMENT, sampler, clamps, index))
+    }
+
+    /// `setThreadgroupMemoryLength:offset:atIndex:`: the threadgroup memory argument `index` of
+    /// the tile functions dispatched after it, `length` bytes at `offset` of the memory the pass
+    /// reserves in each tile. The driver checks it at the dispatch of a function that reads it.
+    ///
+    /// Err: [`Refusal::BufferIndex`] for an index of 31 or more.
+    pub fn set_tile_threadgroup_memory_length(
+        &mut self,
+        length: u32,
+        offset: u32,
+        index: u32,
+    ) -> Result<(), Error> {
+        let arguments = self.tile_arguments.get_or_insert_with(|| Box::new([[0; 2]; 31]));
+        match arguments.get_mut(index as usize) {
+            Some(argument) => *argument = [length, offset],
+            None => return Err(Error::Refused(Refusal::BufferIndex { index })),
+        }
+        Ok(())
+    }
+
+    /// `dispatchThreadsPerTile:` with a native tile render pipeline state
+    /// (`crate::render::NativeTile`): the tile function runs once for each pixel of every tile of
+    /// the pass, with the tile function's bindings, after the encoder's draws before it and before
+    /// those after it, as Metal orders them (mesa hk_isim_tile.h). The thread grid must be the
+    /// pass's tile, one thread for each of its pixels.
+    ///
+    /// Err: [`Refusal::NoPipeline`]; [`Error::Vulkan`] of `isim_cmd_dispatch_tile` with
+    /// `ERROR_FEATURE_NOT_PRESENT` for a state without a native tile function, and where the
+    /// driver refuses the dispatch, naming why in its log: a grid other than the pass's tile, a
+    /// multisampled or layered pass, a visibility result counted, among others; as
+    /// [`draw_primitives`](Self::draw_primitives) otherwise.
+    ///
+    /// A function that waits for its whole tile, or has threadgroup memory, runs as a kernel
+    /// between two renderings in place of that ([`tile`]), with the encoder's bindings and any
+    /// thread grid within the tile, unless its state's `threadgroupSizeMatchesTileSize` is set.
+    /// Err, besides the above: [`Error::Vulkan`] of `dispatchThreadsPerTile` naming what does not
+    /// run so; [`Gap::Draw`] of [`DrawKind::VisibilityResultInterrupt`] while a visibility result
+    /// counts the pass's draws.
+    pub fn dispatch_threads_per_tile(&mut self, width: u32, height: u32) -> Result<(), Error> {
+        self.lane_off();
+        #[cfg(unix)]
+        if let Some(state) = (self.base.clone()).filter(|s| s.inner.compiled.tile_kernel.is_some()) {
+            return self.dispatch_tile_kernel(state, [width, height]);
+        }
+        #[cfg(unix)]
+        self.tile_start_kept()?;
+        self.with_tile(|e| e.draw_tiles([width, height]))
+    }
+
+    /// The tile dispatch of `threads` as a draw, the tile function's tables in the fragment
+    /// function's place.
+    fn draw_tiles(&mut self, threads: [u32; 2]) -> Result<(), Error> {
+        self.tile_threads = Some(threads);
+        let call = Call::Direct {
+            vertex_start: 0,
+            vertex_count: 3,
+        };
+        let drawn = self.draw((vk::PrimitiveTopology::TRIANGLE_LIST, false), call, Some([1, 0]));
+        self.tile_threads = None;
+        drawn
+    }
+
     /// Binds `sampler` at slot `index` of stage `table`, sampling with the LOD clamps `clamps`
     /// where it is `Some`
     /// ([`set_vertex_sampler_state_with_lod_clamps`](Self::set_vertex_sampler_state_with_lod_clamps)).
@@ -2443,6 +2840,7 @@ impl RenderCommandEncoder {
         }
         self.tables[table].samplers[index as usize] = lent;
         self.push_filled = false;
+        self.lane.dirty |= crate::lane::RESOURCES;
         Ok(())
     }
 
@@ -2740,6 +3138,7 @@ impl RenderCommandEncoder {
     /// Err: [`Gap::Draw`] of [`DrawKind::FillMode`] for `Lines` on a device without
     /// `fillModeNonSolid` (`floor`'s fill modes); the encoder's mode is unchanged.
     pub fn set_triangle_fill_mode(&mut self, mode: TriangleFillMode) -> Result<(), Error> {
+        self.lane_off();
         let profile = self.core.translator.profile();
         self.raster.lines = match (mode, state::polygon_mode(mode, profile)) {
             (TriangleFillMode::Fill | TriangleFillMode::Points, _) => false,
@@ -2786,6 +3185,7 @@ impl RenderCommandEncoder {
         mode: VisibilityResultMode,
         offset: u64,
     ) -> Result<(), Error> {
+        self.lane_off();
         if mode == VisibilityResultMode::Disabled {
             // A mode's query ends inside the rendering, begun for it where no draw began it.
             if self.results.open() {
@@ -2906,6 +3306,7 @@ impl RenderCommandEncoder {
     /// Err: [`Error::Translation`] where the translator maps no depth clamp for the device, which
     /// the floor's `depthClamp` leaves to no device.
     pub fn set_depth_clip_mode(&mut self, mode: DepthClipMode) -> Result<(), Error> {
+        self.lane_off();
         let profile = self.core.translator.profile();
         self.raster.clamp = state::depth_clamp_enable(mode, profile).map_err(Error::translation)?;
         self.route_draws();
@@ -3003,6 +3404,13 @@ impl RenderCommandEncoder {
         later_store(action, self.pass.stencil.as_ref())
     }
 
+    /// `barrierAfterQueueStages:beforeStages:`: the rendering goes on. The pass's first barrier
+    /// ordered every earlier command before its draws, and what the call owes
+    /// (`Building::owe_queue`) is paid after the pass, with the barrier its end owes.
+    pub fn barrier_after_queue_stages(&mut self, after: Stages, before: Stages) {
+        self.building().owe_queue(after, before);
+    }
+
     /// `memoryBarrierWithScope:afterStages:beforeStages:` and
     /// `memoryBarrierWithResources:count:afterStages:beforeStages:`: after a draw of the encoder
     /// that wrote memory, the rendering ends, one global memory barrier is recorded, and the
@@ -3020,6 +3428,7 @@ impl RenderCommandEncoder {
     /// memory while a visibility result's query counts the draws, the encoder as it was;
     /// [`Error::Vulkan`] where the command buffer cannot record.
     pub fn memory_barrier(&mut self) -> Result<(), Error> {
+        self.lane_off();
         if self.wrote && self.results.counting() {
             return Err(self.interrupt_refused());
         }
@@ -3127,6 +3536,7 @@ impl RenderCommandEncoder {
     /// later one's input reads of the same pixel by it. Counted in
     /// [`Metrics::in_pass_barriers`](crate::Metrics::in_pass_barriers).
     fn in_pass_barrier(&mut self) {
+        self.lane_flush();
         let core = &*self.core;
         let building = (self.building.as_deref_mut())
             .expect("an encoder holds its command buffer's recording until it ends");
@@ -3517,6 +3927,7 @@ impl RenderCommandEncoder {
         resource: Resource<'_>,
         usage: ResourceUsage,
     ) -> Result<(), Error> {
+        self.lane_off();
         let building = self.building();
         let (id, host, unstored, texture, span, place) = match resource {
             Resource::Buffer(buffer) => {
@@ -3614,6 +4025,7 @@ impl RenderCommandEncoder {
     ///
     /// Err: [`Error::NoSuchBlock`] for a number no handle names.
     pub fn use_heap(&mut self, heap: BlockId) -> Result<(), Error> {
+        self.lane_off();
         let building = self.building();
         let block = building.device.block(heap)?;
         building.keep_block(&block);
@@ -3638,6 +4050,7 @@ impl RenderCommandEncoder {
     ///
     /// Err: [`Refusal::OtherDevice`] for another device's fence.
     pub fn update_fence(&mut self, fence: &Fence) -> Result<(), Error> {
+        self.lane_off();
         fence.check(&self.core)?;
         self.building().fences().update(fence);
         Ok(())
@@ -3650,6 +4063,7 @@ impl RenderCommandEncoder {
     ///
     /// Err: as [`update_fence`](Self::update_fence).
     pub fn wait_for_fence(&mut self, fence: &Fence) -> Result<(), Error> {
+        self.lane_off();
         fence.check(&self.core)?;
         self.building().fences().wait(fence);
         Ok(())
@@ -3851,7 +4265,11 @@ impl RenderCommandEncoder {
     /// (`vkCmdDrawMeshTasksEXT(1, 1, 1)`), and launches the mesh grid where Metal draws it. The
     /// buffer counts as a read, and the command buffer keeps it until it retires. The runtime never
     /// reads the counts, and the draw ends no pass. A state with an object function is refused:
-    /// its object grid past the device's task limits runs in pieces only the counts decide.
+    /// its object grid past the device's task limits runs in pieces only the counts decide. A
+    /// native AGX state's draw is one `vkCmdDrawMeshTasksIndirectEXT` of the arguments, where its
+    /// private ICD publishes the grid as one launch (any grid on M5; on gen1 one that fits one
+    /// launch, a larger one drawing nothing); [`Gap::Draw`] of [`DrawKind::NativeMeshGrid`]
+    /// where the ICD takes no indirect grid (`isim_mesh_grid_ok` of the empty grid).
     ///
     /// Err: as [`draw_mesh_threadgroups`](Self::draw_mesh_threadgroups); [`Gap::Draw`] of
     /// [`DrawKind::IndirectObjectGrid`] for a state with an object function, before anything is
@@ -3887,6 +4305,75 @@ impl RenderCommandEncoder {
         let Some(threads) = state.inner.compiled.mesh else {
             return Err(Error::Refused(Refusal::MeshDraw));
         };
+        // A native AGX mesh content: Apple's mesh program reads the mesh grid itself, which the
+        // driver's own object launches, or Apple's object program, launched as the native task
+        // stage over the object grid; no launcher, regions or pieces.
+        if state.inner.compiled.native_mesh_grid([1; 3]).is_some() {
+            let gap = |kind| Err(Error::Unsupported(Gap::Draw { kind }));
+            if mesh != threads.required[1]
+                || (threads.object.is_some() && object != threads.required[0])
+            {
+                return gap(DrawKind::NativeMeshThreadgroup);
+            }
+            // An indirect draw: the driver's object publishes the grid it reads from the
+            // arguments as one launch, where the ICD takes it (the empty grid's check). With an
+            // object function the driver records one object workgroup and patches the launch on
+            // the GPU, with a predicate Apple's object program never reads: refused.
+            if let Some((buffer, offset)) = arguments {
+                if threads.object.is_some() {
+                    return gap(DrawKind::IndirectObjectGrid);
+                }
+                if state.inner.compiled.native_mesh_grid([0; 3]) != Some(true) {
+                    return gap(DrawKind::NativeMeshGrid);
+                }
+                self.arguments_checked(buffer, offset, u64::from(mesh_draw::RECORD))?;
+                let call = MeshCall {
+                    counts: [0; 3],
+                    regions: [[0; 32]; 2],
+                    launch: Launch::Arguments,
+                    empty: false,
+                };
+                let triangles = (vk::PrimitiveTopology::TRIANGLE_LIST, false);
+                self.draw(triangles, Call::Mesh(call, arguments), Some([1, 0]))?;
+                self.building().count(Metric::MeshDrawsLaunched);
+                return Ok(());
+            }
+            // Without an object function a draw of threads is its whole threadgroups (Metal's
+            // measured answer, MeshCall::of). With one, Apple's object program runs whole
+            // threadgroups only: a ragged grid of threads is refused.
+            let groups = match (threads.object, grid) {
+                (_, MeshGrid::Threadgroups(groups)) => groups,
+                (None, MeshGrid::Threads(t)) => [0, 1, 2].map(|axis| t[axis] / mesh[axis]),
+                (Some(_), MeshGrid::Threads(t)) if (0..3).all(|axis| t[axis] % object[axis] == 0) => {
+                    [0, 1, 2].map(|axis| t[axis] / object[axis])
+                }
+                _ => return gap(DrawKind::NativeMeshGrid),
+            };
+            // Without an object function Metal draws none of a mesh grid past its limits
+            // (`METAL_MESH_GRID_AXIS` along an axis, `METAL_MESH_GRID_TOTAL` in all), and the
+            // plain path's launcher bounds the grid the same way: such a draw records nothing. A
+            // grid within them that the ICD does not launch whole is refused.
+            let past_metal = threads.object.is_none()
+                && (groups.iter().any(|&n| n > METAL_MESH_GRID_AXIS)
+                    || groups.iter().map(|&n| u64::from(n)).product::<u64>()
+                        > u64::from(METAL_MESH_GRID_TOTAL));
+            let empty = groups.contains(&0) || past_metal;
+            if !empty && state.inner.compiled.native_mesh_grid(groups) != Some(true) {
+                return gap(DrawKind::NativeMeshGrid);
+            }
+            let call = MeshCall {
+                counts: groups,
+                regions: [[0; 32]; 2],
+                launch: Launch::Direct(groups),
+                empty,
+            };
+            let triangles = (vk::PrimitiveTopology::TRIANGLE_LIST, false);
+            self.draw(triangles, Call::Mesh(call, None), Some([1, 0]))?;
+            if !empty {
+                self.building().count(Metric::MeshDrawsLaunched);
+            }
+            return Ok(());
+        }
         let call = match MeshCall::of(&threads, grid, object, mesh) {
             Ok(call) => call,
             Err(error) => {
@@ -3904,7 +4391,7 @@ impl RenderCommandEncoder {
         let form = match (threads.object, call.launch) {
             _ if call.empty => None,
             (None, _) => Some(Metric::MeshDrawsLaunched),
-            (Some(_), Launch::Direct(_)) => Some(Metric::MeshObjectGridsWhole),
+            (Some(_), Launch::Direct(_) | Launch::Arguments) => Some(Metric::MeshObjectGridsWhole),
             (Some(_), Launch::Pieces { .. }) => Some(Metric::MeshObjectGridsInPieces),
         };
         // A mesh pipeline has no input assembly: the topology is not recorded
@@ -3933,7 +4420,7 @@ impl RenderCommandEncoder {
         offset: u64,
         instance_stride: u64,
     ) -> Result<(), Error> {
-        let _ = instance_stride;
+        self.factor_stride = u32::try_from(instance_stride).unwrap_or(u32::MAX);
         let factors = match buffer {
             Some(buffer) => {
                 if let Some((held, at)) = &self.factors {
@@ -3957,6 +4444,13 @@ impl RenderCommandEncoder {
         self.factors = factors;
         self.changed();
         Ok(())
+    }
+
+    /// `setTessellationFactorScale:`: the scale a native AGX patch draw multiplies each factor by
+    /// where its pipeline's `tessellationFactorScaleEnabled` is YES. It holds for the encoder's
+    /// later draws, as the factor buffer does.
+    pub fn set_tessellation_factor_scale(&mut self, scale: f32) {
+        self.factor_scale = scale;
     }
 
     /// `drawPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:instanceCount:baseInstance:`
@@ -3989,7 +4483,7 @@ impl RenderCommandEncoder {
         instance_count: u32,
         base_instance: u32,
     ) -> Result<(), Error> {
-        let _ = number_of_patch_control_points;
+        self.patch_control_points = number_of_patch_control_points;
         let call = Call::Patches {
             patch_start,
             patch_count,
@@ -4145,6 +4639,13 @@ impl RenderCommandEncoder {
         call: Call<'_>,
         instances: Option<[u32; 2]>,
     ) -> Result<(), Error> {
+        if self.lane.armed && self.lane_draw((topology, restart), call, instances)? {
+            return Ok(());
+        }
+        self.lane_flush();
+        if (self.pipeline.as_ref()).is_some_and(|state| state.inner.compiled.is_native()) {
+            crate::lane::count_ordinary();
+        }
         let Some(state) = &self.pipeline else {
             return Err(Error::Refused(Refusal::NoPipeline));
         };
@@ -4152,6 +4653,50 @@ impl RenderCommandEncoder {
         let mesh = matches!(call, Call::Mesh(..));
         if compiled.mesh.is_some() != mesh {
             return Err(Error::Refused(Refusal::MeshDraw));
+        }
+        // A native tile function runs only by tile dispatches (`dispatch_threads_per_tile`), and
+        // a tile dispatch only with one.
+        let native_tile: Option<(NativeTile, [u32; 2])> =
+            match (compiled.native_tile(), self.tile_threads, call) {
+                (None, None, _) => None,
+                (Some(tile), Some(threads), Call::Direct { .. }) => Some((tile, threads)),
+                (Some(_), None, _) => {
+                    return Err(Error::Vulkan {
+                        call: "isim_cmd_dispatch_tile (a tile render pipeline state draws only tile dispatches)",
+                        result: vk::Result::ERROR_FEATURE_NOT_PRESENT,
+                    })
+                }
+                _ => {
+                    return Err(Error::Vulkan {
+                        call: "isim_cmd_dispatch_tile (the render pipeline state set has no native tile function)",
+                        result: vk::Result::ERROR_FEATURE_NOT_PRESENT,
+                    })
+                }
+            };
+        // A native AGX post-tessellation content draws its patches on the hardware tessellator
+        // (`isim_cmd_draw_patches`), its pipeline made as a triangle class's whatever the call's
+        // patch list: only direct draws without patch or control-point index buffers import.
+        let native_patches = compiled.native_patches();
+        let (topology, restart) = match native_patches {
+            Some(_) => (vk::PrimitiveTopology::TRIANGLE_LIST, false),
+            None => (topology, restart),
+        };
+        if native_patches.is_some()
+            && !matches!(
+                call,
+                Call::Patches {
+                    reads: PatchReads {
+                        patches: None,
+                        control_points: None
+                    },
+                    ..
+                }
+            )
+        {
+            return Err(Error::Vulkan {
+                call: "isim_cmd_draw_patches (only direct patch draws without index buffers)",
+                result: vk::Result::ERROR_FEATURE_NOT_PRESENT,
+            });
         }
         let draws = &compiled.draws;
         let gap = |kind| Err(Error::Unsupported(Gap::Draw { kind }));
@@ -4454,6 +4999,7 @@ impl RenderCommandEncoder {
         let pipeline = compiled.pipeline(topology, self.raster, words, own_inputs)?;
         let discards = compiled.discards();
         let writes_memory = draws.writes_memory;
+        let native = compiled.is_native();
         let reaches_unbound = draws.reaches_unbound;
         let strides = draws.strides;
         let planes = draws.planes;
@@ -4615,7 +5161,7 @@ impl RenderCommandEncoder {
             self.patch_indices = addresses;
             self.push_filled = false;
         }
-        self.wrote |= writes_memory;
+        self.wrote |= writes_memory || native;
         (self.drew, self.pass_drew) = (true, true);
         let (bind, first) = building.bind_graphics(pipeline, strides);
         // Set 2 before the first draw of the command buffer whose pipeline reads it.
@@ -4712,6 +5258,32 @@ impl RenderCommandEncoder {
         if bits.is_some() {
             self.dirty &= !(DEPTH | STENCIL | REFERENCE);
         }
+        // A native patch draw's own values: its factor buffer's `VkBuffer` and offset there,
+        // resolved as an indirect draw's arguments are (`device_range`).
+        let native_patch = match (native_patches, call, self.factors.as_ref()) {
+            (
+                Some(patches),
+                Call::Patches {
+                    patch_start,
+                    patch_count,
+                    ..
+                },
+                Some((buffer, offset)),
+            ) => {
+                let (reached, at) = buffer.device_range();
+                let call = NativePatchCall {
+                    scale: self.factor_scale,
+                    factors: (reached, at + offset, self.factor_stride),
+                    control_points: self.patch_control_points,
+                    patches: [patch_start, patch_count],
+                    instances: [instance_count, base_instance],
+                };
+                Some((patches, call))
+            }
+            _ => None,
+        };
+        let mut patches_refused = None;
+        let mut tile_refused = None;
         let core = &*self.core;
         let command = self.command;
         // SAFETY: the command buffer is inside the pass's rendering, which the pipeline renders
@@ -4853,6 +5425,16 @@ impl RenderCommandEncoder {
                             ),
                         }
                     }
+                    // SAFETY: as above; the tile function's bindings are the fragment stage's
+                    // (`with_tile`).
+                    (Call::Direct { .. }, _) if native_tile.is_some() => {
+                        if let Some((tile, threads)) = &native_tile {
+                            match tile.record(command, *threads, self.tile_arguments.as_deref()) {
+                                vk::Result::SUCCESS => {}
+                                refused => tile_refused = Some(refused),
+                            }
+                        }
+                    }
                     (
                         Call::Direct {
                             vertex_start,
@@ -4886,13 +5468,20 @@ impl RenderCommandEncoder {
                             ..
                         },
                         _,
-                    ) => device.cmd_draw(
-                        command,
-                        patch_count,
-                        instance_count,
-                        patch_start,
-                        base_instance,
-                    ),
+                    ) => match &native_patch {
+                        // SAFETY: as above; the command buffer keeps the factor buffer (`lend_buffer`).
+                        Some((patches, call)) => match patches.record(command, call) {
+                            vk::Result::SUCCESS => {}
+                            refused => patches_refused = Some(refused),
+                        },
+                        None => device.cmd_draw(
+                            command,
+                            patch_count,
+                            instance_count,
+                            patch_start,
+                            base_instance,
+                        ),
+                    },
                     (
                         Call::Indirect {
                             arguments, offset, ..
@@ -4979,13 +5568,25 @@ impl RenderCommandEncoder {
                             }
                         }
                     }
-                    (Call::Mesh(drawn, _), _) => {
+                    (Call::Mesh(drawn, arguments), _) => {
                         let tasks = (core.mesh.as_ref()).expect(
                             "a mesh state is made only on a device that enabled VK_EXT_mesh_shader",
                         );
                         match (drawn.launch, pieces) {
                             (Launch::Direct([x, y, z]), _) => {
                                 tasks.cmd_draw_mesh_tasks(command, x, y, z)
+                            }
+                            (Launch::Arguments, _) => {
+                                if let Some((buffer, offset)) = arguments {
+                                    let (reached, at) = buffer.device_range();
+                                    tasks.cmd_draw_mesh_tasks_indirect(
+                                        command,
+                                        reached,
+                                        at + offset,
+                                        1,
+                                        mesh_draw::RECORD,
+                                    )
+                                }
                             }
                             (Launch::Pieces { pieces: count, .. }, Some(placed)) => tasks
                                 .cmd_draw_mesh_tasks_indirect(
@@ -5012,6 +5613,20 @@ impl RenderCommandEncoder {
                 FetchOrder::Whole => {}
             }
         }
+        // The driver refused the native patch draw and recorded nothing of it.
+        if let Some(result) = patches_refused {
+            return Err(Error::Vulkan {
+                call: "isim_cmd_draw_patches",
+                result,
+            });
+        }
+        // The driver refused the tile dispatch and recorded nothing of it.
+        if let Some(result) = tile_refused {
+            return Err(Error::Vulkan {
+                call: "isim_cmd_dispatch_tile",
+                result,
+            });
+        }
         // An execution holds its records, layout and region until the command buffer retires,
         // and leaves the push bytes undefined (and the index buffer, which every indexed draw
         // binds again).
@@ -5032,6 +5647,28 @@ impl RenderCommandEncoder {
         }
         if self.facts.levels {
             building.count(Metric::LevelFieldCommands);
+        }
+        // A plain draw of a native pipeline arms the lane for the draws after it.
+        let plain = !each
+            && bits.is_none()
+            && !hidden
+            && !mesh
+            && !patches
+            && !commands
+            && !inputs
+            && !planes
+            && !strides
+            && !discards
+            && !writes_memory
+            && !reaches_unbound
+            && matches!(order, FetchOrder::Whole)
+            && native_tile.is_none()
+            && matches!(call, Call::Direct { .. } | Call::Indexed { .. });
+        if plain {
+            let index = index.map(|(buffer, reached, place, ty)| {
+                (Handle::address(buffer), (reached, place, ty))
+            });
+            self.lane_arm(pipeline, (topology, restart), index);
         }
         Ok(())
     }
@@ -5656,7 +6293,7 @@ impl RenderCommandEncoder {
         let building = (self.building.as_deref_mut())
             .expect("an encoder holds its command buffer's recording until it ends");
         let vertex_reads = (draws.bindings.iter())
-            .filter_map(|&DrawBinding { index, .. }| tables[VERTEX].buffer(index))
+            .filter_map(|&input| tables[input.table()].buffer(input.index))
             .chain(index.into_iter().flatten().map(BufferObject::object))
             .chain(factors);
         let copies = match overs {
@@ -5815,7 +6452,7 @@ impl RenderCommandEncoder {
             .filter_map(|&(table, slot, _)| tables[table].buffer(slot))
             .chain(
                 (draws.bindings.iter())
-                    .filter_map(|&DrawBinding { index, .. }| tables[VERTEX].buffer(index)),
+                    .filter_map(|&input| tables[input.table()].buffer(input.index)),
             )
             .chain(index.into_iter().flatten().map(BufferObject::object))
             .chain(factors)
@@ -5853,6 +6490,7 @@ impl RenderCommandEncoder {
         primitives: Option<(vk::PrimitiveTopology, bool)>,
         hidden: bool,
     ) {
+        self.lane_flush();
         let device = &self.core.device;
         let command = self.command;
         let dirty = self.dirty;
@@ -5994,6 +6632,7 @@ impl RenderCommandEncoder {
     /// owes one. Until then the encoder's work records ahead of it, and an encoder that owes none
     /// records none (`Metrics::renderings_not_begun`).
     fn rendering(&mut self) {
+        self.lane_flush();
         if self.begun {
             return;
         }
@@ -6038,6 +6677,7 @@ impl RenderCommandEncoder {
         loaded: bool,
         record: impl FnOnce(&mut Building, &Core) -> Result<(), Error>,
     ) -> Result<(), Error> {
+        self.lane_flush();
         debug_assert!(
             !self.results.counting(),
             "no command ends the rendering while a visibility result's query counts the draws"
@@ -6050,6 +6690,8 @@ impl RenderCommandEncoder {
             }
             self.rendering();
         }
+        #[cfg(unix)]
+        self.tile_interrupted();
         let building = (self.building.as_deref_mut())
             .expect("an encoder holds its command buffer's recording until it ends");
         let core = &*self.core;
@@ -6081,6 +6723,7 @@ impl RenderCommandEncoder {
     }
 
     fn end(&mut self) {
+        self.lane_flush();
         if self.building.is_none() {
             return;
         }
@@ -6625,6 +7268,7 @@ fn fill_push(
             FieldValue::StageInRegion
             | FieldValue::StageInStride(_)
             | FieldValue::PrivateArena
+            | FieldValue::NativeTexture(_)
             | FieldValue::BindOffset { .. } => {}
         }
     }

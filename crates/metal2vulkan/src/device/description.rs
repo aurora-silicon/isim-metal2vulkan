@@ -224,7 +224,9 @@ pub struct FormatSupport {
 
 impl FormatSupport {
     /// Every format the translator can need answers for: every Vulkan format a Metal pixel or
-    /// vertex format can map to (`metal::format`, `metal::vertex`). Sorted, without duplicates.
+    /// vertex format can map to (`metal::format`, `metal::vertex`), and `R64_UINT`, the view a
+    /// `ulong` texture's `atomic_min` and `atomic_max` take (`lower::texture::atomic`). Sorted,
+    /// without duplicates.
     /// Some are defined by an extension or a core version above 1.2 (`A8_UNORM`, the ASTC HDR and
     /// PVRTC blocks; `vk::Format::exposure`), and a physical device may be asked about those only
     /// where it supports them: query [`queries_for`](FormatSupport::queries_for).

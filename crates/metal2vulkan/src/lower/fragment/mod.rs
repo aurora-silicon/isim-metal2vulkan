@@ -47,7 +47,7 @@ pub(crate) mod fetch;
 pub(crate) mod input;
 mod interpolate;
 mod logic;
-mod rog;
+pub(crate) mod rog;
 
 pub(crate) use color::texture_decl;
 

@@ -313,6 +313,7 @@ surface! {
         fn heap_unused_while_pending;
         const SECOND_PLANE_SET;
         const INPUT_ATTACHMENT_SET;
+        const INT64_ATOMIC_ELEMENTS;
         const IN_PLACE_COLORS;
         const IN_PLACE;
         const IN_PLACE_COLOR_SHIFT;
@@ -398,6 +399,7 @@ surface! {
         struct TextureAccess N;
         struct TextureSlot N;
         struct ThreadgroupArgument N;
+        struct UnboundAccesses E;
         enum Window N;
         enum BindingSource N;
         struct DescriptorBinding N;
@@ -468,6 +470,8 @@ surface! {
         struct RateMapLayerDescriptor N;
         enum RateMapError N;
         const MAX_SCREEN_EXTENT;
+        const METAL_MESH_GRID_AXIS;
+        const METAL_MESH_GRID_TOTAL;
         enum UnpinnedCompile N;
         fn clamped_depth;
         struct AstcDecode N;
@@ -575,6 +579,8 @@ surface! {
         fn srgb_sibling;
         fn views_without_usage;
         fn views_with_usage;
+        fn integer_twin;
+        fn written_view;
         fn swizzle_reads_unchanged;
         fn block_extent;
         enum Footprint N;

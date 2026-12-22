@@ -24,7 +24,7 @@ use crate::tensor_ops::{
 use super::super::out::Out;
 use super::super::rewrite::invariant;
 use super::layout::{lane_place, Arith, Holds, Layout};
-use super::tensor;
+use super::{global, tensor};
 
 /// A refusal of a `matmul2d` or tensor form this lowering does not model.
 pub(super) fn refuse(what: impl Into<String>) -> Error {
@@ -257,26 +257,50 @@ impl Helper {
 pub(super) struct Run {
     form: RunForm,
     desc: Descriptor,
-    dest: Layout,
+    /// The scope's simdgroups.
+    simdgroups: u32,
+    /// A cooperative destination's layout; `None` for a tensor destination.
+    dest: Option<Layout>,
     /// A cooperative left input's layout.
     left: Option<Layout>,
     /// A cooperative right input's layout.
     right: Option<Layout>,
+    /// How each tensor operand's object is formed (left, right, destination): `tensor_inline` or
+    /// a device tensor's slice; `None` for a cooperative operand.
+    objects: [Option<DescriptorType>; 3],
+}
+
+/// Whether a product of these element types (left, right, destination) into a tensor
+/// destination is modeled: the measured kernels' (the isim suite's `modern_tensor_ops_matmul_*`),
+/// `half` into `float`, `float` into `float`, and `half` into `half`.
+fn tensor_destination_types(types: [DataType; 3]) -> bool {
+    matches!(
+        types,
+        [DataType::Float16, DataType::Float16, DataType::Float32]
+            | [DataType::Float32, DataType::Float32, DataType::Float32]
+            | [DataType::Float16, DataType::Float16, DataType::Float16]
+    )
 }
 
 impl Run {
     /// The `run` form `form` called with `args`, whose descriptor argument points at `desc`
-    /// (when it is a constant) and whose destination's (and a cooperative input's) storage
-    /// `storage` reads as the helper call that made it. A refusal names the first of: the form,
-    /// the descriptor, the shape, then the storage. A `_v2` run whose tensor operands have no
-    /// scale factors and only dynamic extents passes them as the earlier form does, so it is that
-    /// form's run.
+    /// (when it is a constant), whose destination's (and a cooperative input's) storage
+    /// `storage` reads as the helper call that made it, and whose device tensor slices `slice`
+    /// admits ([`global::is_slice`]). A refusal names the first of: the form, the descriptor, the
+    /// shape, then the storage. A `_v2` run whose tensor operands have no scale factors and only
+    /// dynamic extents passes them as the earlier form does, so it is that form's run.
+    ///
+    /// A tensor destination is modeled as the measured kernels (the isim suite's
+    /// `modern_tensor_ops_matmul_*`) use it: the earlier form, tensor inputs, the element types of
+    /// [`tensor_destination_types`], the left input not transposed, without relaxed precision,
+    /// and a `k` constant or dynamic (the left input's extent).
     pub fn of_call(
         form: RunForm,
         args: &[Value],
         desc: Option<Descriptor>,
         eval: &dyn Fn(Value) -> Option<u64>,
         storage: &dyn Fn(Value) -> Option<Helper>,
+        slice: &dyn Fn(Value) -> bool,
     ) -> Result<Run, Error> {
         if form.single_thread {
             return Err(refuse("a matmul2d run of the single-thread form"));
@@ -284,45 +308,72 @@ impl Run {
         if args.len() != form.arity() {
             return Err(refuse("a matmul2d run of another arity"));
         }
+        let into_tensor = !form.destination.is_cooperative();
         let types = [form.left.elem(), form.right.elem(), form.destination.elem()];
-        if !modeled_types(types) {
+        let modeled = if into_tensor {
+            tensor_destination_types(types)
+        } else {
+            modeled_types(types)
+        };
+        if !modeled {
+            let into = if into_tensor { " tensor" } else { "" };
             return Err(refuse(format!(
-                "matmul2d over {:?} x {:?} into {:?}",
+                "matmul2d over {:?} x {:?} into {:?}{into}",
                 types[0], types[1], types[2]
             )));
         }
-        if !form.destination.is_cooperative() {
-            return Err(refuse("a matmul2d tensor destination"));
+        if into_tensor && form.v2 {
+            return Err(refuse("a _v2 matmul2d run into a tensor"));
         }
         let [left, right, dest] = form.operand_args();
-        for (operand, at) in [(form.left, left), (form.right, right)] {
-            if let OperandForm::Tensor { space, .. } = operand {
-                if space == TensorSpace::Thread {
-                    return Err(refuse("a matmul2d tensor in thread memory"));
+        let mut objects = [None; 3];
+        for (object, (operand, at)) in objects.iter_mut().zip([
+            (form.left, left),
+            (form.right, right),
+            (form.destination, dest),
+        ]) {
+            let OperandForm::Tensor { space, .. } = operand else {
+                continue;
+            };
+            if space == TensorSpace::Thread {
+                return Err(refuse("a matmul2d tensor in thread memory"));
+            }
+            let kind = args.get(at + 1).copied().and_then(eval);
+            // `tensor_inline` in device or threadgroup memory, and a device tensor's slice in
+            // device memory.
+            *object = Some(match kind.and_then(DescriptorType::from_raw) {
+                Some(DescriptorType::Inline) => DescriptorType::Inline,
+                Some(DescriptorType::Offset)
+                    if space == TensorSpace::Device && args.get(at).is_some_and(|&v| slice(v)) =>
+                {
+                    DescriptorType::Offset
                 }
-                let kind = args.get(at + 1).copied().and_then(eval);
-                if kind.and_then(DescriptorType::from_raw) != Some(DescriptorType::Inline) {
-                    return Err(refuse("a matmul2d tensor other than tensor_inline"));
+                _ => {
+                    return Err(refuse(
+                        "a matmul2d tensor other than tensor_inline or a device tensor's slice",
+                    ))
                 }
-                if let Some([scale, block0, block1, extent0, extent1]) = form.v2_tensor_args(at) {
-                    let word = |i: usize| args.get(i).copied().and_then(eval);
-                    if word(scale) != Some(NO_SCALE)
-                        || word(block0) != Some(0)
-                        || word(block1) != Some(0)
-                    {
-                        return Err(refuse("a matmul2d tensor with scale factors"));
-                    }
-                    if word(extent0) != Some(DYNAMIC_EXTENT)
-                        || word(extent1) != Some(DYNAMIC_EXTENT)
-                    {
-                        return Err(refuse("a matmul2d tensor of a static extent"));
-                    }
+            });
+            if let Some([scale, block0, block1, extent0, extent1]) = form.v2_tensor_args(at) {
+                let word = |i: usize| args.get(i).copied().and_then(eval);
+                if word(scale) != Some(NO_SCALE)
+                    || word(block0) != Some(0)
+                    || word(block1) != Some(0)
+                {
+                    return Err(refuse("a matmul2d tensor with scale factors"));
+                }
+                if word(extent0) != Some(DYNAMIC_EXTENT) || word(extent1) != Some(DYNAMIC_EXTENT) {
+                    return Err(refuse("a matmul2d tensor of a static extent"));
                 }
             }
         }
         let desc =
             desc.ok_or_else(|| refuse("a matmul2d run whose descriptor is not a constant"))?;
-        if desc.k == Inner::Dynamic {
+        if into_tensor {
+            if desc.transpose_left || desc.relaxed_precision {
+                return Err(refuse(format!("matmul2d {desc} into a tensor")));
+            }
+        } else if desc.k == Inner::Dynamic {
             return Err(refuse(format!("matmul2d {desc}")));
         }
         let threads = args
@@ -331,6 +382,27 @@ impl Run {
             .and_then(eval)
             .ok_or_else(|| refuse("a matmul2d scope not constant"))?;
         let simdgroups = scope(threads)?;
+        if into_tensor {
+            // A cooperative input's elements are read by shuffles at a cooperative
+            // destination's places, which a tensor destination does not have.
+            if form.left.is_cooperative() || form.right.is_cooperative() {
+                return Err(refuse(
+                    "a matmul2d run into a tensor from a cooperative input",
+                ));
+            }
+            desc.m
+                .checked_mul(desc.n)
+                .ok_or_else(|| refuse(format!("matmul2d {desc} into a tensor")))?;
+            return Ok(Run {
+                form,
+                desc,
+                simdgroups,
+                dest: None,
+                left: None,
+                right: None,
+                objects,
+            });
+        }
         fp8_measured(
             types[0],
             &desc,
@@ -375,9 +447,11 @@ impl Run {
         Ok(Run {
             form,
             desc,
-            dest: dest_layout,
+            simdgroups,
+            dest: Some(dest_layout),
             left: left_layout,
             right: right_layout,
+            objects,
         })
     }
 }
@@ -399,6 +473,8 @@ pub(super) enum Lowered {
         op: Tensor,
         rank: u64,
     },
+    /// A device tensor operation ([`global::form`]).
+    Global(global::Op),
 }
 
 /// Whether `l`'s body reads the lane's and the simdgroup's index.
@@ -406,7 +482,9 @@ pub(super) fn needs_lanes(l: &Lowered) -> bool {
     match l {
         Lowered::Run(_) => true,
         Lowered::Helper(h) => h.f == MatMul2dFn::TensorGetCoordinate,
-        Lowered::Const { .. } | Lowered::Nothing | Lowered::Tensor { .. } => false,
+        Lowered::Const { .. } | Lowered::Nothing | Lowered::Tensor { .. } | Lowered::Global(_) => {
+            false
+        }
     }
 }
 
@@ -462,6 +540,7 @@ pub(super) fn function(
             None
         }
         Lowered::Tensor { op, rank } => tensor_op(&mut out, *op, *rank, &args, m)?,
+        Lowered::Global(op) => Some(global::lower(&mut out, *op, &args, m)?),
     };
     out.ret(result, m)?;
     let Out { body, parts, .. } = out;
@@ -710,17 +789,37 @@ fn fp8_wide(out: &mut Out<'_>, t: DataType, b: Value, m: &mut Meter) -> Result<V
     out.air_call(name, op, f32t, &[i8t], &[b], m)
 }
 
-/// A tensor operand's fields, read once from its object ([`tensor`]).
+/// A tensor operand's fields, read once from its object: a `tensor_inline`'s ([`tensor`]), or a
+/// device tensor's slice's descriptor read from the slice's origin ([`global::slice`]).
 #[derive(Clone, Copy)]
 struct TensorView {
     space: AddrSpace,
     data: Value,
     extents: [Value; 2],
+    /// Element strides.
     strides: [Value; 2],
     elem: DataType,
 }
 
 impl TensorView {
+    /// The operand of `space` and element type `elem` whose object is `obj`, formed as `object`
+    /// says.
+    fn of(
+        out: &mut Out<'_>,
+        obj: Value,
+        (space, elem): (TensorSpace, DataType),
+        object: Option<DescriptorType>,
+        m: &mut Meter,
+    ) -> Result<TensorView, Error> {
+        match object {
+            Some(DescriptorType::Inline) => TensorView::read(out, obj, space, elem, m),
+            Some(DescriptorType::Offset) if space == TensorSpace::Device => {
+                TensorView::slice(out, obj, elem, m)
+            }
+            _ => Err(invariant("a lowered matmul2d tensor of another object")),
+        }
+    }
+
     fn read(
         out: &mut Out<'_>,
         obj: Value,
@@ -757,35 +856,127 @@ impl TensorView {
         })
     }
 
-    /// The element at tensor index `(i0, i1)`, widened, or zero past the extents (loaded only
-    /// within them).
-    fn element(
+    /// A device tensor's slice whose object ([`global::slice`]) is `obj`: the tensor seen from the
+    /// slice's origin `o`. Its data starts at element `o`, its extents are the tensor's less `o`
+    /// (so an index is past them exactly where the tensor's own index is), and its element
+    /// strides are 1 and dimension 1's byte stride over the element's size.
+    fn slice(
+        out: &mut Out<'_>,
+        obj: Value,
+        elem: DataType,
+        m: &mut Meter,
+    ) -> Result<TensorView, Error> {
+        let size = elem_bytes(elem).ok_or_else(|| invariant("a lowered element type"))?;
+        let i32t = out.int_ty(32, m)?;
+        let i64t = out.int_ty(64, m)?;
+        let device = out.ptr_ty(AddrSpace::Device, m)?;
+        let p = out.byte_gep_k(AddrSpace::Thread, obj, global::slice::ORIGIN, m)?;
+        let origin0 = out.load(i32t, p, 4, m)?;
+        let p = out.byte_gep_k(AddrSpace::Thread, obj, global::slice::ORIGIN + 4, m)?;
+        let origin1 = out.load(i32t, p, 4, m)?;
+        let p = out.byte_gep_k(AddrSpace::Thread, obj, global::slice::DESCRIPTOR, m)?;
+        let desc = out.load(device, p, 8, m)?;
+        let mut field = |off: u64, m: &mut Meter| -> Result<Value, Error> {
+            let p = out.byte_gep_k(AddrSpace::Device, desc, off, m)?;
+            out.load(i32t, p, 4, m)
+        };
+        let extents = [
+            field(global::extent_at(0), m)?,
+            field(global::extent_at(1), m)?,
+        ];
+        let bytes1 = field(global::stride_at(1), m)?;
+        let p = out.byte_gep_k(AddrSpace::Device, desc, global::field::DATA, m)?;
+        let data = out.load(device, p, 8, m)?;
+        let size32 = out.k32(
+            u32::try_from(size).map_err(|_| invariant("an element size"))?,
+            m,
+        )?;
+        let stride1 = out.i32op(BinOp::UDiv, bytes1, size32, m)?;
+        // The origin's byte offset: o0 * size + o1 * (dimension 1's byte stride).
+        let o0 = out.cast(CastOp::SExt, origin0, i64t, m)?;
+        let o1 = out.cast(CastOp::SExt, origin1, i64t, m)?;
+        let size64 = out.k64(size, m)?;
+        let b1 = out.cast(CastOp::ZExt, bytes1, i64t, m)?;
+        let x0 = out.bin(i64t, BinOp::Mul, o0, size64, m)?;
+        let x1 = out.bin(i64t, BinOp::Mul, o1, b1, m)?;
+        let off = out.bin(i64t, BinOp::Add, x0, x1, m)?;
+        let data = out.byte_gep(AddrSpace::Device, data, off, m)?;
+        let e0 = out.i32op(BinOp::Sub, extents[0], origin0, m)?;
+        let e1 = out.i32op(BinOp::Sub, extents[1], origin1, m)?;
+        let one = out.k32(1, m)?;
+        Ok(TensorView {
+            space: AddrSpace::Device,
+            data,
+            extents: [e0, e1],
+            strides: [one, stride1],
+            elem,
+        })
+    }
+
+    /// Whether tensor index `(i0, i1)` (each at least zero) is within the extents.
+    fn inside(
         self,
         out: &mut Out<'_>,
         (i0, i1): (Value, Value),
         m: &mut Meter,
     ) -> Result<Value, Error> {
-        let ty = wide_ty(out, self.elem, m)?;
-        let zero = wide_zero(out, self.elem, m)?;
         let in0 = out.icmp(IntPredicate::Slt, i0, self.extents[0], m)?;
         let in1 = out.icmp(IntPredicate::Slt, i1, self.extents[1], m)?;
         let i1t = out.int_ty(1, m)?;
-        let inside = out.bin(i1t, BinOp::And, in0, in1, m)?;
+        out.bin(i1t, BinOp::And, in0, in1, m)
+    }
+
+    /// The address of the element at tensor index `(i0, i1)`.
+    fn address(
+        self,
+        out: &mut Out<'_>,
+        (i0, i1): (Value, Value),
+        m: &mut Meter,
+    ) -> Result<Value, Error> {
         let size = elem_bytes(self.elem).ok_or_else(|| invariant("a lowered element type"))?;
+        let i64t = out.int_ty(64, m)?;
+        let mut off = out.k64(0, m)?;
+        for (i, s) in [(i0, self.strides[0]), (i1, self.strides[1])] {
+            let i = out.cast(CastOp::SExt, i, i64t, m)?;
+            let s = out.cast(CastOp::SExt, s, i64t, m)?;
+            let t = out.bin(i64t, BinOp::Mul, i, s, m)?;
+            off = out.bin(i64t, BinOp::Add, off, t, m)?;
+        }
+        let size = out.k64(size, m)?;
+        let off = out.bin(i64t, BinOp::Mul, off, size, m)?;
+        out.byte_gep(self.space, self.data, off, m)
+    }
+
+    /// The element at tensor index `(i0, i1)`, widened, or zero past the extents (loaded only
+    /// within them).
+    fn element(self, out: &mut Out<'_>, at: (Value, Value), m: &mut Meter) -> Result<Value, Error> {
+        let ty = wide_ty(out, self.elem, m)?;
+        let zero = wide_zero(out, self.elem, m)?;
+        let inside = self.inside(out, at, m)?;
         out.cond_value(inside, ty, zero, m, &mut |out, m| {
-            let i64t = out.int_ty(64, m)?;
-            let mut off = out.k64(0, m)?;
-            for (i, s) in [(i0, self.strides[0]), (i1, self.strides[1])] {
-                let i = out.cast(CastOp::SExt, i, i64t, m)?;
-                let s = out.cast(CastOp::SExt, s, i64t, m)?;
-                let t = out.bin(i64t, BinOp::Mul, i, s, m)?;
-                off = out.bin(i64t, BinOp::Add, off, t, m)?;
-            }
-            let size = out.k64(size, m)?;
-            let off = out.bin(i64t, BinOp::Mul, off, size, m)?;
-            let p = out.byte_gep(self.space, self.data, off, m)?;
+            let p = self.address(out, at, m)?;
             load_wide(out, self.elem, p, m)
         })
+    }
+}
+
+/// Store `v`, of [`wide_ty`] of `t`, at `ptr` as an element of `t`: a `half` is the float rounded
+/// to the nearest `half` (`fptrunc`).
+fn store_narrow(
+    out: &mut Out<'_>,
+    t: DataType,
+    v: Value,
+    ptr: Value,
+    m: &mut Meter,
+) -> Result<(), Error> {
+    match t {
+        DataType::Float32 | DataType::Int32 => out.store(v, ptr, 4, m),
+        DataType::Float16 => {
+            let half = out.ty(Type::Half, m)?;
+            let h = out.cast(CastOp::FPTrunc, v, half, m)?;
+            out.store(h, ptr, 2, m)
+        }
+        _ => Err(invariant("a lowered matmul2d destination type")),
     }
 }
 
@@ -801,19 +992,24 @@ enum Input {
 }
 
 impl Input {
-    /// The input of `form` at argument `at` of `args`, `layout` a cooperative one's.
+    /// The input of `form` at argument `at` of `args`, `object` how a tensor's is formed and
+    /// `layout` a cooperative one's.
     fn read(
         out: &mut Out<'_>,
         form: OperandForm,
         args: &[Value],
         at: usize,
-        layout: Option<Layout>,
+        (object, layout): (Option<DescriptorType>, Option<Layout>),
         m: &mut Meter,
     ) -> Result<Input, Error> {
         Ok(match form {
-            OperandForm::Tensor { space, elem } => {
-                Input::Tensor(TensorView::read(out, arg_at(args, at)?, space, elem, m)?)
-            }
+            OperandForm::Tensor { space, elem } => Input::Tensor(TensorView::of(
+                out,
+                arg_at(args, at)?,
+                (space, elem),
+                object,
+                m,
+            )?),
             OperandForm::Cooperative { elem } => Input::Cooperative {
                 storage: arg_at(args, at)?,
                 elem,
@@ -823,13 +1019,30 @@ impl Input {
     }
 }
 
-/// `run`: every destination element the thread holds is, for `k` ascending below the
-/// descriptor's `k`, `acc = fma(a, b, acc)` over floats (one rounding per step, the order
-/// Metal's sums were measured to take, with or without relaxed precision) and `acc += a * b` over
-/// integers (wrapping), from `acc = C` in `multiply_accumulate` mode and from zero in `multiply`
-/// mode (`+0` over floats), where `a` and `b` read zero past their tensors' extents. A
-/// cooperative input's element is another lane's, read with a shuffle every lane runs before any
-/// branch.
+/// One step of a product's sum: `fma(a, b, acc)` over floats (one rounding), `acc + a * b` over
+/// integers (wrapping).
+fn step(
+    out: &mut Out<'_>,
+    float: bool,
+    (a, b, acc): (Value, Value, Value),
+    m: &mut Meter,
+) -> Result<Value, Error> {
+    if float {
+        let f32t = out.ty(Type::Float, m)?;
+        out.intrinsic("llvm.fma.f32", f32t, &[f32t, f32t, f32t], &[a, b, acc], m)
+    } else {
+        let p = out.i32op(BinOp::Mul, a, b, m)?;
+        out.i32op(BinOp::Add, acc, p, m)
+    }
+}
+
+/// `run`: every destination element is, for `k` ascending below the descriptor's `k`, `acc =
+/// fma(a, b, acc)` over floats (one rounding per step, the order Metal's sums were measured to
+/// take, with or without relaxed precision) and `acc += a * b` over integers (wrapping), from
+/// `acc = C` in `multiply_accumulate` mode and from zero in `multiply` mode (`+0` over floats),
+/// where `a` and `b` read zero past their tensors' extents. A cooperative destination holds the
+/// elements of its layout ([`run_cooperative`]); a tensor destination's are spread over the
+/// scope's threads ([`run_into_tensor`]).
 fn run(
     out: &mut Out<'_>,
     r: &Run,
@@ -837,9 +1050,33 @@ fn run(
     lanes: Lanes,
     m: &mut Meter,
 ) -> Result<(), Error> {
+    match r.dest {
+        Some(l) => run_cooperative(out, r, l, args, lanes, m),
+        None => run_into_tensor(out, r, args, lanes, m),
+    }
+}
+
+/// [`run`] into a cooperative destination of layout `l`: each element the thread holds. A
+/// cooperative input's element is another lane's, read with a shuffle every lane runs before any
+/// branch.
+fn run_cooperative(
+    out: &mut Out<'_>,
+    r: &Run,
+    l: Layout,
+    args: &[Value],
+    lanes: Lanes,
+    m: &mut Meter,
+) -> Result<(), Error> {
     let [left_at, right_at, dest_at] = r.form.operand_args();
-    let a = Input::read(out, r.form.left, args, left_at, r.left, m)?;
-    let b = Input::read(out, r.form.right, args, right_at, r.right, m)?;
+    let a = Input::read(out, r.form.left, args, left_at, (r.objects[0], r.left), m)?;
+    let b = Input::read(
+        out,
+        r.form.right,
+        args,
+        right_at,
+        (r.objects[1], r.right),
+        m,
+    )?;
     let dest = arg_at(args, dest_at)?;
     let dest_ty = r.form.destination.elem();
     let acc_ty = wide_ty(out, dest_ty, m)?;
@@ -849,7 +1086,6 @@ fn run(
     };
     let (tl, tr) = (r.desc.transpose_left, r.desc.transpose_right);
     let accumulate = r.desc.mode == Mode::MultiplyAccumulate;
-    let l = r.dest;
     let lp = lane_place(&mut Emit { out, m }, lanes.lane)?;
     let cap = out.k32(l.capacity(), m)?;
     out.counted_loop(cap, &[], m, &mut |out, e, _, m| {
@@ -883,26 +1119,114 @@ fn run(
                 (Input::Cooperative { .. }, Some(v)) => v,
                 (Input::Cooperative { .. }, None) => return Err(invariant("a shuffled input")),
             };
-            let next = if float {
-                let f32t = out.ty(Type::Float, m)?;
-                out.intrinsic(
-                    "llvm.fma.f32",
-                    f32t,
-                    &[f32t, f32t, f32t],
-                    &[av, bv, *acc],
-                    m,
-                )?
-            } else {
-                let p = out.i32op(BinOp::Mul, av, bv, m)?;
-                out.i32op(BinOp::Add, *acc, p, m)?
-            };
-            Ok(vec![next])
+            Ok(vec![step(out, float, (av, bv, *acc), m)?])
         })?;
         let [acc] = acc.as_slice() else {
             return Err(invariant("a matmul2d accumulator"));
         };
         out.store(*acc, slot, 4, m)?;
         Ok(Vec::new())
+    })?;
+    Ok(())
+}
+
+/// The tensor operand of `form`, its object formed as `object`, at argument `at` of `args`.
+fn tensor_operand(
+    out: &mut Out<'_>,
+    (form, object): (OperandForm, Option<DescriptorType>),
+    args: &[Value],
+    at: usize,
+    m: &mut Meter,
+) -> Result<TensorView, Error> {
+    let OperandForm::Tensor { space, elem } = form else {
+        return Err(invariant("a cooperative operand of a run into a tensor"));
+    };
+    TensorView::of(out, arg_at(args, at)?, (space, elem), object, m)
+}
+
+/// [`run`] into a tensor: thread `t = 32 * simdgroup + lane` of the scope's `T` threads computes
+/// the tile's elements `t`, `t + T`, `t + 2T`, … (row-major over the `m x n` tile: element `e`
+/// at row `e / n` and column `e % n`, the destination's index `(column, row)`) that lie within
+/// the destination's extents, and stores each as the destination's element type; nothing else of
+/// the destination is read or written. A dynamic `k` is the left input's (the extent of its
+/// dimension 0, none below zero), and `b` past the right input's extents reads zero. A thread of
+/// a simdgroup past the scope's computes nothing: the measured kernels dispatch threadgroups of
+/// exactly the scope's threads.
+fn run_into_tensor(
+    out: &mut Out<'_>,
+    r: &Run,
+    args: &[Value],
+    lanes: Lanes,
+    m: &mut Meter,
+) -> Result<(), Error> {
+    let [left_at, right_at, dest_at] = r.form.operand_args();
+    let a = tensor_operand(out, (r.form.left, r.objects[0]), args, left_at, m)?;
+    let b = tensor_operand(out, (r.form.right, r.objects[1]), args, right_at, m)?;
+    let c = tensor_operand(out, (r.form.destination, r.objects[2]), args, dest_at, m)?;
+    let dest_ty = r.form.destination.elem();
+    let acc_ty = wide_ty(out, dest_ty, m)?;
+    let float = !dest_ty.is_integer();
+    let tr = r.desc.transpose_right;
+    let accumulate = r.desc.mode == Mode::MultiplyAccumulate;
+    let i32t = out.int_ty(32, m)?;
+    let zero = out.k32(0, m)?;
+    let k_n = match r.desc.k {
+        Inner::Static(k) => out.k32(k, m)?,
+        Inner::Dynamic => {
+            let below = out.icmp(IntPredicate::Slt, a.extents[0], zero, m)?;
+            out.select(i32t, below, zero, a.extents[0], m)?
+        }
+    };
+    let n = r.desc.n;
+    let tile = r
+        .desc
+        .m
+        .checked_mul(n)
+        .ok_or_else(|| invariant("a run's tile"))?;
+    let threads = 32 * r.simdgroups;
+    let t = out.i32k(BinOp::Shl, lanes.simdgroup, 5, m)?;
+    let t = out.i32op(BinOp::Add, t, lanes.lane, m)?;
+    let threads_k = out.k32(threads, m)?;
+    let ours = out.icmp(IntPredicate::Ult, t, threads_k, m)?;
+    out.cond_value(ours, i32t, zero, m, &mut |out, m| {
+        let rounds = out.k32(tile.div_ceil(threads), m)?;
+        out.counted_loop(rounds, &[], m, &mut |out, j, _, m| {
+            let e = out.i32k(BinOp::Mul, j, threads, m)?;
+            let e = out.i32op(BinOp::Add, e, t, m)?;
+            let tile_k = out.k32(tile, m)?;
+            let in_tile = out.icmp(IntPredicate::Ult, e, tile_k, m)?;
+            out.cond_value(in_tile, i32t, zero, m, &mut |out, m| {
+                let row = out.i32k(BinOp::UDiv, e, n, m)?;
+                let col = out.i32k(BinOp::URem, e, n, m)?;
+                let inside = c.inside(out, (col, row), m)?;
+                out.cond_value(inside, i32t, zero, m, &mut |out, m| {
+                    let slot = c.address(out, (col, row), m)?;
+                    let start = if accumulate {
+                        load_wide(out, dest_ty, slot, m)?
+                    } else {
+                        // From `+0` over floats, as into a cooperative destination.
+                        wide_zero(out, dest_ty, m)?
+                    };
+                    let acc =
+                        out.counted_loop(k_n, &[(acc_ty, start)], m, &mut |out, k, carried, m| {
+                            let [acc] = carried else {
+                                return Err(invariant("a matmul2d accumulator"));
+                            };
+                            let av = a.element(out, (k, row), m)?;
+                            let bv = b.element(out, if tr { (k, col) } else { (col, k) }, m)?;
+                            Ok(vec![step(out, float, (av, bv, *acc), m)?])
+                        })?;
+                    let [acc] = acc.as_slice() else {
+                        return Err(invariant("a matmul2d accumulator"));
+                    };
+                    store_narrow(out, dest_ty, *acc, slot, m)?;
+                    Ok(zero)
+                })?;
+                Ok(zero)
+            })?;
+            Ok(Vec::new())
+        })?;
+        Ok(zero)
     })?;
     Ok(())
 }
@@ -971,5 +1295,10 @@ fn tensor_op(
         Tensor::InitStrided { .. } => tensor::init(out, args, rank, m).map(|()| None),
         Tensor::Slice => tensor::copy(out, args, rank, m).map(|()| None),
         Tensor::DescriptorSize => Err(invariant("a tensor size lowered as a body")),
+        Tensor::GlobalDataPointer { .. }
+        | Tensor::GlobalExtent { .. }
+        | Tensor::GlobalStride { .. } => Err(invariant(
+            "a device tensor operation lowered as an object's",
+        )),
     }
 }

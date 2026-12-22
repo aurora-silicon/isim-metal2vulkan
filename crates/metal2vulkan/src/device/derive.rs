@@ -212,6 +212,9 @@ fn derive_fields(desc: &DeviceDescription) -> ProfileFields {
         demote_to_helper: has(VkFeature::ShaderDemoteToHelperInvocation),
         terminate_invocation: has(VkFeature::ShaderTerminateInvocation),
         pixel_interlock: has(VkFeature::FragmentShaderPixelInterlock),
+        // One interlock per device: the sample one only where the pixel one is missing.
+        sample_interlock: has(VkFeature::FragmentShaderSampleInterlock)
+            && !has(VkFeature::FragmentShaderPixelInterlock),
         barycentric: has(VkFeature::FragmentShaderBarycentric),
         stencil_export: ext(VkExtension::ExtShaderStencilExport),
         sample_rate_shading: has(VkFeature::SampleRateShading),

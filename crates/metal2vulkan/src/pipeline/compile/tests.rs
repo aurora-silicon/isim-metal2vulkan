@@ -3008,6 +3008,63 @@ fn the_interface_states_what_the_function_reaches_beyond_its_bound_slots() {
     }
 }
 
+/// `Device::kernel_unbound_accesses` answers, lowering nothing, what the compile of the same
+/// kernel states in its interface: for kernels that reach nothing past their bound slots
+/// (`rd_touch`), an argument buffer's texture (`argument_buffer_read`,
+/// `argument_buffer_array_write`) and memory through an address they load from a buffer
+/// (`ob2_loaded_pointer`).
+#[test]
+fn the_unbound_query_answers_what_the_compile_states() {
+    use crate::pipeline::{StageEntries, UnboundAccesses};
+    let p = crate::pipeline::testing::profile("lavapipe").expect("profile");
+    let dev = device("lavapipe");
+    let mut kernels = 0;
+    let mut answers = std::collections::BTreeSet::new();
+    for (stem, entry) in [
+        ("resident_draws", "rd_touch"),
+        ("handles", "select_read"),
+        ("handles", "argument_buffer_read"),
+        ("handles", "argument_buffer_array_write"),
+        ("ob2_loaded_pointer", "ob2_loaded_pointer"),
+        ("resident_draws", "rd_tally_fragment"),
+    ] {
+        let Some(bc) = fixture(stem) else {
+            return;
+        };
+        let a = crate::pipeline::testing::compile(&bc, entry, &p)
+            .unwrap_or_else(|e| panic!("{entry}: {e}"));
+        if a.interface.stage != crate::pipeline::sym::Stage::Kernel {
+            continue;
+        }
+        let lib = Library::from_air(&bc).unwrap_or_else(|e| panic!("{entry}: {e}"));
+        let f = FunctionDescriptor::new(lib.function(entry).unwrap_or_else(|e| panic!("{e}")));
+        let got = dev
+            .kernel_unbound_accesses(
+                &f,
+                &LoweringInputs::new(),
+                &Budget::standard(),
+                &StageEntries::new(),
+            )
+            .unwrap_or_else(|e| panic!("{entry}: {e}"));
+        let i = &a.interface;
+        let stated = UnboundAccesses {
+            reads: i.reads_unbound_resources,
+            writes: i.writes_unbound_resources,
+            storage_textures: i.unbound_storage_textures,
+            handles: i.reaches_unbound_handles,
+        };
+        assert_eq!(got, stated, "{entry}");
+        kernels += 1;
+        answers.insert((got.reads, got.writes));
+    }
+    // Kernels on both sides: one ordered by its slots alone, one that writes through an address.
+    assert!(kernels >= 3, "{kernels} kernels");
+    assert!(
+        answers.contains(&(false, false)) && answers.contains(&(true, true)),
+        "{answers:?}"
+    );
+}
+
 /// Each function of `unbound_handles` reaches a resource through a handle an argument buffer holds
 /// without a texel read or write through a texture loaded from it: a sampler beside a bound
 /// texture, a width query, a null test (of the handle, and of it merged with the null texture), a

@@ -41,7 +41,7 @@ use crate::pipeline::artifact::{
 use crate::pipeline::compile::key::{function_key, pipeline_key, queried_render_descriptor_key};
 use crate::pipeline::compile::{
     compile_stage, compile_stage_from, dynamic_order, guarded, kernel_observes_partition,
-    linked_keys, primitive_id_varying_on, reads_primitive_id_varying, stage_inputs,
+    kernel_unbound, linked_keys, primitive_id_varying_on, reads_primitive_id_varying, stage_inputs,
     vertex_push_end, widened_varyings, FragmentPass, InputsFrom, RawIndices, StageEntries,
     NO_PRIMITIVE_VARYINGS, NO_WIDENED_VARYINGS,
 };
@@ -51,6 +51,7 @@ use crate::pipeline::descriptor::{
 };
 use crate::pipeline::facts::RuntimeFact;
 use crate::pipeline::graphics::GraphicsState;
+use crate::pipeline::interface::UnboundAccesses;
 use crate::pipeline::link::tessellation::{note_evaluation_stage, synthesized_stages};
 use crate::pipeline::link::{link, LinkInputs, Linked, RenderLinkInputs};
 use crate::pipeline::lower_inputs::LoweringInputs;
@@ -254,6 +255,34 @@ impl Device {
     ) -> Result<bool, Error> {
         let mut m = Meter::new(b);
         kernel_observes_partition(f, InputsFrom::Given(inp), entries, &mut m)
+    }
+
+    /// What the kernel `f` reads and writes through anything but its bound slots under `inp`
+    /// ([`UnboundAccesses`]): the facts the compile of the same kernel under the same inputs
+    /// states in its interface, without lowering it. A consumer that runs the kernel's AIR through
+    /// another compiler orders its dispatches by them as it orders a translation's.
+    ///
+    /// It decodes and specializes the kernel's AIR under `b`, reading the stage's specialized
+    /// entry from `entries` as [`Device::kernel_observes_partition`] does, and plans its memory
+    /// on this device's profile.
+    ///
+    /// Refused by the decode's, the specialization's and the memory plan's own errors.
+    pub fn kernel_unbound_accesses(
+        &self,
+        f: &FunctionDescriptor,
+        inp: &LoweringInputs,
+        b: &Budget,
+        entries: &StageEntries,
+    ) -> Result<UnboundAccesses, Error> {
+        let mut m = Meter::new(b);
+        let p = self.profile();
+        let u = kernel_unbound(f, InputsFrom::Given(inp), entries, p, &mut m)?;
+        Ok(UnboundAccesses {
+            reads: u.reads,
+            writes: u.writes,
+            storage_textures: u.storage_textures,
+            handles: u.handles,
+        })
     }
 
     /// The key of the compute pipeline `d` (no decode).

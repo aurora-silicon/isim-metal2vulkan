@@ -67,11 +67,11 @@ pub(crate) enum Free {
     Pipeline(vk::Pipeline),
     /// The shader module of a dropped pipeline state.
     ShaderModule(vk::ShaderModule),
-    /// A dropped texture's views, image and memory: its place is freed, or its allocation of its
-    /// own with the blocks gauge; a drawable's views alone, its image being the consumer's
-    /// swapchain's. The textures gauge falls with it.
+    /// A dropped texture's views (sampled, storage and 64-bit atomic), image and memory: its place
+    /// is freed, or its allocation of its own with the blocks gauge; a drawable's views alone, its
+    /// image being the consumer's swapchain's. The textures gauge falls with it.
     Texture {
-        views: [Option<vk::ImageView>; 2],
+        views: [Option<vk::ImageView>; 3],
         image: vk::Image,
         backing: Backing,
     },
@@ -226,7 +226,7 @@ pub(crate) unsafe fn free_backing(core: &Core, backing: Backing) {
             };
         }
         Backing::Placed(place) => core.places.release(core, place),
-        Backing::InBlock | Backing::Drawable => {}
+        Backing::InBlock | Backing::Drawable | Backing::Sparse => {}
     }
 }
 

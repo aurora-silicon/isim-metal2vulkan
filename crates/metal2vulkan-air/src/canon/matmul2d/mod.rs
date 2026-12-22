@@ -25,16 +25,29 @@
 //!   of the same value, as Metal reads it: e4m3 has no infinity or NaN (`0x7F` is 480), and an
 //!   e5m2 NaN reads as the quiet NaN `0x7FC00000`. The body widens it by an `air.convert` of the
 //!   tensor's format (`Fp8::TensorE4M3`, `Fp8::TensorE5M2`).
+//! - **`run` into a tensor** (a `tensor_inline` or a device tensor's slice) computes each element
+//!   of the tile within the destination's extents by the same sum, spread over the scope's
+//!   threads, and stores it as the destination's element type (a `half` rounded to nearest once,
+//!   from the float sum). This is modeled as the isim suite's `modern_tensor_ops_matmul_*`
+//!   kernels use it: `half` into `float`, `float` into `float`, and `half` into `half`, tensor
+//!   inputs, the left input not transposed, without relaxed precision, and `k` constant or
+//!   dynamic (the left input's extent). Their checks (integer values, exact in any order and
+//!   either rounding) read every element of the tile within the extents and none past them.
+//!
+//! - **Device tensors** (`air.*_global_tensor`) read the descriptor a `tensor<device T, …>`
+//!   argument is bound to ([`global`]); a `run` reads it through a slice ([`global::slice`]).
 //!
 //! A call this does not model stays a call. If one survives SCCP, [`refuse_left`] refuses the
 //! kernel as `Unsupported{Tensors, NotImplemented}`, naming what is not modeled: a shape or
-//! simdgroup count no probe measured, a transposed cooperative left input, a tensor destination,
-//! a dynamic `k`, a tensor other than `tensor_inline`, an element type outside the measured ones,
-//! a product of 8-bit floats over another descriptor, relaxed precision, more simdgroups, or a
-//! cooperative input,
-//! the forms `get_element_index`, the copies, conversions, reductions, the single-thread runs, a
-//! `_v2` run's tensor with scale factors or a static extent, and any stage but a kernel.
+//! simdgroup count no probe measured, a transposed cooperative left input, a dynamic `k` into a
+//! cooperative destination, a tensor other than `tensor_inline` or a device tensor's slice, an
+//! element type outside the measured ones, a product of 8-bit floats over another descriptor,
+//! relaxed precision, more simdgroups, or a cooperative input, a `run` into a tensor beyond the
+//! forms above, the forms `get_element_index`, the copies, conversions, reductions, the
+//! single-thread runs, a `_v2` run's tensor with scale factors or a static extent, and any stage
+//! but a kernel.
 
+mod global;
 mod layout;
 mod synth;
 mod tensor;
@@ -49,7 +62,7 @@ use crate::error::{DiagName, Location};
 use crate::intrinsics::{AirIntrinsic, LlvmIntrinsic, Tensor};
 use crate::ir::{
     ArgIdx, BinOp, Body, Call, Callee, CastOp, Const, FastMath, FuncId, Idx, InstId, InstKind,
-    ModuleParts, Section, TailKind, Type, TypeId, Value,
+    ModuleParts, Section, TailKind, Type, TypeId, TypeLayouts, Value,
 };
 use crate::tensor_ops::{Descriptor, MatMul2dFn, DESCRIPTOR_BYTES, RESERVED_INDEX};
 
@@ -377,6 +390,30 @@ fn descriptor_copies(body: &Body, parts: &ModuleParts, m: &mut Meter) -> Result<
     Ok(copies)
 }
 
+/// The type layouts [`global::is_slice`] reads, when `body` calls a `run` (whose device tensor
+/// slices it checks), and the bytes they charged.
+fn run_layouts(
+    body: &Body,
+    parts: &ModuleParts,
+    m: &mut Meter,
+) -> Result<(Option<TypeLayouts>, usize), Error> {
+    let mut runs = false;
+    for inst in body.insts.values() {
+        m.tick(1)?;
+        runs |= matches!(
+            site(parts, &inst.kind),
+            Some((Site::MatMul(MatMul2dFn::Run(_)), _))
+        );
+    }
+    if !runs {
+        return Ok((None, 0));
+    }
+    let before = m.ledger();
+    let layouts = TypeLayouts::new(&parts.data_layout, &parts.types, m)?;
+    let bytes = usize::try_from(m.ledger().saturating_sub(before)).unwrap_or(usize::MAX);
+    Ok((Some(layouts), bytes))
+}
+
 /// The bytes [`expand`] charges per parameter of a function's key.
 const KEY_BYTES: usize = std::mem::size_of::<(TypeId, Option<Value>)>();
 
@@ -414,9 +451,13 @@ fn classify(
     call: &Call,
     kernel: bool,
     copies: &Copies,
+    (elements, layouts): (&global::Elements, Option<&TypeLayouts>),
 ) -> Result<Lowered, Error> {
     let ev = |v: Value| eval(body, parts, v);
     let lowered = match s {
+        Site::Tensor(t) if global::is_global(t) => {
+            Lowered::Global(global::form(t, call, parts, &ev, elements)?)
+        }
         Site::Tensor(t) => {
             let null = |v: Value| tensor::is_null(&parts.consts, v);
             let rank = tensor::form(t, &call.args, &ev, &null).ok_or_else(|| {
@@ -452,7 +493,8 @@ fn classify(
                 .args
                 .first()
                 .and_then(|&v| descriptor_at(parts, v, copies));
-            Lowered::Run(Run::of_call(form, &call.args, desc, &ev, &storage)?)
+            let slice = |v: Value| layouts.is_some_and(|l| global::is_slice(body, parts, l, v));
+            Lowered::Run(Run::of_call(form, &call.args, desc, &ev, &storage, &slice)?)
         }
         Site::MatMul(f) => {
             let h = Helper::of_call(f, &call.args, &ev)?;
@@ -497,13 +539,23 @@ pub(super) fn expand(
     }
     let kernel = matches!(ep.stage, Stage::Kernel { .. });
     let copies = descriptor_copies(&body, parts, m)?;
+    let elements = global::elements(&body, parts, m)?;
+    let (layouts, layout_bytes) = run_layouts(&body, parts, m)?;
     let mut plans = Vec::new();
     for (id, inst) in body.insts.iter() {
         m.tick(1)?;
         let Some((s, call)) = site(parts, &inst.kind) else {
             continue;
         };
-        let plan = match classify(&body, parts, s, call, kernel, &copies) {
+        let plan = match classify(
+            &body,
+            parts,
+            s,
+            call,
+            kernel,
+            &copies,
+            (&elements, layouts.as_ref()),
+        ) {
             Ok(l) => Plan::Lower(l),
             Err(Error::Unsupported(_)) => Plan::Leave,
             Err(e) => return Err(e),
@@ -537,6 +589,9 @@ pub(super) fn expand(
     drop(read_left);
     m.release(copies.len() * OBJECT_BYTES);
     drop(copies);
+    global::release(elements, m);
+    drop(layouts);
+    m.release(layout_bytes);
 
     // The lane parameters, appended to the entry's.
     let func = ep.func;
@@ -712,6 +767,8 @@ pub(super) fn refuse_left(
     }
     let kernel = matches!(stage, Stage::Kernel { .. });
     let mut copies = None;
+    let elements = global::elements(body, parts, m)?;
+    let (layouts, layout_bytes) = run_layouts(body, parts, m)?;
     let mut first = None;
     for (b, block) in body.blocks.iter() {
         for i in block.inst_ids() {
@@ -726,7 +783,15 @@ pub(super) fn refuse_left(
                 .as_ref()
                 .ok_or_else(|| invariant("descriptor copies"))?;
             let at = Location::function(name.clone(), Some(b.raw()), Some(i.raw()));
-            match classify(body, parts, s, call, kernel, copies) {
+            match classify(
+                body,
+                parts,
+                s,
+                call,
+                kernel,
+                copies,
+                (&elements, layouts.as_ref()),
+            ) {
                 Err(Error::Unsupported(u)) => return Err(Error::Unsupported(u.at(at))),
                 Err(e) => return Err(e),
                 Ok(_) => {
@@ -735,6 +800,9 @@ pub(super) fn refuse_left(
             }
         }
     }
+    drop(layouts);
+    m.release(layout_bytes);
+    global::release(elements, m);
     match first {
         Some(at) => match synth::refuse("a matmul2d call whose arguments only SCCP makes known") {
             Error::Unsupported(u) => Err(Error::Unsupported(u.at(at))),

@@ -47,6 +47,16 @@
 //! `PushField::TextureLevelBase` names ([`Arrays::place_levels`]); the run is null again and free
 //! once the texture is released and its work retired. No grant and no resource ID reaches them.
 //!
+//! On a device with 64-bit image atomics (`floor::Capabilities::image_int64_atomics`) the
+//! storage-texture array then holds 65,536 64-bit atomic elements, from
+//! `pipeline::INT64_ATOMIC_ELEMENTS`: element `INT64_ATOMIC_ELEMENTS + i` is the `R64_UINT`
+//! storage view of the texture at index `i` where it is an `RG32Uint` texture of shader-atomic
+//! usage whose image takes that view (`crate::texture`'s `Plan::int64_atomics`), written and
+//! nulled with the texture's other elements, and a null descriptor elsewhere, which a `ulong`
+//! texture's `atomic_min` or `atomic_max` reaches through a slot bound to another texture: it
+//! drops the update and reads 0. A texture view's element is null. No grant and no resource ID
+//! reaches them. A device without the atomics holds none.
+//!
 //! Set 2 is the second-plane array (`pipeline::SECOND_PLANE_SET`), on a device whose limits hold
 //! it beside set 1 (`DeviceProfile::second_planes`): binding 0, 65,536 sampled images, element `i`
 //! the sampled view of the second plane of the texture at index `i` whose format Metal holds in
@@ -77,10 +87,60 @@ use crate::floor::{
 use crate::Device;
 use ash::vk;
 use metal2vulkan::device::KERNEL_BUFFER_BINDINGS;
-use metal2vulkan::pipeline::{INPUT_ATTACHMENT_SET, IN_PLACE_COLORS, SECOND_PLANE_SET};
+use metal2vulkan::pipeline::{
+    INPUT_ATTACHMENT_SET, INT64_ATOMIC_ELEMENTS, IN_PLACE_COLORS, SECOND_PLANE_SET,
+};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Mutex;
+
+/// The private native driver's own copy of the texture and sampler arrays, where that driver is
+/// the selected one (`crate::render::private_icd`): Apple-compiled argument-buffer stages index
+/// its heaps with a resource ID's low word, as shaders index set 1 (`hk_isim_heap.h` in that
+/// driver). Each sampled texture element and each sampler index's element is placed there as it
+/// is written here, under the same lock and owner; a sampler with its state's `SamplerWord`,
+/// which the driver applies as it does a bound sampler's.
+#[derive(Clone, Copy)]
+struct NativeHeap {
+    texture: HeapTextureFn,
+    sampler: HeapSamplerFn,
+}
+
+/// `isim_heap_texture`: places a sampled element's view at a texture heap index.
+type HeapTextureFn = unsafe extern "C" fn(vk::Device, u32, vk::ImageView) -> bool;
+/// `isim_heap_sampler`: places a sampler and its `SamplerWord` at a sampler heap index.
+type HeapSamplerFn = unsafe extern "C" fn(vk::Device, u32, vk::Sampler, u32) -> bool;
+
+impl NativeHeap {
+    #[cfg(unix)]
+    fn find() -> Option<NativeHeap> {
+        let icd = crate::render::private_icd()?;
+        // SAFETY: NOLOAD only finds the ICD the loader already opened, which keeps it live
+        // while the device is; the symbols are that driver's, of these signatures.
+        unsafe {
+            let handle = libc::dlopen(icd.as_ptr(), libc::RTLD_NOW | libc::RTLD_NOLOAD);
+            if handle.is_null() {
+                return None;
+            }
+            let texture = libc::dlsym(handle, c"isim_heap_texture".as_ptr());
+            let sampler = libc::dlsym(handle, c"isim_heap_sampler".as_ptr());
+            libc::dlclose(handle);
+            if texture.is_null() || sampler.is_null() {
+                return None;
+            }
+            Some(NativeHeap {
+                texture: std::mem::transmute::<*mut libc::c_void, HeapTextureFn>(texture),
+                sampler: std::mem::transmute::<*mut libc::c_void, HeapSamplerFn>(sampler),
+            })
+        }
+    }
+
+    /// None off unix, where no private ICD is loaded (`render::agx` is unix-only).
+    #[cfg(not(unix))]
+    fn find() -> Option<NativeHeap> {
+        None
+    }
+}
 
 /// A sampled element's view and the layout its image is in whenever work samples it.
 pub(crate) type Sampled = (vk::ImageView, vk::ImageLayout);
@@ -99,6 +159,19 @@ pub(crate) const STORAGE_TEXELS_BINDING: u32 = 6;
 
 /// The elements of the sampled-texture array: the textures' and their second elements'.
 pub(crate) const SAMPLED_ELEMENTS: u32 = 2 * TEXTURES;
+
+// The 64-bit atomic elements start past the storage-texture array's textures and level elements,
+// where the translator indexes them.
+const _: () = assert!(INT64_ATOMIC_ELEMENTS == TEXTURES + LEVEL_ELEMENTS);
+
+/// The elements of the storage-texture array: its textures and level elements, then, where `wide`
+/// (`floor::Capabilities::image_int64_atomics`), its 64-bit atomic elements, one per texture.
+pub(crate) fn storage_elements(wide: bool) -> u32 {
+    match wide {
+        true => INT64_ATOMIC_ELEMENTS + TEXTURES,
+        false => TEXTURES + LEVEL_ELEMENTS,
+    }
+}
 
 /// The element list of an index's every element at its array's default.
 const DEFAULTS: [(usize, Option<vk::Sampler>); SAMPLER_ARRAYS as usize] =
@@ -365,27 +438,33 @@ pub(crate) struct Arrays {
     /// integer texture, as last written: a default, or a sampler the index's owner holds, so a
     /// handle here is never one destroyed. Written under the grants' lock.
     samplers: Mutex<Box<[[vk::Sampler; SAMPLER_ARRAYS as usize]]>>,
+    /// The native driver's heaps, where it is the selected driver.
+    heap: Option<NativeHeap>,
+    /// The storage-texture array holds the 64-bit atomic elements (`INT64_ATOMIC_ELEMENTS`).
+    wide: bool,
 }
 
 impl Arrays {
     /// Makes set 1 and writes every element its default. Set 0's layout holds `buffers` bindings
     /// of a kernel's buffers ([`buffer_bindings`]); none, empty. With `planes`, it makes set 2's
     /// layout, the second-plane array's, and no set of it. With `inputs`, it makes set 3's layout,
-    /// the input attachments', and an empty set 2 layout where it makes no set 2 layout.
+    /// the input attachments', and an empty set 2 layout where it makes no set 2 layout. With
+    /// `wide`, the storage-texture array holds the 64-bit atomic elements.
     ///
     /// # Safety
     ///
     /// `device` is live and was made with the floor's features, `nullDescriptor` and the
-    /// update-after-bind features among them, and with `planes` its limits hold the second-plane
-    /// array beside set 1's.
+    /// update-after-bind features among them, with `planes` its limits hold the second-plane
+    /// array beside set 1's, and with `wide` it was made with `shaderImageInt64Atomics` and its
+    /// limits hold the 64-bit atomic elements (`floor::Capabilities::image_int64_atomics`).
     pub(crate) unsafe fn new(
         device: &ash::Device,
         counters: &Counters,
-        (buffers, planes, inputs): (u32, bool, bool),
+        (buffers, planes, inputs, wide): (u32, bool, bool, bool),
     ) -> Result<Arrays, Error> {
         let mut made = Made::default();
         // SAFETY: the caller's contract; what was made is destroyed where a later step fails.
-        let arrays = unsafe { made.make(device, counters, (buffers, planes, inputs)) };
+        let arrays = unsafe { made.make(device, counters, (buffers, planes, inputs, wide)) };
         if arrays.is_err() {
             // SAFETY: nothing else holds what was made.
             unsafe { made.destroy(device, counters) };
@@ -490,9 +569,10 @@ impl Arrays {
     ///
     /// Each view is live and of the device, of an image in that layout whenever work uses it,
     /// `looped` only where the set was made with the second elements and the image has the
-    /// feedback usage, `plane` only where the device holds the second-plane array, and where it
-    /// displaces, no work in flight uses the index's elements (the consumer's duty: Vulkan does
-    /// not define that write).
+    /// feedback usage, `plane` only where the device holds the second-plane array, `int64` only
+    /// where the set holds the 64-bit atomic elements and the view is an `R64_UINT` storage view,
+    /// and where it displaces, no work in flight uses the index's elements (the consumer's duty:
+    /// Vulkan does not define that write).
     pub(crate) unsafe fn place_texture(
         &self,
         device: &ash::Device,
@@ -500,6 +580,7 @@ impl Arrays {
         index: u32,
         (sampled, storage, plane): (Option<Sampled>, Option<vk::ImageView>, Option<Sampled>),
         looped: Option<vk::ImageView>,
+        int64: Option<vk::ImageView>,
     ) -> Result<Owner, Error> {
         // Set 2 before the index, so that a failure to make it places nothing.
         let planes = match plane {
@@ -522,9 +603,15 @@ impl Arrays {
                 )
             }),
         };
+        // Its 64-bit atomic element, where the set holds them: its view, or null where it
+        // displaced another texture.
+        let int64 = int64.or(displaced.then(vk::ImageView::null));
         // SAFETY: the caller's contract; the texture owns the index, and the lock is held.
         unsafe {
             self.write_texture(device, index, sampled, storage, second);
+            if let Some(view) = int64.filter(|_| self.wide) {
+                self.write_int64(device, index, view);
+            }
             match (plane, planes) {
                 (Some(plane), Some(set)) => write_plane(device, set, index, plane),
                 (None, _) if displaced => self.null_plane(device, index),
@@ -572,6 +659,9 @@ impl Arrays {
                 let second = Some((null, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL));
                 self.write_texture(device, index, None, Some(null), second);
                 self.null_plane(device, index);
+                if self.wide {
+                    self.write_int64(device, index, null);
+                }
             }
         }
         Ok(owner)
@@ -685,6 +775,9 @@ impl Arrays {
             unsafe {
                 self.write_texture(device, index, None, Some(null), second);
                 self.null_plane(device, index);
+                if self.wide {
+                    self.write_int64(device, index, null);
+                }
             }
             counters.fall(Gauge::DescriptorSlots);
         }
@@ -735,6 +828,11 @@ impl Arrays {
             // SAFETY: the caller's contract.
             unsafe { self.write_second(device, index, second) };
         }
+        if let Some(heap) = self.heap {
+            // SAFETY: the caller's contract; the driver copies the view's descriptor. An index
+            // it does not hold answers false, and no Apple-compiled stage reaches it.
+            unsafe { (heap.texture)(device.handle(), index, view) };
+        }
         let writes = [
             write(
                 self.set,
@@ -778,6 +876,35 @@ impl Arrays {
         // update-unused-while-pending, the element is the index's owner's alone, and a null image
         // view is a null descriptor under `nullDescriptor`.
         unsafe { device.update_descriptor_sets(&[write], &[]) };
+        if let Some(heap) = self.heap {
+            // SAFETY: as `write_texture`'s placement.
+            unsafe { (heap.texture)(device.handle(), index + TEXTURES, view) };
+        }
+    }
+
+    /// Writes texture `index`'s 64-bit atomic element, the storage-texture array's at `index` plus
+    /// [`INT64_ATOMIC_ELEMENTS`], with `view`, in the general layout: a null descriptor where the
+    /// view is null.
+    ///
+    /// # Safety
+    ///
+    /// As [`Arrays::write_texture`]'s, the grants' lock held for the index's owner, and the set
+    /// holds the 64-bit atomic elements.
+    unsafe fn write_int64(&self, device: &ash::Device, index: u32, view: vk::ImageView) {
+        let info = [vk::DescriptorImageInfo::default()
+            .image_view(view)
+            .image_layout(vk::ImageLayout::GENERAL)];
+        let write = write(
+            self.set,
+            STORAGE_BINDING,
+            vk::DescriptorType::STORAGE_IMAGE,
+            &info,
+        )
+        .dst_array_element(INT64_ATOMIC_ELEMENTS + index);
+        // SAFETY: the caller's contract; the binding is update-after-bind and
+        // update-unused-while-pending, the element is the index's owner's alone, and a null image
+        // view is a null descriptor under `nullDescriptor`.
+        unsafe { device.update_descriptor_sets(&[write], &[]) };
     }
 
     /// Places a sampler state or a constexpr sampler at `index` ([`Grants::place`]) and writes its
@@ -800,10 +927,11 @@ impl Arrays {
         counters: &Counters,
         index: u32,
         elements: &[(usize, Option<vk::Sampler>)],
+        word: u32,
     ) -> Result<Owner, Error> {
         let mut grants = lock(&self.grants);
         // SAFETY: the caller's contract, and the lock is held.
-        unsafe { self.place_samplers_locked(&mut grants, device, counters, index, elements) }
+        unsafe { self.place_samplers_locked(&mut grants, device, counters, index, elements, word) }
     }
 
     /// One more pipeline state numbers the constexpr sampler of `owner` at `index`. Where the
@@ -827,15 +955,16 @@ impl Arrays {
         (index, owner): (u32, Owner),
         added: &[(usize, Option<vk::Sampler>)],
         all: &[(usize, Option<vk::Sampler>)],
+        word: u32,
     ) -> Result<Owner, Error> {
         let mut grants = lock(&self.grants);
         if grants.owns(IndexClass::Sampler, index, owner) {
             // SAFETY: the caller's contract; the object owns the index, and the lock is held.
-            unsafe { self.write_samplers(device, counters, index, added) };
+            unsafe { self.write_samplers(device, counters, index, added, word) };
             return Ok(owner);
         }
         // SAFETY: the caller's contract, and the lock is held.
-        unsafe { self.place_samplers_locked(&mut grants, device, counters, index, all) }
+        unsafe { self.place_samplers_locked(&mut grants, device, counters, index, all, word) }
     }
 
     /// [`Arrays::place_samplers`] under the grants' lock, `grants`.
@@ -850,6 +979,7 @@ impl Arrays {
         counters: &Counters,
         index: u32,
         elements: &[(usize, Option<vk::Sampler>)],
+        word: u32,
     ) -> Result<Owner, Error> {
         let Placed { owner, displaced } = grants.place(IndexClass::Sampler, index)?;
         if !displaced {
@@ -865,7 +995,7 @@ impl Arrays {
             );
         }
         // SAFETY: the caller's contract; the object owns the index, and the lock is held.
-        unsafe { self.write_samplers(device, counters, index, &all) };
+        unsafe { self.write_samplers(device, counters, index, &all, word) };
         Ok(owner)
     }
 
@@ -887,7 +1017,7 @@ impl Arrays {
         if grants.vacate(IndexClass::Sampler, index, owner) {
             // SAFETY: the caller's contract; the lock is held, so no object is placed there
             // before every element is its default.
-            unsafe { self.write_samplers(device, counters, index, &DEFAULTS) };
+            unsafe { self.write_samplers(device, counters, index, &DEFAULTS, 0) };
             counters.fall(Gauge::DescriptorSlots);
         }
     }
@@ -906,6 +1036,7 @@ impl Arrays {
         device: &ash::Device,
         counters: &Counters,
         elements: &[(usize, Option<vk::Sampler>)],
+        word: u32,
     ) -> Result<u32, Error> {
         let mut grants = lock(&self.grants);
         let index = (grants.variants.pop()).ok_or(Error::Limit(Limit::LodClampVariants {
@@ -913,7 +1044,7 @@ impl Arrays {
         }))?;
         // SAFETY: the caller's contract; no variant held the element, so no work uses it, and the
         // lock is held.
-        unsafe { self.write_samplers(device, counters, index, elements) };
+        unsafe { self.write_samplers(device, counters, index, elements, word) };
         Ok(index)
     }
 
@@ -932,7 +1063,7 @@ impl Arrays {
         let mut grants = lock(&self.grants);
         // SAFETY: the caller's contract; the lock is held, so no variant is placed there before
         // every element is its default.
-        unsafe { self.write_samplers(device, counters, index, &DEFAULTS) };
+        unsafe { self.write_samplers(device, counters, index, &DEFAULTS, 0) };
         grants.variants.push(index);
     }
 
@@ -1021,7 +1152,9 @@ impl Arrays {
     /// plain, 1 comparison and 2 integer texture: the array's default where the sampler is `None`.
     /// An element that holds that sampler already is not written: an equal sampler state, whose
     /// create infos share the device's `VkSampler`s, placed at the index of one that pending work
-    /// still reads writes nothing. The elements not listed are left as they are.
+    /// still reads writes nothing. The elements not listed are left as they are. The native heap
+    /// takes the index's sampler with `word` whenever a plain or comparison element is listed,
+    /// since two states of different words may share their device samplers.
     ///
     /// # Safety
     ///
@@ -1034,6 +1167,7 @@ impl Arrays {
         counters: &Counters,
         index: u32,
         elements: &[(usize, Option<vk::Sampler>)],
+        word: u32,
     ) {
         let defaults = [self.plain, self.compare, self.plain];
         let mut all = lock(&self.samplers);
@@ -1042,12 +1176,27 @@ impl Arrays {
             .map(|&(array, sampler)| (array, sampler.unwrap_or(defaults[array])))
             .filter(|&(array, sampler)| held[array] != sampler)
             .collect();
-        if changed.is_empty() {
-            return;
-        }
         for &(array, sampler) in &changed {
             held[array] = sampler;
             counters.count(Metric::SamplerElementWrites);
+        }
+        // The native heap takes one sampler an index: the comparison array's where the state
+        // compares, which samples as the plain one does, else the plain one.
+        if let Some(heap) = self
+            .heap
+            .filter(|_| elements.iter().any(|&(array, _)| array < 2))
+        {
+            let native = if held[1] != self.compare {
+                held[1]
+            } else {
+                held[0]
+            };
+            // SAFETY: the caller's contract; the driver copies the sampler's descriptor. An
+            // index below its first placed one answers false: no consumer grant reaches it.
+            unsafe { (heap.sampler)(device.handle(), index, native, word) };
+        }
+        if changed.is_empty() {
+            return;
         }
         let infos: Vec<[vk::DescriptorImageInfo; 1]> = (changed.iter())
             .map(|&(_, sampler)| [vk::DescriptorImageInfo::default().sampler(sampler)])
@@ -1117,7 +1266,7 @@ impl Made {
         &mut self,
         device: &ash::Device,
         counters: &Counters,
-        (buffers, planes, inputs): (u32, bool, bool),
+        (buffers, planes, inputs, wide): (u32, bool, bool, bool),
     ) -> Result<Arrays, Error> {
         let bindings = buffer_bindings(buffers);
         let first = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
@@ -1130,7 +1279,7 @@ impl Made {
         // SAFETY: the device is live, with the update-after-bind features of each binding's type
         // (the floor's).
         let layout = unsafe {
-            with_arrays_layout(layout_counts(), |info| {
+            with_arrays_layout(layout_counts(wide), |info| {
                 supported(device, info, 1)?;
                 device
                     .create_descriptor_set_layout(info, None)
@@ -1190,7 +1339,7 @@ impl Made {
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_IMAGE,
-                descriptor_count: TEXTURES + LEVEL_ELEMENTS,
+                descriptor_count: storage_elements(wide),
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLER,
@@ -1242,7 +1391,7 @@ impl Made {
         let compare = default(true)?;
         self.compare = Some(compare);
         // SAFETY: the set is the device's and no command buffer uses it yet.
-        unsafe { fill(device, set, plain, compare) };
+        unsafe { fill(device, set, plain, compare, wide) };
         Ok(Arrays {
             first,
             layout,
@@ -1257,6 +1406,8 @@ impl Made {
             samplers: Mutex::new(
                 vec![[plain, compare, plain]; SAMPLER_ELEMENTS as usize].into_boxed_slice(),
             ),
+            heap: NativeHeap::find(),
+            wide,
         })
     }
 
@@ -1492,11 +1643,12 @@ const NULL_PLANE: Sampled = (
 /// The elements of each binding of set 1's layout, by [`BINDINGS`]: theirs, the sampled-texture
 /// array's [`SAMPLED_ELEMENTS`], the storage-texture array's level elements past its textures,
 /// each sampler array's [`SAMPLER_ELEMENTS`], its variant elements past the [`SAMPLERS`] a
-/// pipeline's layout names.
-pub(crate) fn layout_counts() -> [u32; 7] {
+/// pipeline's layout names; and, where `wide`, the storage-texture array's 64-bit atomic elements
+/// past its level elements ([`storage_elements`]).
+pub(crate) fn layout_counts(wide: bool) -> [u32; 7] {
     let mut counts = BINDINGS.map(|(_, _, count)| count);
     counts[SAMPLED_BINDING as usize] = SAMPLED_ELEMENTS;
-    counts[STORAGE_BINDING as usize] = TEXTURES + LEVEL_ELEMENTS;
+    counts[STORAGE_BINDING as usize] = storage_elements(wide);
     for array in 0..SAMPLER_ARRAYS {
         counts[(FIRST_SAMPLER_BINDING + array) as usize] = SAMPLER_ELEMENTS;
     }
@@ -1505,8 +1657,8 @@ pub(crate) fn layout_counts() -> [u32; 7] {
 
 /// Writes every element of `set` its default: a null descriptor in each texture and texel-buffer
 /// array, the sampled-texture array's second elements and the storage-texture array's level
-/// elements among them, `plain` in the plain and integer-texture sampler arrays and `compare` in
-/// the comparison array.
+/// elements among them, and its 64-bit atomic elements where `wide`, `plain` in the plain and
+/// integer-texture sampler arrays and `compare` in the comparison array.
 ///
 /// # Safety
 ///
@@ -1517,6 +1669,7 @@ unsafe fn fill(
     set: vk::DescriptorSet,
     plain: vk::Sampler,
     compare: vk::Sampler,
+    wide: bool,
 ) {
     let sampled = vec![
         vk::DescriptorImageInfo::default()
@@ -1525,7 +1678,7 @@ unsafe fn fill(
     ];
     let storage = vec![
         vk::DescriptorImageInfo::default().image_layout(vk::ImageLayout::GENERAL);
-        (TEXTURES + LEVEL_ELEMENTS) as usize
+        storage_elements(wide) as usize
     ];
     let samplers = |sampler| {
         vec![vk::DescriptorImageInfo::default().sampler(sampler); SAMPLER_ELEMENTS as usize]

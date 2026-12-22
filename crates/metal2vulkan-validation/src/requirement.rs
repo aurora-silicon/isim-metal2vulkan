@@ -175,11 +175,13 @@ pub enum ToolingRequirement {
     /// A 64-bit texture atomic its module calls (`executor_contract::unsupported_air_requirements`):
     /// an `atomic_min` or `atomic_max` on a Metal `ulong` texture, an Apple8-family feature (Metal's
     /// feature set tables: "GPU devices in the Apple8 family support 64-bit atomic minimum and
-    /// maximum using ulong, on both buffers and textures, only on macOS"). The translator refuses
-    /// it on every device as `Unsupported{ImageAtomics}`, not implemented (its one exact form is a
-    /// 64-bit image atomic, `shaderImageInt64Atomics`, which the runtime enables on no device), a
-    /// known gap the runtime's README states, which is its guard: the limit
-    /// is the runtime's ([`Limit::Runtime`]) and the engine's candidate does not run the case. The
+    /// maximum using ulong, on both buffers and textures, only on macOS"). Its one exact form is a
+    /// 64-bit image atomic (`shaderImageInt64Atomics`), which the translator lowers through a
+    /// texture slot where the consumer enables that feature, as the runtime does where the device
+    /// reports it; it refuses it elsewhere, and through an argument buffer or a texture buffer
+    /// everywhere, as `Unsupported{ImageAtomics}`, not implemented, a known gap the runtime's
+    /// README states, which is its guard: the limit is the runtime's ([`Limit::Runtime`]) and the
+    /// engine's candidate does not run the case. The
     /// Metal oracle runs it, so a case of it stays Metal-qualified ([`Self::qualifies_on_metal`]).
     UlongTextureAtomic,
     /// A depth/stencil attachment of both aspects (`executor_contract::case_requirements`), which

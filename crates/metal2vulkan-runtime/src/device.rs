@@ -29,7 +29,7 @@ use crate::sampler::{Constexpr, SamplerTable};
 use crate::submit::{self, Work};
 use crate::submit_calls::SubmitCalls;
 use crate::times::{StampPools, Ticks};
-use crate::visibility::OcclusionPools;
+use crate::visibility::QueryPools;
 use ash::vk;
 use metal2vulkan::device::{ApiVersion, DeviceDescription, KERNEL_BUFFER_BINDINGS};
 use metal2vulkan::metal::{ArgumentBuffersTier, ReadWriteTextureTier};
@@ -103,7 +103,7 @@ struct Runner {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Role {
     /// Not a runtime thread.
-    None,
+    None = 0,
     Blocks,
     /// The submit thread: it runs the consumer's scheduled handlers.
     Submit,
@@ -250,6 +250,7 @@ pub(crate) struct Core {
     pub(crate) instance: Instance,
     pub(crate) physical: vk::PhysicalDevice,
     pub(crate) device: ash::Device,
+    pub(crate) accel: Option<crate::accel::Support>,
     /// The family of the device's queue, which ownership transfers name as the device's own.
     pub(crate) family: u32,
     extensions: Vec<CString>,
@@ -286,6 +287,11 @@ pub(crate) struct Core {
     /// pipeline of a state whose functions can read a texture, which takes the loop's colour flag
     /// at the state's make (`crate::render::Draws::reads_textures`).
     pub(crate) feedback_loop: bool,
+    /// Device creation enabled 64-bit image atomics (`floor::Capabilities::image_int64_atomics`):
+    /// set 1's storage-texture array holds the 64-bit atomic elements, and an `RG32Uint` texture of
+    /// shader-atomic usage takes an `R64_UINT` storage view there where its image takes one
+    /// (`crate::texture`'s `Plan::int64_atomics`).
+    pub(crate) image_int64_atomics: bool,
     /// Device creation enabled the tile image's colour read (`floor::Capabilities::
     /// tile_image_color_read`): every render content is lowered under
     /// `VariantKey::tile_image_attachments`, and a draw reads a colour attachment its fragment
@@ -329,6 +335,9 @@ pub(crate) struct Core {
     /// ([`Locations::offered`](crate::positions::Locations::offered)): the device answers
     /// `programmableSamplePositionsSupported` yes.
     pub(crate) sample_locations: Option<crate::positions::Locations>,
+    /// What the device's sparse residency offers (`floor::SPARSE_RESOURCES`); `None` where device
+    /// creation did not enable the sparse binding for it.
+    pub(crate) sparse: Option<crate::sparse::SparseSupport>,
     /// The longest block: the device's `maxMemoryAllocationSize` or `maxBufferSize`, whichever is
     /// less.
     pub(crate) max_block_len: u64,
@@ -467,7 +476,10 @@ pub(crate) struct Core {
     /// The timestamp pools every command buffer takes its pair of queries from.
     pub(crate) stamps: StampPools,
     /// The occlusion query pools command buffers take their visibility results' queries from.
-    pub(crate) occlusion: OcclusionPools,
+    pub(crate) occlusion: QueryPools,
+    /// The timestamp query pools command buffers take the queries of the timestamps their blit
+    /// encoders write into buffers from (`BlitCommandEncoder::write_timestamp`).
+    pub(crate) marks: QueryPools,
     /// The pools command buffers take their sets of set 0 from (`crate::bound`).
     pub(crate) buffer_sets: crate::bound::SetPools,
     /// The pools command buffers take their passes' sets of set 3, the input attachments, from,
@@ -570,6 +582,12 @@ const HALTED_LATE: u8 = 3;
 #[non_exhaustive]
 #[derive(Clone, Default)]
 pub struct DeviceOptions {
+    /// Enable triangle acceleration structures where available. Off by default because the
+    /// driver can allocate traversal state for the lifetime of the device.
+    pub ray_tracing: bool,
+    /// The single, already resident, unlayered ICD for native acceleration structure resource
+    /// IDs. Leave unset for standard Vulkan drivers.
+    pub acceleration_structure_icd: Option<PathBuf>,
     /// The consumer's hooks around each allocation of the pool: its map before any of its blocks
     /// goes out, and its unmap before the allocation is freed. `None` where the consumer keeps no
     /// mapping of its own.
@@ -823,6 +841,7 @@ impl Device {
             mut mesh,
             mut tile_image,
             mut local_read,
+            mut image_int64,
         } = enabled_features;
         // `sparseBinding` for imports over several dma-bufs (`Device::import_dma_bufs`), only where
         // the device's queries offer that import: it changes no other path, as only that import
@@ -876,6 +895,9 @@ impl Device {
         if capabilities.local_read {
             features = features.push_next(&mut local_read);
         }
+        if capabilities.image_int64_atomics {
+            features = features.push_next(&mut image_int64);
+        }
         if enabled(ash::khr::vertex_attribute_divisor::NAME)
             || enabled(ash::ext::vertex_attribute_divisor::NAME)
         {
@@ -911,7 +933,7 @@ impl Device {
         let listed = unsafe { vk_instance.enumerate_device_extension_properties(raw) }
             .map_err(Error::vulkan("vkEnumerateDeviceExtensionProperties"))?;
         // SAFETY: as for the floor check.
-        let (extensions, mut links) = unsafe {
+        let (mut extensions, mut links) = unsafe {
             extension::choose(
                 vk_instance,
                 raw,
@@ -920,6 +942,13 @@ impl Device {
                 &options.extensions,
             )
         };
+        let mut acceleration = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default()
+            .acceleration_structure(true);
+        let ray_tracing =
+            options.ray_tracing && crate::accel::enable(vk_instance, raw, &listed, &mut extensions);
+        if ray_tracing {
+            features = features.push_next(&mut acceleration);
+        }
         let pointers: Vec<*const c_char> = extensions.iter().map(|name| name.as_ptr()).collect();
         let mut info = vk::DeviceCreateInfo::default()
             .queue_create_infos(std::slice::from_ref(&queue_info))
@@ -1069,21 +1098,34 @@ impl Device {
             let entries = unsafe { crate::dgc::Dgc::load(vk_instance, device.handle()) }?;
             Some(crate::indirect::Indirect::new(entries, limits))
         });
+        // The sparse residency the floor enabled, where it enabled the binding for it.
+        let sparse = crate::sparse::SparseSupport::of(
+            &capabilities.features.core,
+            (properties.properties.sparse_properties).residency_non_resident_strict == vk::TRUE,
+        );
         let limits = &properties.properties.limits;
         // The sampler arrays' two defaults count against the device's samplers too.
         let sampler_cap = limits.max_sampler_allocation_count.saturating_sub(2);
         let max_block_len = vulkan11
             .max_memory_allocation_size
             .min(vulkan13.max_buffer_size);
+        // Native AGX takes Apple's alignment, 16 bytes or the device's where larger, and no
+        // single texel's: Apple's instructions address a texture buffer in 16-byte units, and
+        // the device keeps a smaller offset as a tail they have no word for.
+        let native = crate::render::native_agx();
+        let texel_alignment = |bytes: u64, single: vk::Bool32| match native {
+            true => (bytes.max(16), false),
+            false => (bytes, single == vk::TRUE),
+        };
         let texels = crate::texture::TexelLimits {
             alignments: [
-                (
+                texel_alignment(
                     vulkan13.uniform_texel_buffer_offset_alignment_bytes,
-                    vulkan13.uniform_texel_buffer_offset_single_texel_alignment == vk::TRUE,
+                    vulkan13.uniform_texel_buffer_offset_single_texel_alignment,
                 ),
-                (
+                texel_alignment(
                     vulkan13.storage_texel_buffer_offset_alignment_bytes,
-                    vulkan13.storage_texel_buffer_offset_single_texel_alignment == vk::TRUE,
+                    vulkan13.storage_texel_buffer_offset_single_texel_alignment,
                 ),
             ],
             max_elements: limits.max_texel_buffer_elements,
@@ -1123,7 +1165,16 @@ impl Device {
         let submit_calls = Arc::new(SubmitCalls::new(counters.clone()));
         let reaper = Reaper::new(counters.clone());
         let live = instance.teardowns().live();
+        let accel = ray_tracing.then(|| {
+            crate::accel::Support::new(
+                vk_instance,
+                raw,
+                &device,
+                options.acceleration_structure_icd.as_deref(),
+            )
+        });
         let core = Arc::new(Core {
+            accel,
             instance,
             physical: raw,
             device,
@@ -1139,6 +1190,7 @@ impl Device {
             ticks,
             calibrated,
             feedback_loop: capabilities.feedback_loop,
+            image_int64_atomics: capabilities.image_int64_atomics,
             tile_image_color_read: capabilities.tile_image_color_read,
             local_read: capabilities.local_read,
             local_read_multisampled: capabilities.local_read_multisampled,
@@ -1150,6 +1202,7 @@ impl Device {
                 == vk::TRUE,
             resolve_modes,
             sample_locations,
+            sparse,
             max_block_len,
             max_allocations,
             granularity,
@@ -1208,7 +1261,8 @@ impl Device {
             done,
             reaper,
             stamps: StampPools::new(),
-            occlusion: OcclusionPools::new(),
+            occlusion: QueryPools::new(vk::QueryType::OCCLUSION, Gauge::OcclusionPools),
+            marks: QueryPools::new(vk::QueryType::TIMESTAMP, Gauge::MarkPools),
             buffer_sets: crate::bound::SetPools::new(crate::bound::Kind::Buffers),
             input_sets: crate::bound::SetPools::new(crate::bound::Kind::Inputs),
             layout,
@@ -1253,6 +1307,8 @@ impl Device {
         device.shared.core.counters.rise(Gauge::HandlesOut);
         // A thread that does not start drops the device, which stops those that did.
         let core = &device.shared.core;
+        // Before any other thread of the runtime runs, so the ranges are the same in every process.
+        crate::pipeline::native_address_range(&core.device, 0);
         memory::stock(core);
         let reaper = spawn("m2v-reaper", core, Role::Reaper, reaper::run)?;
         lock(&device.shared.threads).reaper = Some(reaper);
@@ -1299,6 +1355,15 @@ impl Device {
     /// its own in device memory ([`Device::new_heap_texture`]).
     pub fn has_unified_memory(&self) -> bool {
         self.shared.core.unified_memory
+    }
+
+    /// No Metal 3 counterpart (Metal 4's `queryTimestampFrequency` is its inverse): the
+    /// nanoseconds one tick of the GPU's timestamps lasts (Vulkan's `timestampPeriod`), and how
+    /// many low bits of a timestamp count (the queue family's `timestampValidBits`), as
+    /// [`BlitCommandEncoder::write_timestamp`](crate::BlitCommandEncoder::write_timestamp) writes
+    /// them.
+    pub fn timestamp_ticks(&self) -> (f64, u32) {
+        self.shared.core.ticks.facts()
     }
 
     /// `maxThreadgroupMemoryLength`: the device's `maxComputeSharedMemorySize` less the 4-byte
@@ -1752,6 +1817,7 @@ fn spawn(name: &str, core: &Arc<Core>, role: Role, body: fn(Arc<Core>)) -> Resul
     let handle = start(name, &counters, move || {
         let _ending = ending;
         SERVES.set((Arc::as_ptr(&core) as usize, role));
+        crate::pipeline::native_address_range(&core.device, role as u32);
         body(core);
     })
     .map_err(Error::Thread)?;
@@ -2017,7 +2083,9 @@ unsafe fn objects(
     // SAFETY: the device is live.
     let made = unsafe { Done::new(device) }.and_then(|mut done| {
         // SAFETY: the device is live, with the floor's features.
-        let arrays = match unsafe { Arrays::new(device, counters, (buffers, planes, inputs)) } {
+        let wide = capabilities.image_int64_atomics;
+        let arrays = match unsafe { Arrays::new(device, counters, (buffers, planes, inputs, wide)) }
+        {
             Ok(arrays) => arrays,
             Err(error) => {
                 // SAFETY: the completion objects are unused.
@@ -2025,6 +2093,8 @@ unsafe fn objects(
                 return Err(error);
             }
         };
+        // Before any texture is written to set 1: the native ICD's heaps follow every write.
+        crate::pipeline::native_metal_heaps(device, arrays.set());
         let push = [vk::PushConstantRange {
             stage_flags: PUSH_STAGES,
             offset: 0,
@@ -2427,6 +2497,7 @@ impl Drop for Core {
         self.imports.destroy(&self.device);
         self.stamps.destroy(&self.device, &self.counters);
         self.occlusion.destroy(&self.device, &self.counters);
+        self.marks.destroy(&self.device, &self.counters);
         self.buffer_sets.destroy(&self.device, &self.counters);
         self.input_sets.destroy(&self.device, &self.counters);
         // SAFETY: the device is idle, and nothing records any more.

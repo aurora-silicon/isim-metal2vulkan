@@ -16,7 +16,9 @@
 //! and one of a format Metal does not view it as is `Refusal::TextureViewFormat`. Without that
 //! usage, a view the image's own Vulkan format holds is made as plain Metal makes it (an `A8Unorm`
 //! view of an `R8Unorm` texture, which a draw samples as its parent's red byte in alpha), and one
-//! that needs another Vulkan format is `Refusal::TextureViewFormat`; a texture of
+//! that needs another Vulkan format is `Refusal::TextureViewFormat`, but for the integer twin of a
+//! texture a shader writes (`metal::format::written_view`), which its image lists: a view of
+//! it is made, from the device or in a heap, and reads its parent's bytes; a texture of
 //! Metal's unknown usage (0) takes every usage, `PixelFormatView`'s views among them. Every gauge
 //! comes back to zero with the device, the views' image views among them. A view of a Managed
 //! texture writes the texture's own named bytes. A command buffer keeps a view it uses after its
@@ -37,7 +39,7 @@ mod on_device {
     };
     use crate::tests::labels::Label;
     use crate::{
-        Buffer, BufferLayout, BytesPlace, CommandQueue, Device, Error, Gap, IndexClass,
+        Buffer, BufferLayout, BytesPlace, CommandQueue, Device, Error, Gap, HeapRange, IndexClass,
         MemoryClass, PixelFormat, PrecisionNote, PrimitiveType, Refusal, Region, StorageMode,
         Texture, TextureDescriptor, TexturePlace, TextureSwizzle, TextureSwizzleChannels,
         TextureType, TextureUsage, TextureViewKind,
@@ -668,6 +670,99 @@ mod on_device {
             let expected: Vec<u8> = red.iter().flat_map(|&r| [0, 0, 0, r]).collect();
             assert_eq!(read(&color, 4), expected, "{name}: each pixel (0, 0, 0, r)");
             println!("{name}: an A8Unorm view of an R8Unorm texture read its red bytes as alpha");
+        });
+    }
+
+    /// A texture of a normalized format made with `ShaderRead | ShaderWrite` usage and no
+    /// `PixelFormatView`, from the device or for views in a heap of a Shared block, is viewed as
+    /// its integer twin (`RGBA8Unorm` as `RGBA8Uint`, `R16Snorm` as `R16Sint`), as Apple's
+    /// simulator driver writes the textures it decodes ETC2 and EAC blocks into, and the view
+    /// reads its parent's bytes; the same view of a texture of `ShaderRead` usage alone stays
+    /// `Refusal::TextureViewFormat`.
+    #[test]
+    fn every_device_views_a_written_normalized_texture_as_its_integer_twin() {
+        each_device(Label::WrittenIntegerTwinViews, |name, _, device| {
+            (device.grant_indices(IndexClass::Texture, 4096, 64))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let block = (device.take_block(MemoryClass::Shared, 4096)).expect("a Shared block");
+            let out = (device.new_buffer(block.id, 0, 4096, Some(0))).expect("a buffer");
+            let heaped = (device.take_block(MemoryClass::Shared, MemoryClass::Shared.block_len()))
+                .expect("a Shared block");
+            let heap = HeapRange {
+                block: heaped.id,
+                offset: 0,
+                len: MemoryClass::Shared.block_len(),
+            };
+            let queue = device.new_command_queue(1).expect("a queue");
+            let read = TextureUsage::SHADER_READ;
+            let written = read | TextureUsage::SHADER_WRITE;
+            let mut index = 4096..;
+            let mut offset: u64 = 0;
+            for (pf, twin, texel) in [
+                (PixelFormat::RGBA8Unorm, PixelFormat::RGBA8Uint, 4),
+                (PixelFormat::RGBA8Snorm, PixelFormat::RGBA8Sint, 4),
+                (PixelFormat::R16Unorm, PixelFormat::R16Uint, 2),
+                (PixelFormat::R16Snorm, PixelFormat::R16Sint, 2),
+                (PixelFormat::RG16Unorm, PixelFormat::RG16Uint, 4),
+                (PixelFormat::RG16Snorm, PixelFormat::RG16Sint, 4),
+            ] {
+                for (usage, placed) in [(written, false), (written, true), (read, false)] {
+                    let case =
+                        format!("{pf:?} {usage:?}{}", if placed { " in a heap" } else { "" });
+                    let mut d = TextureDescriptor::new(TextureType::Type2D, pf, 8, 8);
+                    d.usage = usage;
+                    d.storage_mode = StorageMode::Shared;
+                    let parent = match placed {
+                        false => device.new_texture(&d, index.next()),
+                        true => {
+                            let fit = (device.heap_texture_size_and_align(&d))
+                                .unwrap_or_else(|error| panic!("{name}: {case}: {error}"));
+                            offset = offset.next_multiple_of(fit.align);
+                            let texture = device.new_heap_texture_for_views(&d, heap, offset);
+                            offset += fit.size;
+                            texture
+                        }
+                    }
+                    .unwrap_or_else(|error| panic!("{name}: {case}: {error}"));
+                    let texels: Vec<u8> = (0..64 * texel).map(|i| (i * 37 + 11) as u8).collect();
+                    let whole = Region {
+                        origin: [0; 3],
+                        size: [8, 8, 1],
+                    };
+                    let row = u64::from(8 * texel);
+                    (parent.replace_region(
+                        whole,
+                        0,
+                        0,
+                        crate::HostBytes::from(&texels[..]),
+                        row,
+                        0,
+                    ))
+                    .unwrap_or_else(|error| panic!("{name}: {case}: {error}"));
+                    let view = parent.new_texture_view(
+                        twin,
+                        TextureType::Type2D,
+                        0..1,
+                        0..1,
+                        index.next(),
+                    );
+                    if usage == read {
+                        assert!(
+                            matches!(view, Err(Error::Refused(Refusal::TextureViewFormat { .. }))),
+                            "{name}: {case}: a {twin:?} view"
+                        );
+                        continue;
+                    }
+                    let view = view.unwrap_or_else(|error| panic!("{name}: {case}: {error}"));
+                    assert_eq!(view.descriptor().pixel_format, twin, "{name}: {case}");
+                    assert_eq!(
+                        bytes(&queue, &view, &out, texel),
+                        texels,
+                        "{name}: {case}: the view reads its parent's bytes"
+                    );
+                }
+            }
+            println!("{name}: written RGBA8, R16 and RG16 textures viewed as their integer twins");
         });
     }
 

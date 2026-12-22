@@ -14,6 +14,7 @@ use crate::device::DeviceProfile;
 use crate::error::{Capability, DescriptorError, Error, Feature, Unsupported};
 use crate::metal::format::{direct_format, FormatMapping};
 use crate::metal::{
+    SamplerReductionMode,
     CompareFunction, PixelFormat, SamplerAddressMode, SamplerBorderColor, SamplerMinMagFilter,
     SamplerMipFilter, TextureSwizzle, TextureSwizzleChannels,
 };
@@ -36,6 +37,10 @@ pub struct SamplerUse {
     /// function: the consumer states it per bind, from the Mac it presents, and a plan's uses
     /// leave it unset.
     pub lod_bias: bool,
+    /// The GPU the device presents reads a sampler descriptor's `reductionMode`, as an Apple10 GPU
+    /// does. Without it (the default) a minimum or maximum reduction reads the weighted average,
+    /// as on an Apple GPU before it. The consumer states it, as `lod_bias`.
+    pub reduction: bool,
 }
 
 impl SamplerUse {
@@ -45,6 +50,7 @@ impl SamplerUse {
             compare,
             integer_texture,
             lod_bias: false,
+            reduction: false,
         }
     }
 
@@ -52,6 +58,12 @@ impl SamplerUse {
     /// holds ([`SamplerUse::lod_bias`]).
     pub fn with_lod_bias(self, lod_bias: bool) -> SamplerUse {
         SamplerUse { lod_bias, ..self }
+    }
+
+    /// This use, reducing by the descriptor's `reductionMode` where `reduction` holds
+    /// ([`SamplerUse::reduction`]).
+    pub fn with_reduction(self, reduction: bool) -> SamplerUse {
+        SamplerUse { reduction, ..self }
     }
 }
 
@@ -291,7 +303,11 @@ pub fn check_sampler(
 /// takes `NEAREST` for both filters and the mip mode, and no anisotropy, whatever the descriptor
 /// says.
 ///
-/// Its reduction is the weighted average whatever `reductionMode` says: Metal reads a minimum or
+/// Its reduction is `reductionMode`'s where the GPU the device presents has it
+/// ([`SamplerUse::reduction`]) and Metal's header has the sampler read it: with linear minification,
+/// magnification and mip filters, and not in a comparison, where Vulkan has none
+/// (`VUID-VkSamplerCreateInfo-compareEnable-01423`). A device without `samplerFilterMinmax` makes no
+/// such sampler. Otherwise it is the weighted average whatever `reductionMode` says: Metal reads a minimum or
 /// maximum reduction so on an Apple GPU whose `supportsSamplerReductionMode` answers no (an Apple
 /// M4 on macOS 27.0.1, without its validation layer, which refuses such a sampler: every channel
 /// of `rgba8Unorm`, `rgba16Float` and `r32Float` linear samples through runtime samplers), and the
@@ -375,6 +391,24 @@ pub fn vk_sampler(
         }
     };
 
+    let reads = use_.reduction
+        && !(use_.compare || use_.integer_texture)
+        && desc.mip_filter == SamplerMipFilter::Linear
+        && [desc.min_filter, desc.mag_filter] == [SamplerMinMagFilter::Linear; 2];
+    let reduction = match desc.reduction_mode {
+        SamplerReductionMode::Minimum if reads => vk::SamplerReductionMode::MIN,
+        SamplerReductionMode::Maximum if reads => vk::SamplerReductionMode::MAX,
+        _ => vk::SamplerReductionMode::WEIGHTED_AVERAGE,
+    };
+    let minmax = VkFeature::SamplerFilterMinmax;
+    if reduction != vk::SamplerReductionMode::WEIGHTED_AVERAGE
+        && !profile.fields().enabled.features.contains(&minmax)
+    {
+        return Err(
+            Unsupported::needs(Feature::SamplerReductionMode, Capability::Feature(minmax)).into(),
+        );
+    }
+
     Ok(vk::SamplerDesc {
         mag_filter: filter(desc.mag_filter),
         min_filter: filter(desc.min_filter),
@@ -391,7 +425,7 @@ pub fn vk_sampler(
         min_lod,
         max_lod: max_lod.max(min_lod),
         border_color,
-        reduction: vk::SamplerReductionMode::WEIGHTED_AVERAGE,
+        reduction,
         border_components: None,
     })
 }
@@ -1095,6 +1129,54 @@ mod tests {
         assert_eq!(s.max_anisotropy, None);
         assert_eq!(s.address_mode_u, vk::SamplerAddressMode::CLAMP_TO_EDGE);
         assert_eq!(s.reduction, vk::SamplerReductionMode::WEIGHTED_AVERAGE);
+    }
+
+    /// A minimum or maximum reduction is the device's where the use reads it and all three filters
+    /// are linear, but in no comparison and on no integer texture; without `samplerFilterMinmax` it
+    /// is refused.
+    #[test]
+    fn a_reduction_is_the_device_s_where_the_use_reads_it() {
+        use vk::SamplerReductionMode as R;
+        let dev = device(&[VkFeature::SamplerFilterMinmax], &[]);
+        let without = device(&[], &[VkFeature::SamplerFilterMinmax]);
+        let plain = SamplerUse::default().with_reduction(true);
+        for (mode, reduced) in [
+            (SamplerReductionMode::WeightedAverage, R::WEIGHTED_AVERAGE),
+            (SamplerReductionMode::Minimum, R::MIN),
+            (SamplerReductionMode::Maximum, R::MAX),
+        ] {
+            let mut d = metal_default();
+            d.reduction_mode = mode;
+            d.compare_function = CompareFunction::Less;
+            d.min_filter = SamplerMinMagFilter::Linear;
+            d.mag_filter = SamplerMinMagFilter::Linear;
+            d.mip_filter = SamplerMipFilter::Linear;
+            let of = |d: &SamplerDescriptor, use_| {
+                vk_sampler(d, use_, dev.profile()).unwrap().reduction
+            };
+            assert_eq!(of(&d, plain), reduced);
+            for use_ in [
+                SamplerUse::default(),
+                SamplerUse::new(true, false).with_reduction(true),
+                SamplerUse::new(false, true).with_reduction(true),
+            ] {
+                assert_eq!(of(&d, use_), R::WEIGHTED_AVERAGE, "{use_:?}");
+            }
+            assert_eq!(
+                vk_sampler(&d, plain, without.profile()).is_err(),
+                reduced != R::WEIGHTED_AVERAGE
+            );
+            for change in [
+                (|d| d.min_filter = SamplerMinMagFilter::Nearest) as fn(&mut SamplerDescriptor),
+                |d| d.mag_filter = SamplerMinMagFilter::Nearest,
+                |d| d.mip_filter = SamplerMipFilter::Nearest,
+                |d| d.mip_filter = SamplerMipFilter::NotMipmapped,
+            ] {
+                let mut d = d;
+                change(&mut d);
+                assert_eq!(of(&d, plain), R::WEIGHTED_AVERAGE, "{d:?}");
+            }
+        }
     }
 
     /// A descriptor's LOD bias makes, on every committed device and for every use, the Vulkan

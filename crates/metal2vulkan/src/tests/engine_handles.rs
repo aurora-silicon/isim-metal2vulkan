@@ -2722,11 +2722,13 @@ declare void @air.concurrent_dispatch_threadgroups_compute_command(ptr addrspace
 
 /// `air.set_pipeline_state_compute_command`'s pipeline operand is a `compute_pipeline_state`
 /// handle, the class of the argument-buffer member it is loaded from, so a GPU-encoded compute
-/// command is no class conflict: it is its family's refusal, `GpuEncodedIndirectCommands`, not
-/// implemented, on every committed profile. The same pipeline state also read as bytes still
+/// command is no class conflict: under the identity domains (the `lavapipe` and `moltenvk-m3`
+/// profiles) the setter writes the state's word into the command's record and compiles, and any
+/// other committed profile compiles it or refuses it as its family's refusal,
+/// `GpuEncodedIndirectCommands`, not implemented. The same pipeline state also read as bytes still
 /// conflicts: `HandleAsPointer`, not representable.
 #[test]
-fn a_command_set_to_an_argument_buffer_pipeline_state_is_its_family_refusal() {
+fn a_command_set_to_an_argument_buffer_pipeline_state_is_no_class_conflict() {
     let Some(bc) = assemble(
         "icb_pipeline",
         &icb_pipeline_kernel("set_pipeline", "  %v = add i32 %t, 1"),
@@ -2734,12 +2736,18 @@ fn a_command_set_to_an_argument_buffer_pipeline_state_is_its_family_refusal() {
         return;
     };
     for (stem, p) in committed_profiles().expect("profiles") {
-        let u = unsupported(compile(&bc, "set_pipeline", &p).expect_err(&stem));
-        assert_eq!(
-            (u.feature, u.needs),
-            (Feature::GpuEncodedIndirectCommands, Needs::NotImplemented),
-            "{stem}"
-        );
+        match compile(&bc, "set_pipeline", &p) {
+            Ok(_) => {}
+            Err(e) if !["lavapipe", "moltenvk-m3"].contains(&stem.as_str()) => {
+                let u = unsupported(e);
+                assert_eq!(
+                    (u.feature, u.needs),
+                    (Feature::GpuEncodedIndirectCommands, Needs::NotImplemented),
+                    "{stem}"
+                );
+            }
+            Err(e) => panic!("{stem}: {e}"),
+        }
     }
     let Some(bc) = assemble(
         "icb_pipeline_bytes",

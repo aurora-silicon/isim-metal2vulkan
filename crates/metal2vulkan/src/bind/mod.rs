@@ -54,6 +54,7 @@ pub use depth_clamp::clamped_depth;
 pub use dispatch::Dispatch;
 pub use etc_decode::{EtcDecode, EtcTexels};
 pub use graphics::{alpha_test_code, DrawCall, IndexBufferRef};
+pub use mesh_arguments::{METAL_MESH_GRID_AXIS, METAL_MESH_GRID_TOTAL};
 pub use pvrtc_decode::PvrtcDecode;
 #[cfg(test)]
 pub(crate) use rate_map::RateMapAxis;

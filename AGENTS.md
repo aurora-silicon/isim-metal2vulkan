@@ -58,7 +58,7 @@ order, and a lower one never overrides a higher one.
    limit and memory-type queries. Product code holds no vendor, device or driver ID, and no
    runtime policy switch. A test enforces this for `metal2vulkan-runtime`. One form means one form per
    Vulkan capability: where the floor cannot require a feature, that feature's query may choose a
-   second form, for twenty only: 16-bit floats, storage-image reads without a format, 64-bit
+   second form, for twenty-one only: 16-bit floats, storage-image reads without a format, 64-bit
    atomics, 64-bit floats, SIMD groups (the subgroup size range with its stages and operations,
    and maximal reconvergence), unified memory (decided by
    Vulkan's physical device type alone: one copy of a Managed buffer on an integrated or CPU
@@ -226,7 +226,14 @@ order, and a lower one never overrides a higher one.
    `Metrics::unordered_fetch_draws`); the second translation and its pipelines, the moves between
    the layouts, each of which ends the rendering, the split's draws and barriers, about
    0.75 µs of GPU time a triangle on an RTX 5090 and 4.0 µs on the Ryzen 7 9800X3D's
-   Radeon under RADV, and the draws left unordered, are recorded as a known gap), and
+   Radeon under RADV, and the draws left unordered, are recorded as a known gap), raster order
+   groups (decided by `fragmentShaderPixelInterlock` and `fragmentShaderSampleInterlock` alone: a
+   device with the pixel interlock orders a group inside it; a device with only the sample
+   interlock orders a group of a render pipeline of one sample inside the ordered sample
+   interlock, which there orders every fragment of the pixel as the pixel interlock would, and
+   refuses a multisampled pipeline's group as a device with neither does, `RasterOrderGroups`
+   naming the pixel interlock; for Borealis on Apple's GPUs, which report only the sample
+   interlock, so Metal's raster order groups draw in translation at one sample), and
    Shared memory's host
    coherence (decided by the host-coherent flag of the memory type
    Shared takes, the first host-visible, host-cached type a buffer can use, a host-coherent one

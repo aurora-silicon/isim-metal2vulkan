@@ -379,6 +379,8 @@ pub enum RangeKind {
     Surface,
     /// An import over several dma-bufs: its sparse buffer, on Unix.
     Sparse,
+    /// A sparse resident buffer ([`Device::new_sparse_block`](crate::Device::new_sparse_block)).
+    Residency,
     /// A block of the parameter ring.
     RingBlock,
     /// A region of an indirect command buffer's execution's preprocess memory.
@@ -393,6 +395,7 @@ impl fmt::Display for RangeKind {
             RangeKind::Export(block) => write!(f, "export block {}", block.get()),
             RangeKind::Surface => f.write_str("surface buffer"),
             RangeKind::Sparse => f.write_str("import over dma-bufs"),
+            RangeKind::Residency => f.write_str("sparse resident buffer"),
             RangeKind::RingBlock => f.write_str("parameter ring block"),
             RangeKind::Preprocess => f.write_str("preprocess region"),
         }

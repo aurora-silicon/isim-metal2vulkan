@@ -897,9 +897,68 @@ pub(crate) fn layout_barrier(
 /// (`Pass::reach`).
 pub(crate) const REACH: u32 = 32;
 
+pub(crate) type BeginWord =
+    unsafe extern "C" fn(vk::CommandBuffer, *const vk::RenderingInfo<'_>, u32);
+
+/// `struct isim_tile_pass` (mesa src/aurora/vulkan/hk_isim_tile.h), field for field.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct IsimTilePass {
+    pub(crate) version: u32,
+    pub(crate) side: u32,
+    pub(crate) imageblock: u32,
+    pub(crate) threadgroup: u32,
+}
+/// `ISIM_TILE_PASS_VERSION`, whose `imageblock` is 1 for the word or 0, and
+/// `ISIM_TILE_PASS_BLOCK_VERSION`, whose is bytes a pixel.
+pub(crate) const ISIM_TILE_PASS_VERSION: u32 = 1;
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) const ISIM_TILE_PASS_BLOCK_VERSION: u32 = 2;
+
+/// The private attachments that hold a native pass's explicit imageblock of `size` bytes a pixel,
+/// each one's format and bytes: one for each 16 bytes, the last of 4, 8 or 16. None for a size
+/// they never add up to (hk_isim_tile_size.h, tests/metal/native/tiles.py).
+pub(crate) fn block_slots(size: u32) -> Vec<(vk::Format, u32)> {
+    if size > 64 || !matches!(size % 16, 0 | 4 | 8) {
+        return vec![];
+    }
+    let slot = |bytes| match bytes {
+        4 => (vk::Format::R32_UINT, 4),
+        8 => (vk::Format::R32G32_UINT, 8),
+        _ => (vk::Format::R32G32B32A32_UINT, 16),
+    };
+    (0..size.div_ceil(16)).map(|i| slot((size - 16 * i).min(16))).collect()
+}
+/// `isim_cmd_begin_tile_pass` (hk_isim_tile.h).
+pub(crate) type BeginTile =
+    unsafe extern "C" fn(vk::CommandBuffer, *const vk::RenderingInfo<'_>, *const IsimTilePass);
+
+/// How the private ICD begins a pass that Vulkan's own begin does not describe.
+#[derive(Default)]
+pub(crate) struct NativeBegin {
+    /// Bytes a pixel of the native Metal explicit imageblock, or 0. Its private attachments
+    /// ([`block_slots`], the last of `Pass::colors`) must never alias an ordinary pipeline's
+    /// colours of the same formats.
+    pub(crate) block: u32,
+    /// The tile's side and the begin of a pass whose imageblock is one word.
+    pub(crate) imageblock: Option<(u32, BeginWord)>,
+    /// A native pass that reserves threadgroup memory in each tile, or whose imageblock is more
+    /// than a word. `imageblock` may be set too, and this begins the pass in its place.
+    pub(crate) tile: Option<(IsimTilePass, BeginTile)>,
+    /// The pass's tile, this many pixels square, and its `threadgroupMemoryLength`, where the app
+    /// set them: what a tile function's kernel runs with (`render_encoder::tile`).
+    pub(crate) size: Option<(u32, u32)>,
+    /// The memory of the pass's tile functions that run as kernels.
+    #[cfg(unix)]
+    pub(crate) memory: crate::render_encoder::tile::Memory,
+}
+
 /// A pass descriptor checked against its textures: its attachments, by index for the colors,
 /// and its two areas.
 pub(crate) struct Pass {
+    /// Set for a native pass alone, and boxed: the encoder that holds the pass moves at every open
+    /// and close (`tests::command`).
+    pub(crate) native: Option<Box<NativeBegin>>,
     /// Up to the last color attachment with a texture.
     pub(crate) colors: Vec<Option<Target>>,
     /// The second plane of each color attachment of a format Metal holds in two planes
@@ -957,6 +1016,18 @@ thread_local! {
 }
 
 impl Pass {
+    /// Bytes a pixel of the pass's native explicit imageblock, or 0 ([`NativeBegin::block`]).
+    pub(crate) fn imageblock(&self) -> u32 {
+        self.native.as_ref().map_or(0, |native| native.block)
+    }
+
+    /// The side of the pass's square tiles and the threadgroup memory it reserves in each: Metal's
+    /// 32 by 32 pixels and none where the app set neither.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn tile(&self) -> (u32, u32) {
+        (self.native.as_ref()).and_then(|native| native.size).unwrap_or((32, 0))
+    }
+
     /// Every attachment's image once, colors first: the stencil attachment's only where there is
     /// no depth attachment, whose image it otherwise is.
     pub(crate) fn targets(&self) -> impl Iterator<Item = &Target> {
@@ -1075,7 +1146,21 @@ impl Pass {
         // resolve is a view of one level and the pass's layers of its image, at most the device's
         // `maxFramebufferLayers` (`Pass::check`), and a depth and a stencil attachment both set are
         // one view.
-        unsafe { device.cmd_begin_rendering(command, &info) };
+        let native = self.native.as_deref();
+        if let Some((tile, begin)) = native.and_then(|native| native.tile.as_ref()) {
+            // SAFETY: the same command and live rendering info, and a pass description that lives
+            // through the call, through the private ICD's checked entry point.
+            unsafe { begin(command, &info, tile) };
+            return;
+        }
+        match native.and_then(|native| native.imageblock) {
+            // SAFETY: the same command and live rendering info, through the
+            // selected private ICD's checked entry point. It preserves the
+            // ordinary dynamic rendering end and rejects unsupported resumes.
+            Some((side, begin)) => unsafe { begin(command, &info, side) },
+            // SAFETY: as above.
+            None => unsafe { device.cmd_begin_rendering(command, &info) },
+        }
     }
 
     /// Ends the pass's rendering in `command`: `vkCmdEndRendering`, or `vkCmdEndRenderPass2` of a
@@ -1416,6 +1501,7 @@ impl Pass {
         }
         let planes = planes(&colors, d)?;
         let mut pass = Pass {
+            native: None,
             colors,
             planes,
             depth,

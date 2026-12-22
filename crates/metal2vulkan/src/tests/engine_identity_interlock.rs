@@ -2,8 +2,9 @@
 //! function reads and writes, and chooses no other form.
 //!
 //! On lavapipe's profile under the identity domains without rasterization-order color attachment
-//! access (which the runtime does not enable), with `fragmentShaderPixelInterlock` and without it,
-//! each behind `colored_vertex` (`examples/runtime_examples`):
+//! access (which the runtime does not enable), with `fragmentShaderPixelInterlock` and without
+//! either interlock (the sample interlock orders a group in a pipeline of one sample too:
+//! `engine_fragment`), each behind `colored_vertex` (`examples/runtime_examples`):
 //!
 //! - `rog_buffer` (engine `fragment_rog`), whose group holds a device buffer it reads and writes,
 //!   runs its body in the ordered pixel interlock where the profile has the feature, its modules
@@ -45,14 +46,19 @@ fn library(ll: &str) -> Option<Library> {
 }
 
 /// Lavapipe's profile under the identity domains without rasterization-order color attachment
-/// access, with `fragmentShaderPixelInterlock` where `interlock`.
+/// access, with `fragmentShaderPixelInterlock` where `interlock`, and without either interlock
+/// where not.
 fn device(interlock: bool) -> Device {
     let mut desc = description("lavapipe").unwrap_or_else(|e| panic!("{e}"));
     desc.features
         .remove(&VkFeature::RasterizationOrderColorAttachmentAccess);
     if !interlock {
-        desc.features
-            .remove(&VkFeature::FragmentShaderPixelInterlock);
+        for feature in [
+            VkFeature::FragmentShaderPixelInterlock,
+            VkFeature::FragmentShaderSampleInterlock,
+        ] {
+            desc.features.remove(&feature);
+        }
     }
     let device = Device::from_queries(desc).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(

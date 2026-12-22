@@ -57,6 +57,9 @@ pub(crate) enum Launch {
     Direct([u32; 3]),
     /// `pieces` records of `piece` in one `vkCmdDrawMeshTasksIndirectEXT`.
     Pieces { piece: [u32; 3], pieces: u32 },
+    /// One `vkCmdDrawMeshTasksIndirectEXT` of the draw's own arguments: a native AGX mesh
+    /// content's, whose driver reads the grid itself.
+    Arguments,
 }
 
 /// What a mesh draw records: the group counts it writes (an indirect draw's, the GPU's, it does

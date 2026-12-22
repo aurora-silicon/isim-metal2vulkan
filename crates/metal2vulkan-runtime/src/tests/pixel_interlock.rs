@@ -1,8 +1,10 @@
 //! A fragment function's raster order group on memory it reads and writes (`floor`'s
-//! `PIXEL_INTERLOCK`), under a device cfg on every device of the cfg's kind: where device creation
-//! enabled `VK_EXT_fragment_shader_interlock`, the translator's profile has
-//! `fragmentShaderPixelInterlock`, the state is made and the draw answers Metal's values; elsewhere
-//! creation refuses the state, naming `RasterOrderGroups`.
+//! `PIXEL_INTERLOCK` and `SAMPLE_INTERLOCK`), under a device cfg on every device of the cfg's
+//! kind: where device creation enabled `VK_EXT_fragment_shader_interlock`, the translator's profile
+//! has `fragmentShaderPixelInterlock` or (without it) `fragmentShaderSampleInterlock`, the state of
+//! one sample is made and the draw answers Metal's values; elsewhere creation refuses the state,
+//! naming `RasterOrderGroups`. With the sample interlock alone, the state of four samples is
+//! refused so too.
 //!
 //! `rog_buffer` (engine `fragment_rog`) adds 1 to its pixel's float in a buffer in raster order
 //! group 0 and writes the sum, under four whole-target triangles in one draw, so each pixel's float
@@ -22,9 +24,10 @@ mod on_device {
     use metal2vulkan::error::Feature;
     use metal2vulkan_devtools::engine_dir;
 
-    /// Where Vulkan offers `fragmentShaderPixelInterlock`, a fragment function's raster order
-    /// group orders its read-modify-write of its pixel's float, as Metal's does; elsewhere the
-    /// state is refused naming raster order groups.
+    /// Where Vulkan offers `fragmentShaderPixelInterlock`, or `fragmentShaderSampleInterlock` in
+    /// a pipeline of one sample, a fragment function's raster order group orders its
+    /// read-modify-write of its pixel's float, as Metal's does; elsewhere the state is refused
+    /// naming raster order groups.
     #[test]
     fn every_device_orders_raster_order_groups_where_it_offers_the_pixel_interlock() {
         let (Some(examples), Some(groups)) =
@@ -43,26 +46,38 @@ mod on_device {
                 .any(|enabled| enabled.as_c_str() == ash::ext::fragment_shader_interlock::NAME);
             let core = device.core();
             let enabled = &core.translator.profile().enabled().features;
-            let on = enabled.contains(&VkFeature::FragmentShaderPixelInterlock);
-            assert!(
-                listed || !on,
-                "{name}: fragmentShaderPixelInterlock without its extension"
-            );
-            let state = match device
-                .new_render_pipeline_state(&d, crate::tests::no_constexpr_samplers)
-            {
-                Ok(state) => state,
-                Err(Error::Translation {
-                    error: metal2vulkan::error::Error::Unsupported(u),
-                    ..
-                }) if !on => {
-                    assert_eq!(u.feature, Feature::RasterOrderGroups, "{name}: {u:?}");
-                    println!("pixel_interlock: {name}: no pixel interlock; the state is refused");
-                    return;
+            let pixel = enabled.contains(&VkFeature::FragmentShaderPixelInterlock);
+            let sample = enabled.contains(&VkFeature::FragmentShaderSampleInterlock);
+            let on = pixel || sample;
+            assert!(listed || !on, "{name}: an interlock without its extension");
+            assert!(!(pixel && sample), "{name}: both interlocks enabled");
+            if sample {
+                // The sample interlock orders only fragments that cover a common sample.
+                let mut four = d.clone();
+                four.raster_sample_count = 4;
+                match device.new_render_pipeline_state(&four, crate::tests::no_constexpr_samplers) {
+                    Err(Error::Translation {
+                        error: metal2vulkan::error::Error::Unsupported(u),
+                        ..
+                    }) => assert_eq!(u.feature, Feature::RasterOrderGroups, "{name}: {u:?}"),
+                    Err(error) => panic!("{name}: four samples: {error}"),
+                    Ok(_) => panic!("{name}: four samples made under the sample interlock"),
                 }
-                Err(error) => panic!("{name}: {error}"),
-            };
-            assert!(on, "{name}: a state made without the pixel interlock");
+            }
+            let state =
+                match device.new_render_pipeline_state(&d, crate::tests::no_constexpr_samplers) {
+                    Ok(state) => state,
+                    Err(Error::Translation {
+                        error: metal2vulkan::error::Error::Unsupported(u),
+                        ..
+                    }) if !on => {
+                        assert_eq!(u.feature, Feature::RasterOrderGroups, "{name}: {u:?}");
+                        println!("pixel_interlock: {name}: no interlock; the state is refused");
+                        return;
+                    }
+                    Err(error) => panic!("{name}: {error}"),
+                };
+            assert!(on, "{name}: a state made without an interlock");
             const LAYERS: usize = 4;
             let mut buffers = Buffers::new(&device);
             let whole: [f32; 6] = [-1.0, -1.0, 3.0, -1.0, -1.0, 3.0];
@@ -107,9 +122,14 @@ mod on_device {
                 [layers, 0.0, 0.0, 1.0].repeat(pixels),
                 "{name}: the texels"
             );
+            let interlock = if pixel {
+                "fragmentShaderPixelInterlock"
+            } else {
+                "fragmentShaderSampleInterlock"
+            };
             println!(
-                "pixel_interlock: {name}: fragmentShaderPixelInterlock enabled; {pixels} pixels \
-                 summed {LAYERS} fragments in order"
+                "pixel_interlock: {name}: {interlock} enabled; {pixels} pixels summed {LAYERS} \
+                 fragments in order"
             );
         });
     }

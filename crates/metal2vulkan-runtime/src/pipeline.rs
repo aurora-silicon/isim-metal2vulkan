@@ -57,6 +57,21 @@
 //! `finish_pipeline` call, the state's make, a [`ComputePipelineState::prepare_dispatch`] call or
 //! a first use) and the first-use waits that waited for it.
 
+#[cfg(unix)]
+mod agx;
+#[cfg(not(unix))]
+#[path = "pipeline/no_agx.rs"]
+mod agx;
+pub(crate) use agx::address_range as native_address_range;
+pub(crate) use agx::dispatch_threads as native_dispatch_threads;
+pub(crate) use agx::metal_heaps as native_metal_heaps;
+#[cfg(unix)]
+pub(crate) use agx::{tile_kernel, KernelReply};
+pub(crate) use agx::{icb_table, ICB_TABLE_SLOT, NATIVE_IMAGEBLOCK_SIDE};
+pub use agx::set_icb_table;
+pub use agx::accept_text as native_accept;
+pub use agx::compute_ahead as native_compute_ahead;
+
 use crate::arrays::BINDINGS;
 use crate::cache;
 use crate::counters::{FirstUse, Gauge, Metric, VariantMake, VariantStart};
@@ -529,6 +544,8 @@ pub(crate) struct Kernel {
 
 /// What a kernel's `VkPipeline`s are created from.
 enum Code {
+    #[cfg_attr(not(unix), allow(dead_code, reason = "only native AGX makes it"))]
+    Native(agx::Native),
     /// A module at or under the stage bound: its words, of which each `VkPipeline`'s create
     /// makes a shader module of its own, specialized for it (`Create::specialize`) and destroyed
     /// once the create returns.
@@ -543,6 +560,7 @@ impl Code {
     /// The module's words.
     fn words(&self) -> &[u32] {
         match self {
+            Code::Native(_) => &[],
             Code::Module(words) => words,
             Code::Heavy(heavy) => &heavy.words,
         }
@@ -1024,6 +1042,10 @@ pub(crate) enum FieldValue {
     ZeroAddress,
     /// A `u64`: the `gpuResourceID` of the texture bound at the slot, 0 where none is.
     TextureId(u32),
+    /// A `u64`: a native kernel's texture at the slot (`pipeline::agx`): its index in the low
+    /// word and its `MTLTextureType` in the high, 0 where none is bound.
+    #[cfg_attr(not(unix), allow(dead_code, reason = "only native AGX makes it"))]
+    NativeTexture(u32),
     /// A `u64`: the `gpuResourceID` of the sampler state bound at the slot, 0 where none is.
     SamplerId(u32),
     /// A `u32`: the channel widths of the texture bound at the slot, as an integer write
@@ -1234,6 +1256,24 @@ impl crate::Device {
             .map_err(|error| error.of_stages([&descriptor.kernel]))
     }
 
+    /// Supply the original Metal library only for a private native build: `request` is the
+    /// operator's compiler request for the kernel (`pipeline::agx`).
+    pub fn native_compute_pipeline_state(
+        &self,
+        descriptor: &ComputePipelineDescriptor,
+        request: &[u8],
+        sampler_ids: impl FnOnce(&[NumberedSampler]) -> Result<Vec<u32>, Error>,
+    ) -> Result<ComputePipelineState, Error> {
+        if !crate::render::native_agx() {
+            return Err(Error::Vulkan {
+                call: "native AGX compute pipeline",
+                result: vk::Result::ERROR_FEATURE_NOT_PRESENT,
+            });
+        }
+        agx::state(self.core(), descriptor, Some(request), sampler_ids)
+            .map_err(|error| error.of_stages([&descriptor.kernel]))
+    }
+
     /// [`new_compute_pipeline_state`](Self::new_compute_pipeline_state), its translator's error
     /// naming no function.
     fn compute_pipeline_state(
@@ -1241,6 +1281,9 @@ impl crate::Device {
         descriptor: &ComputePipelineDescriptor,
         sampler_ids: impl FnOnce(&[NumberedSampler]) -> Result<Vec<u32>, Error>,
     ) -> Result<ComputePipelineState, Error> {
+        if crate::render::native_agx() {
+            return agx::state(self.core(), descriptor, None, sampler_ids);
+        }
         if descriptor.support_indirect_command_buffers {
             return Err(Error::Unsupported(Gap::IndirectCommandBuffers {
                 kind: IndirectCommandsKind::ComputeCommands,
@@ -2380,7 +2423,7 @@ impl ComputePipelineState {
     pub(crate) fn module_words(&self) -> Option<Vec<u32>> {
         match &self.inner.compiled.whole.code {
             Code::Module(words) => Some(words.to_vec()),
-            Code::Heavy(_) => None,
+            Code::Native(_) | Code::Heavy(_) => None,
         }
     }
 
@@ -3008,6 +3051,26 @@ impl Lowered {
 }
 
 impl Kernel {
+    /// Whether the kernel is an Apple-compiled one (`pipeline::agx`), which runs every grid on
+    /// its one module: the hardware takes a ragged grid in threads.
+    pub(crate) fn is_native(&self) -> bool {
+        matches!(self.code, Code::Native(_))
+    }
+
+    /// Whether the kernel is an Apple-compiled one that may store an imageblock slice to a texture
+    /// (`write_imageblock_slice_to_texture`), which writes the whole block the hardware lays out
+    /// (`pipeline::agx`'s `stores_imageblock_slices`).
+    pub(crate) fn stores_imageblock_slices(&self) -> bool {
+        matches!(&self.code, Code::Native(native) if native.stores_imageblock_slices())
+    }
+
+    /// Whether the kernel is an Apple-compiled one whose private ICD lays its imageblock out in a
+    /// tile of the dispatch's imageblock size where it stores slices of it
+    /// (`isim_create_compute_tile`), refusing by name a tile its GPU has none of.
+    pub(crate) fn lays_out_imageblock_tiles(&self) -> bool {
+        matches!(&self.code, Code::Native(native) if native.lays_out_tiles())
+    }
+
     /// The translator's `pipeline` as a module of the device, with its interface: its words,
     /// kept for each make's own shader module. Err: what the kernel reads that the compute
     /// encoder does not supply.
@@ -3242,6 +3305,9 @@ impl Kernel {
     /// For the device tests: the bytes of the module the kernel keeps.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) fn module_bytes(&self) -> u64 {
+        if let Code::Native(native) = &self.code {
+            return native.bytes();
+        }
         size_of_val(self.code.words()) as u64
     }
 
@@ -3254,6 +3320,14 @@ impl Kernel {
 
     /// The `VkPipeline` of `variant`, its words twin's where `words`.
     fn make(&self, core: &Core, variant: &Variant, words: bool) -> Result<vk::Pipeline, Error> {
+        if let Code::Native(native) = &self.code {
+            return native.make(
+                core,
+                variant.size,
+                variant.lengths.as_slice(),
+                variant.lengths.imageblock,
+            );
+        }
         let (ids, data) = self.specialization(variant, words);
         let stage = self.create(&ids, &data);
         let words = stage.specialize(self.code.words())?;
@@ -3291,6 +3365,7 @@ impl Kernel {
                 unsafe { core.device.create_compute_pipelines(cache, &[info], None) }
             };
         match &self.code {
+            Code::Native(_) => unreachable!(),
             Code::Module(_) => {
                 let info = vk::ShaderModuleCreateInfo::default().code(&words);
                 // SAFETY: the words are the translator's SPIR-V with its specialization constants

@@ -4784,7 +4784,8 @@ define void @nil_read_kernel(ptr addrspace(1) %in, ptr addrspace(1) %out, i32 %t
 
     /// The form of a kernel's `[[stage_in]]` the runtime does not build is refused as
     /// `Gap::StageIn` of its own kind: `setStageInRegionWithIndirectBuffer:indirectBufferOffset:`
-    /// (`IndirectRegion`) at its call. A thread-position layout of `MTLBufferLayoutStrideDynamic`,
+    /// (`IndirectRegion`) at the dispatch of a translated kernel that reads the region, which
+    /// records nothing; the call itself takes the region. A thread-position layout of `MTLBufferLayoutStrideDynamic`,
     /// whose stride the encoder pushes from the bind, a constant step of such a layout, which reads
     /// no stride, and an attribute the kernel does not read (a fifth, at buffer 3, of a dynamic
     /// layout), which nothing fetches, each make their state.
@@ -4807,12 +4808,15 @@ define void @nil_read_kernel(ptr addrspace(1) %in, ptr addrspace(1) %out, i32 %t
             let made = |descriptor: &ComputePipelineDescriptor| {
                 device.new_compute_pipeline_state(descriptor, crate::tests::no_constexpr_samplers)
             };
+            let mut states = vec![];
             for (descriptor, what) in [
                 (&dynamic, "a thread-position step of a dynamic layout"),
                 (&constant, "a constant step of a dynamic layout"),
                 (&unread, "an unread attribute of a dynamic layout"),
             ] {
-                made(descriptor).unwrap_or_else(|error| panic!("{name}: {what}: {error}"));
+                states.push(
+                    made(descriptor).unwrap_or_else(|error| panic!("{name}: {what}: {error}")),
+                );
             }
             let mut buffers = Buffers::new(&device, 4096);
             let region = buffers.buffer(24);
@@ -4821,7 +4825,13 @@ define void @nil_read_kernel(ptr addrspace(1) %in, ptr addrspace(1) %out, i32 %t
             let mut encoder = command_buffer
                 .compute_command_encoder(DispatchType::Serial)
                 .expect("an encoder");
-            let indirect = encoder.set_stage_in_region_with_indirect_buffer(&region, 0);
+            encoder
+                .set_compute_pipeline_state(&states[0])
+                .expect("a state");
+            encoder
+                .set_stage_in_region_with_indirect_buffer(&region, 0)
+                .unwrap_or_else(|error| panic!("{name}: the indirect region: {error}"));
+            let indirect = encoder.dispatch_threads([4, 1, 1], [4, 1, 1]);
             assert!(
                 matches!(
                     indirect,

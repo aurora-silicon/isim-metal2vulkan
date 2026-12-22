@@ -125,14 +125,14 @@ pub use indirect_draws::IndirectDrawLayout;
 pub use interface::{
     AccessSet, AttributeFetch, BufferForm, BufferKind, BufferSlot, CommandWrites, NumberedSampler,
     PatchDomain, PipelineInterface, PlacedField, PushLoc, PushPlacement, SamplerSlot,
-    SlotInterface, TextureAccess, TextureSlot, ThreadgroupArgument, Window,
+    SlotInterface, TextureAccess, TextureSlot, ThreadgroupArgument, UnboundAccesses, Window,
 };
 pub use layout::{
     BindingSource, DescriptorBinding, DescriptorSetLayout, PipelineLayout, PushConstantRange,
 };
 pub use link::{
     heap_sampler_capacity, heap_unused_while_pending, in_place_word, INPUT_ATTACHMENT_SET,
-    IN_PLACE, IN_PLACE_COLORS, IN_PLACE_COLOR_SHIFT, SECOND_PLANE_SET,
+    INT64_ATOMIC_ELEMENTS, IN_PLACE, IN_PLACE_COLORS, IN_PLACE_COLOR_SHIFT, SECOND_PLANE_SET,
 };
 pub use lower_inputs::{
     AliasView, AmplificationDraws, ChannelWrite, ExtendedRangeColor, ExtendedUnormBlend,

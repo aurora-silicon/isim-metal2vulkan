@@ -770,6 +770,8 @@ pub enum Feature {
     SamplerBorderColor,
     /// Sampler LOD bias.
     SamplerLodBias,
+    /// A minimum or maximum reduction on a device without `samplerFilterMinmax`.
+    SamplerReductionMode,
     /// Sampler compare functions outside what Vulkan allows for the image.
     SamplerCompare,
     /// A constexpr sampler with pixel coordinates and a compare function, which Apple's compiler

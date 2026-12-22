@@ -891,7 +891,7 @@ MTLCommandEncoder.h	MTLCommandEncoder	protocol	MTLCommandEncoder		I	runtime	Comp
 MTLCommandEncoder.h	MTLCommandEncoder	property	device		M			every encoder's device	S	labels
 MTLCommandEncoder.h	MTLCommandEncoder	property	label		O			the consumer's (metal2vulkan-runtime's README, What the consumer implements)		
 MTLCommandEncoder.h	MTLCommandEncoder	method	endEncoding		I	runtime	ComputeCommandEncoder::end_encoding	each encoder's `end_encoding(self)`		
-MTLCommandEncoder.h	MTLCommandEncoder	method	barrierAfterQueueStages:beforeStages:		M			a barrier between this encoder's stages and earlier work of the queue (macOS 26)	M	barriers
+MTLCommandEncoder.h	MTLCommandEncoder	method	barrierAfterQueueStages:beforeStages:		I	runtime	ComputeCommandEncoder::barrier_after_queue_stages	each encoder's `barrier_after_queue_stages`		
 MTLCommandEncoder.h	MTLCommandEncoder	method	insertDebugSignpost:		M			debug signposts: no effect on results	S	labels
 MTLCommandEncoder.h	MTLCommandEncoder	method	pushDebugGroup:		M			debug groups: no effect on results	S	labels
 MTLCommandEncoder.h	MTLCommandEncoder	method	popDebugGroup		M			debug groups	S	labels
@@ -1214,7 +1214,7 @@ MTLEvent.h	MTLSharedEventListener	method	initWithDispatchQueue:		O			a GCD dispa
 MTLEvent.h	MTLSharedEventListener	property	dispatchQueue		O			a GCD dispatch queue is macOS's		
 MTLEvent.h	MTLSharedEventListener	class method	sharedListener		M			a process-wide listener	S	events
 MTLEvent.h	MTLSharedEvent	protocol	MTLSharedEvent		I	runtime	SharedEvent			
-MTLEvent.h	MTLSharedEvent	method	notifyListener:atValue:block:		I	runtime	SharedEvent::notify_listener			
+MTLEvent.h	MTLSharedEvent	method	notifyListener:atValue:block:		I	runtime	SharedEvent::notify_listener, SharedEvent::add_listener			
 MTLEvent.h	MTLSharedEvent	method	newSharedEventHandle		M			texture and event handles shared across processes	M	sharing
 MTLEvent.h	MTLSharedEvent	method	waitUntilSignaledValue:timeoutMS:		I	runtime	SharedEvent::wait_until_signaled_value			
 MTLEvent.h	MTLSharedEvent	property	signaledValue		I	runtime	SharedEvent::signaled_value			

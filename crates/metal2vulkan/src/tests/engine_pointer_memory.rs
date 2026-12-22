@@ -51,7 +51,7 @@ const fn slot_guest(i: u64) -> u64 {
     0x0000_0001_0000_0000 + i * 0x1_0000
 }
 /// The Metal (and device) address of the extra allocation `k`.
-const fn alloc_guest(k: u64) -> u64 {
+pub(super) const fn alloc_guest(k: u64) -> u64 {
     0x0000_0003_0000_0000 + k * 0x1_0000
 }
 
@@ -73,7 +73,7 @@ fn profile_without(stem: &str, features: &[VkFeature]) -> DeviceProfile {
 }
 
 /// Profile-A profiles, with and without `u64` buffer atomics and the native `f32` add.
-fn profiles() -> Vec<(String, DeviceProfile)> {
+pub(super) fn profiles() -> Vec<(String, DeviceProfile)> {
     ["moltenvk-m3", "lavapipe", "amd-rdna2-apu-radv"]
         .into_iter()
         .map(|stem| (stem.to_owned(), profile_without(stem, &[])))
@@ -146,7 +146,7 @@ fn kslot(index: u32) -> ResourceSlot {
     }
 }
 
-fn words(bytes: &[u8]) -> Vec<u32> {
+pub(super) fn words(bytes: &[u8]) -> Vec<u32> {
     bytes
         .as_chunks::<4>()
         .0
@@ -155,15 +155,15 @@ fn words(bytes: &[u8]) -> Vec<u32> {
         .collect()
 }
 
-fn le_words(words: &[u32]) -> Vec<u8> {
+pub(super) fn le_words(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
 
 /// The binder stand-in's memory: the kernel's buffers (each bound at its start, at its Metal
 /// address, which under the identity domains is its device address) and extra allocations.
-struct Memory {
-    slots: Vec<Vec<u8>>,
-    allocs: Vec<Vec<u8>>,
+pub(super) struct Memory {
+    pub(super) slots: Vec<Vec<u8>>,
+    pub(super) allocs: Vec<Vec<u8>>,
 }
 
 /// `[[buffer(slot)]]` bound at byte `offset` of the extra allocation `alloc` instead of at the
@@ -179,21 +179,21 @@ struct Bind {
 
 /// The buffers of one run, in the order the output lists them: the slots, the extra
 /// allocations, and the zero range.
-struct Layout {
+pub(super) struct Layout {
     slots: usize,
 }
 
 impl Layout {
-    fn slot(&self, i: usize) -> usize {
+    pub(super) fn slot(&self, i: usize) -> usize {
         i
     }
-    fn alloc(&self, k: usize) -> usize {
+    pub(super) fn alloc(&self, k: usize) -> usize {
         self.slots + k
     }
 }
 
 /// The resources of `plan` over `mem` for `threads` invocations in one threadgroup.
-fn resources(plan: &Plan, mem: &Memory, threads: u32) -> (Resources, Layout) {
+pub(super) fn resources(plan: &Plan, mem: &Memory, threads: u32) -> (Resources, Layout) {
     resources_bound(plan, mem, threads, &[])
 }
 
@@ -266,7 +266,7 @@ fn resources_bound(plan: &Plan, mem: &Memory, threads: u32, binds: &[Bind]) -> (
 
 /// Compile entry `entry` of `bc` for `p` under `inputs`, pass L3, and return the plan and the
 /// typed module the interpreter runs.
-fn checked(
+pub(super) fn checked(
     bc: &[u8],
     entry: &str,
     p: &DeviceProfile,
@@ -289,7 +289,7 @@ fn checked(
 }
 
 /// Run `m` in both scheduling orders: each order's output buffers.
-fn run_orders(m: &TypedModule, res: &Resources, what: &str) -> Vec<Vec<Vec<u8>>> {
+pub(super) fn run_orders(m: &TypedModule, res: &Resources, what: &str) -> Vec<Vec<Vec<u8>>> {
     [Order::Forward, Order::Reverse]
         .into_iter()
         .map(|order| {

@@ -18,7 +18,9 @@
 //!    (`VertexFetch::SignedFixedFunction`), the device's `SINT` fetch sign-extending each
 //!    component as Metal's does;
 //! 2. the per-attribute choice of `metal::vertex::attribute_fetch` (format, step, profile), in
-//!    item 1's Vulkan format, which fetches every attribute in fixed function or refuses it.
+//!    item 1's Vulkan format, which fetches every attribute in fixed function or refuses it, but
+//!    `FloatRGB9E5`, which no fixed-function input fetches: that one attribute is pulled, at any
+//!    step, beside the pipeline's fixed-function attributes.
 //!    A layout of Metal's **constant step** is answered there at vertex rate, and this module
 //!    emits its binding with a **stride of 0**
 //!    ([`binding_stride`]): a vertex-rate binding fetches element `vertexIndex`, Metal's constant
@@ -53,10 +55,11 @@
 //!    input would fetch at the stream position, where the function reads the vertex its index
 //!    names, and a command binds its vertex buffers by address alone.
 //!
-//! Items 2 to 6 pull nothing: item 2's cases are `metal::vertex::attribute_fetch`'s refusals, and
-//! items 3 to 6 refuse as `Feature::VertexInputLayout`. What item 7 pulls is read through
-//! the source buffer's device address, as every slot is read, at the layout's pushed stride
-//! (`PushField::VertexBufferStride`).
+//! Items 3 to 6 pull nothing: they refuse as `Feature::VertexInputLayout`. Items 3 and 4 hold item
+//! 2's pulled attribute to the same alignment and limits, as item 7 holds every attribute before it
+//! pulls it, so a descriptor links or is refused alike in every form. What items 2 and 7 pull is
+//! read through the source buffer's device address, as every slot is read, at the layout's pushed
+//! stride (`PushField::VertexBufferStride`).
 //!
 //! A fixed-function entry keeps nothing of the format (`VertexFetch::FixedFunction`): no
 //! instruction of the module names it, so every format the device fetches in fixed function
@@ -180,8 +183,8 @@ fn resolve<'a>(
     pull_every: bool,
 ) -> Result<BTreeMap<u32, Resolved<'a>>, Error> {
     let l = &p.fields().limits;
-    // Every attribute is fetched in fixed function (item 2): what a fixed-function attribute
-    // cannot take is refused (the module docs).
+    // Every attribute is fetched in fixed function but the one format no fixed-function input
+    // fetches (item 2): what a fixed-function attribute cannot take is refused (the module docs).
     if let Some(d) = desc {
         d.check_layouts()?;
     }

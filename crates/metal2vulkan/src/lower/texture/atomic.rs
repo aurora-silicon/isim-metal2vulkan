@@ -28,11 +28,19 @@
 //! **`ulong`**. Metal's `atomic_{min,max}` of a `ulong` texture compare the texel's unsigned 64-bit
 //! value, the low word in R and the high word in G of the `RG32Uint` texture Metal binds, with lane
 //! 0 of the operand, and return nothing (measured on Apple M3 Max, 4096 contending threads exact).
-//! Each is refused on every device (`Unsupported{ImageAtomics}`, not implemented): its one exact
-//! form is a 64-bit image atomic (`shaderImageInt64Atomics`), which no runtime enables. A 64-bit
-//! compare-and-update of an image texel is one atomic, which neither two 32-bit word atomics nor a
-//! lock (Vulkan promises no forward progress to a spinning invocation) can make, and an optimally
-//! tiled image has no memory a buffer atomic could reach.
+//! Its one exact form is a 64-bit image atomic: a 64-bit compare-and-update of an image texel is
+//! one atomic, which neither two 32-bit word atomics nor a lock (Vulkan promises no forward
+//! progress to a spinning invocation) can make, and an optimally tiled image has no memory a buffer
+//! atomic could reach. On a profile whose consumer enables `shaderImageInt64Atomics`
+//! (`VK_EXT_shader_image_atomic_int64`) each is one `OpAtomicUMin` / `OpAtomicUMax` of 64 bits,
+//! relaxed, at `Device` scope (`Int64Atomics`), on the `OpImageTexelPointer` of the texel in the
+//! slot's `R64ui` image (`Int64ImageEXT`, `SPV_EXT_shader_image_int64`; `slot::declare_wide`):
+//! element `pipeline::INT64_ATOMIC_ELEMENTS` plus the slot's index of the set-1 storage array,
+//! where the consumer holds the bound texture's `R64_UINT` view, whose texel is the `RG32Uint`
+//! texel's 64 bits (R the low word, G the high, as the view's texel block is read in memory order).
+//! The slot's reads and writes keep its own `RG32` declaration. Out of bounds, as every texture
+//! atomic below. On any other profile, and for a heap element, a texture buffer or a cube, each is
+//! refused (`Unsupported{ImageAtomics}`, not implemented).
 //!
 //! **Out of bounds**. Metal returns 0 from an atomic outside the texture and changes nothing, and a
 //! compare-exchange there fails and leaves `expected` as passed. A device under robust image access
@@ -42,6 +50,7 @@
 
 use crate::air::intrinsics::{AtomicOp as AirOp, ImageDim, ImageShape, MemFlags, TexRole};
 use crate::air::ir::{Inst, InstId, Value, ValueId};
+use crate::device::requirements::VkFeature;
 use crate::error::{Error, Feature, Unsupported};
 use crate::lower::access::atomic::spin;
 use crate::lower::access::local::{self, LocalAccess};
@@ -84,6 +93,9 @@ pub struct TexAtomic {
     /// A load an exit of a loop holding it depends on (`access::atomic::spin`): it acquires image
     /// memory.
     pub spin: bool,
+    /// A `ulong` texel's `min` or `max`: a 64-bit atomic on the slot's `R64ui` image
+    /// (`SlotPlan::wide`), its operand lane 0 of a held `<4 x u64>`, with no result.
+    pub wide: bool,
 }
 
 impl TexAtomic {
@@ -130,14 +142,26 @@ pub(super) fn select(
 ) -> Result<super::TextureStrategy, Error> {
     // A heap group's texture atomic goes through the group's R32 class (`slot::declare_heap`).
     // Metal's texture atomics take 32-bit integer texels, and a `ulong` texel's `min` and `max`,
-    // which no form is built for (the module's docs).
-    match texel.0.conv {
-        TexelConv::I32 => {}
+    // which a slot's `R64ui` class takes where the profile has 64-bit image atomics (the module's
+    // docs).
+    let wide = match texel.0.conv {
+        TexelConv::I32 => false,
         TexelConv::U64Words if matches!(op, AirOp::Min | AirOp::Max) => {
-            return Err(Unsupported::not_implemented(Feature::ImageAtomics).into());
+            let image_int64 = cx
+                .profile
+                .fields()
+                .enabled
+                .features
+                .contains(&VkFeature::ShaderImageInt64Atomics);
+            let slot = matches!(image, ImageRef::Slot(_));
+            let shaped = !matches!(shape.dim, ImageDim::Buffer | ImageDim::Cube) && !shape.ms;
+            if !(image_int64 && slot && shaped) {
+                return Err(Unsupported::not_implemented(Feature::ImageAtomics).into());
+            }
+            true
         }
         _ => return Err(refuse()),
-    }
+    };
     let signed = texel.1 == TexelClass::Sint;
     // The positions whose only established value is zero.
     let zero_offset = ops.get(TexRole::Offset).is_none_or(|v| is_zero(cx, v));
@@ -167,7 +191,8 @@ pub(super) fn select(
     };
     let at_ = coord(cx, ops, shape)?;
     let guard = slot::write_guard(cx, shape.dim == ImageDim::Buffer);
-    let result = if op == AirOp::Store {
+    // A `ulong` `min` or `max` returns nothing.
+    let result = if op == AirOp::Store || wide {
         None
     } else {
         Some(cx.lowered_repr(Value::Inst(at), inst.ty)?)
@@ -176,7 +201,10 @@ pub(super) fn select(
         Some(v) => Some(id(cx, v)?),
         None => None,
     };
-    mark(cx, image, |u| u.atomic = true);
+    match wide {
+        true => mark(cx, image, |u| u.wide_atomic = true),
+        false => mark(cx, image, |u| u.atomic = true),
+    }
     let spin = op == AirOp::Load && spin::is_spin(cx, at);
     Ok(super::TextureStrategy::Atomic(TexAtomic {
         image,
@@ -188,6 +216,7 @@ pub(super) fn select(
         guard,
         result,
         spin,
+        wide,
     }))
 }
 
@@ -216,21 +245,33 @@ pub(super) fn emit(
 ) -> BResult<Option<SValue>> {
     let (decl, ptr) = match a.image {
         ImageRef::Slot(index) => {
-            let decl = cx
-                .plan
-                .families
-                .texture
-                .slots
-                .get(&index)
-                .and_then(|s| s.decl);
-            let global = cx.decl.families.texture.images.get(&index).copied();
+            let slot = cx.plan.families.texture.slots.get(&index);
+            let (decl, global) = match a.wide {
+                true => (
+                    slot.and_then(|s| s.wide),
+                    cx.decl.families.texture.wide.get(&index).copied(),
+                ),
+                false => (
+                    slot.and_then(|s| s.decl),
+                    cx.decl.families.texture.images.get(&index).copied(),
+                ),
+            };
             let (Some(decl), Some((g, _))) = (decl, global) else {
                 return Err(cx.fail(format!("texture slot {index} is not declared")));
             };
             let base = fb.module().global_value(g)?;
             // The slot's image is the element of its class's set-1 array at the index its
-            // resource ID holds (`emit::identity_id`).
+            // resource ID holds (`emit::identity_id`); a `ulong` atomic's, that index's 64-bit
+            // atomic element (`pipeline::INT64_ATOMIC_ELEMENTS` past it).
             let (element, _) = super::emit::identity_id(cx, fb, index)?;
+            let element = match a.wide {
+                true => {
+                    let first = fb.u32_const(crate::pipeline::INT64_ATOMIC_ELEMENTS)?;
+                    let first = fb.module().const_value(first)?;
+                    fb.binary(BinOp::IAdd, element, first)?
+                }
+                false => element,
+            };
             (decl, fb.access_chain(base, &[element])?)
         }
         ImageRef::Heap { group, handle } => {
@@ -243,10 +284,11 @@ pub(super) fn emit(
         signed: false,
     })?;
     let sampled = fb.module().ty(SType::Int {
-        width: 32,
+        width: if a.wide { 64 } else { 32 },
         signed: a.signed,
     })?;
-    // Lane 0 of a held `<4 x i32>`, as the image's sampled type.
+    // Lane 0 of a held `<4 x i32>`, as the image's sampled type; a `ulong` atomic's, of a held
+    // `<4 x u64>`, is the `R64ui` image's.
     let lane = |fb: &mut FunctionBuilder<'_>, v: SValue| -> BResult<SValue> {
         let x = fb.composite_extract(v, &[0])?;
         if a.signed {

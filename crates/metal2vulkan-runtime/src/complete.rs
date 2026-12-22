@@ -148,6 +148,10 @@ pub(crate) struct Sent {
     pub(crate) held: bool,
 }
 
+// Every submission in flight holds one Item, and nearly all are command buffers or uploads,
+// both large: boxing Command would cost a heap allocation per command buffer to save some 300
+// bytes on the few others.
+#[allow(clippy::large_enum_variant)]
 enum Item {
     Command {
         cb: Arc<CbInner>,

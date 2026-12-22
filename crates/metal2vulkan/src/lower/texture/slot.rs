@@ -33,7 +33,8 @@ pub enum TexelClass {
     Sint,
     Uint,
     /// `ulong`: an `RG32Uint` texture, declared as an `RG32` unsigned image whose two words the
-    /// shader joins and splits.
+    /// shader joins and splits, and its atomics' `R64ui` image (`SlotPlan::wide`), whose texel is
+    /// one unsigned 64-bit integer.
     Uint64,
 }
 
@@ -61,6 +62,9 @@ pub struct Uses {
     pub compare: bool,
     /// Updated by a texture atomic: it reads and writes texels of an `R32` format.
     pub atomic: bool,
+    /// Updated by a `ulong` texture's `atomic_min` or `atomic_max`: through its texture's 64-bit
+    /// atomic element, an `R64ui` image ([`SlotPlan::wide`]), beside the slot's own declaration.
+    pub wide_atomic: bool,
     /// Read, written, or size-queried at a level other than the constant 0: a storage slot is
     /// declared as its level views.
     pub level_views: bool,
@@ -124,6 +128,14 @@ impl ImageDecl {
                 width: 32,
                 signed: true,
             })?,
+            // A `ulong` slot's atomics go through an `R64ui` image, whose texel is one unsigned
+            // 64-bit integer (`Int64ImageEXT`).
+            TexelClass::Uint64 if self.format == crate::spv::ImageFormat::R64ui => {
+                mb.ty(SType::Int {
+                    width: 64,
+                    signed: false,
+                })?
+            }
             // A `ulong` slot is an `RG32` unsigned image.
             TexelClass::Uint | TexelClass::Uint64 => mb.ty(SType::Int {
                 width: 32,
@@ -169,6 +181,11 @@ pub struct SlotPlan {
     /// The declaration, set by [`finish`] for a slot that is read, written, or queried, or
     /// whose faces are fetched.
     pub decl: Option<ImageDecl>,
+    /// The `R64ui` declaration a `ulong` texture's `atomic_min` and `atomic_max` on the slot go
+    /// through ([`Uses::wide_atomic`]), set by [`finish`]: an element of the set-1 storage array's
+    /// 64-bit atomic elements (`pipeline::INT64_ATOMIC_ELEMENTS`), the bound texture's `R64_UINT`
+    /// view, whose texel is the `RG32Uint` texel's 64 bits, R the low word and G the high.
+    pub wide: Option<ImageDecl>,
     /// The slot is bound to a 4:2:2 texture (`LoweringInputs::chroma_pairs`), whose `float` 2D
     /// sampled reads, samples and gathers decode its bytes (`super::chroma`).
     pub chroma: bool,
@@ -191,6 +208,7 @@ impl SlotPlan {
             volatile: false,
             offset_base: false,
             decl: None,
+            wide: None,
             chroma: false,
             two_plane: false,
         }
@@ -220,7 +238,7 @@ impl SlotPlan {
     pub fn interface(&self) -> Option<TextureSlot> {
         let shape = self.shape?;
         let u = &self.uses;
-        if !(u.read || u.write || u.query || u.sample || u.atomic) {
+        if !(u.read || u.write || u.query || u.sample || u.atomic || u.wide_atomic) {
             return None;
         }
         let texture_type = match (shape.dim, shape.array, shape.ms) {
@@ -240,7 +258,11 @@ impl SlotPlan {
             texture_type,
             sampled_type,
             depth_compare: self.uses.compare,
-            access: TextureAccess::new(u.sample, u.read || u.atomic, u.write || u.atomic),
+            access: TextureAccess::new(
+                u.sample,
+                u.read || u.atomic || u.wide_atomic,
+                u.write || u.atomic || u.wide_atomic,
+            ),
             storage: self.storage(),
             declared_format: (self.decl.as_ref()).is_some_and(|d| {
                 d.usage == ImageUsage::Storage && d.format != crate::spv::ImageFormat::Unknown
@@ -975,7 +997,8 @@ fn ulong_format(
 /// storage-atomic feature (a texel buffer's storage-texel-buffer-atomic one). The slot's choice,
 /// when there is one, must be that format; without one, Metal's rule gives it (the binder's view of
 /// an `R32` texture, and the `R32` neutral of an unbound storage slot of that numeric type, have
-/// it). A `ulong` texture's atomics are refused before (`atomic::select`).
+/// it). A `ulong` texture's atomics go through the slot's `R64ui` declaration instead
+/// ([`declare_wide`]).
 fn atomic_format(
     cx: &SelectCx<'_>,
     s: &SlotPlan,
@@ -1044,7 +1067,7 @@ fn level_views(
         return Ok(None);
     }
     // An image texel pointer into an element is not modelled (the atomics take no level).
-    if u.atomic {
+    if u.atomic || u.wide_atomic {
         return Err(refuse());
     }
     let n = max_levels(cx.profile, shape.dim);
@@ -1190,6 +1213,57 @@ fn declare_slot(
     })
 }
 
+/// The `R64ui` declaration of slot `s` of shape `shape`, which a `ulong` texture's `atomic_min` and
+/// `atomic_max` go through ([`SlotPlan::wide`]), checked on the profile. Metal binds only an
+/// `RG32Uint` texture to a `ulong` parameter. Vulkan's one exact compare-and-update of a 64-bit
+/// image texel is a 64-bit image atomic (`shaderImageInt64Atomics`, which `atomic::select` asked of
+/// the profile) on an image declared `R64ui` (VUID-StandaloneSpirv-OpImageTexelPointer-04658) of a
+/// 64-bit sampled type, whose view's format must then have a 64-bit component
+/// (VUID-vkCmdDispatch-SampledType-04470): the bound texture's `R64_UINT` view, of the same
+/// compatibility class as its `R32G32_UINT` one, which the consumer holds at the texture's 64-bit
+/// atomic element (`pipeline::INT64_ATOMIC_ELEMENTS`). The device must have the storage-atomic
+/// feature of `R64_UINT`, else `Unsupported{Format}` names it. The slot's own declaration, which its
+/// reads and writes take, is unchanged: both views hold the same 64 bits of each texel, R the low
+/// word and G the high. A cube or texture buffer is refused before (`atomic::select`).
+fn declare_wide(cx: &SelectCx<'_>, s: &SlotPlan, shape: ImageShape) -> Result<ImageDecl, Error> {
+    let usage = FormatUsage::StorageImageAtomic;
+    if !cx.profile.supports_format(vk::Format::R64_UINT, usage) {
+        return Err(Unsupported::needs(
+            Feature::Format,
+            Capability::Format {
+                format: vk::Format::R64_UINT,
+                usage,
+            },
+        )
+        .into());
+    }
+    let dim = match shape.dim {
+        ImageDim::D1 => Dim::D1,
+        ImageDim::D2 => Dim::D2,
+        ImageDim::D3 => Dim::D3,
+        ImageDim::Cube | ImageDim::Buffer => {
+            return Err(cx.invariant("a ulong texture atomic on a cube or a texture buffer"))
+        }
+    };
+    if !s.storage() || shape.ms || shape.depth {
+        return Err(refuse());
+    }
+    Ok(ImageDecl {
+        dim,
+        arrayed: shape.array,
+        multisampled: false,
+        depth: false,
+        usage: ImageUsage::Storage,
+        format: crate::spv::ImageFormat::R64ui,
+        texel: TexelClass::Uint64,
+        cube_as_array: false,
+        class: StorageImageClass::Identity,
+        level_views: None,
+        extended: None,
+        x_channel: false,
+    })
+}
+
 /// The device compares a depth texture's texels (a sample or gather with comparison). Metal's
 /// `Depth32Float` texels hold any `float`, which a depth image keeps outside `[0, 1]` only under
 /// `VK_EXT_depth_range_unrestricted`, which no runtime enables: without it Vulkan takes no such
@@ -1216,7 +1290,8 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
     // refusal is the answer, not an input that would not let the function compile.
     let mut input = None;
     for (index, s) in &cx.families.texture.slots {
-        let used = s.uses.read || s.uses.write || s.uses.query || s.uses.atomic || s.uses.faces;
+        let u = &s.uses;
+        let used = u.read || u.write || u.query || u.atomic || u.wide_atomic || u.faces;
         let Some(shape) = s.shape.filter(|_| used) else {
             continue;
         };
@@ -1228,7 +1303,11 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
             }
             Err(error) => return Err(error),
         };
-        decls.push((*index, d));
+        let wide = match u.wide_atomic {
+            true => Some(declare_wide(cx, s, shape)?),
+            false => None,
+        };
+        decls.push((*index, d, wide));
     }
     // No variant is chosen by a slot's bound texture (cross-class reads, a texture buffer's
     // parts): the slot reads whatever texture its resource ID names through the plain form.
@@ -1271,16 +1350,22 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
         }
     }
     // A slot's texture is an element of its class's array too, so a load through a slot may meet
-    // a store through any slot or group of that array.
-    for (index, d) in &decls {
-        let (Some(class), Some(s)) = (identity_class(d), cx.families.texture.slots.get(index))
-        else {
+    // a store through any slot or group of that array. A `ulong` atomic updates the texels the
+    // slot's own class reads and writes, through its `R64ui` class's element, which is an array of
+    // its own: it counts as an atomic of both.
+    for (index, d, wide) in &decls {
+        let Some(s) = cx.families.texture.slots.get(index) else {
             continue;
         };
-        let u = array_uses.entry(array_of(class)).or_default();
-        u.read |= s.uses.read;
-        u.write |= s.uses.write;
-        u.atomic |= s.uses.atomic;
+        if let Some(class) = identity_class(d) {
+            let u = array_uses.entry(array_of(class)).or_default();
+            u.read |= s.uses.read;
+            u.write |= s.uses.write;
+            u.atomic |= s.uses.atomic || s.uses.wide_atomic;
+        }
+        if let Some(class) = wide.as_ref().and_then(identity_class) {
+            array_uses.entry(array_of(class)).or_default().atomic = true;
+        }
     }
     let volatile_arrays: Vec<ImageHandleClass> = array_uses
         .iter()
@@ -1297,7 +1382,7 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
             h.volatile = in_volatile_array(class);
         }
     }
-    for (index, d) in decls {
+    for (index, d, wide) in decls {
         // A write of an 8-bit sRGB format's codes encodes by the device's conversion
         // (`emit::srgb_codes`, `pack::pack`'s `unorm4x8_srgb`), where Metal encodes through its
         // twelve-bit table; a read's decode records its own note.
@@ -1314,9 +1399,11 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
         if srgb && written {
             cx.precision.insert(PrecisionNote::DevicePackConversion);
         }
-        let volatile = identity_class(&d).is_some_and(in_volatile_array);
+        let volatile = identity_class(&d).is_some_and(in_volatile_array)
+            || (wide.as_ref().and_then(identity_class)).is_some_and(in_volatile_array);
         if let Some(s) = cx.families.texture.slots.get_mut(&index) {
             s.decl = Some(d);
+            s.wide = wide;
             s.volatile = volatile;
         }
     }
@@ -1361,7 +1448,9 @@ impl SlotPlan {
 /// atomic's `R32ui` / `R32i` ([`atomic_format`]) or of a `ulong` texture's `Rg32ui`
 /// ([`ulong_format`]), each the format Metal requires of the bound texture there, whose storage
 /// element is of that format. A `ulong` slot is an `RG32` unsigned image whose two words the
-/// shader joins and splits, so its class is the unsigned integer one of its shape. A texture
+/// shader joins and splits, so its class is the unsigned integer one of its shape; its atomics'
+/// `R64ui` declaration ([`declare_wide`]) is the `ulong` class of its shape and format, whose
+/// elements are the 64-bit atomic elements (`pipeline::INT64_ATOMIC_ELEMENTS`). A texture
 /// buffer's is a texel buffer's, uniform where the slot reads and storage where it writes, the
 /// element its resource ID holds in the texel-buffer arrays. A storage cube or cube array is
 /// declared as the 2D array of its faces (layer `6 · cube + face`), which is its storage element:
@@ -1398,6 +1487,7 @@ pub(crate) fn identity_class(decl: &ImageDecl) -> Option<ImageHandleClass> {
         (true, crate::spv::ImageFormat::Rg32ui) => {
             StorageFormatClass::Format(vk::Format::R32G32_UINT)
         }
+        (true, crate::spv::ImageFormat::R64ui) => StorageFormatClass::Format(vk::Format::R64_UINT),
         (true, _) => return None,
     };
     if !plain {
@@ -1407,9 +1497,10 @@ pub(crate) fn identity_class(decl: &ImageDecl) -> Option<ImageHandleClass> {
         dim,
         arrayed: decl.arrayed,
         multisampled: decl.multisampled,
-        sampled_type: match decl.texel {
-            TexelClass::Uint64 => SampledType::Uint,
-            texel => texel.sampled_type(),
+        sampled_type: match (decl.texel, decl.format) {
+            (TexelClass::Uint64, crate::spv::ImageFormat::R64ui) => SampledType::Uint64,
+            (TexelClass::Uint64, _) => SampledType::Uint,
+            (texel, _) => texel.sampled_type(),
         },
         depth_compare: decl.depth,
         access: match storage {

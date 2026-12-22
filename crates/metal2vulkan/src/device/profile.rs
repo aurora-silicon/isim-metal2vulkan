@@ -644,6 +644,10 @@ pub struct FragmentCaps {
     pub demote_to_helper: bool,
     pub terminate_invocation: bool,
     pub pixel_interlock: bool,
+    /// `fragmentShaderSampleInterlock`, enabled where `fragmentShaderPixelInterlock` is not: a
+    /// raster order group of a pipeline of one sample is ordered in it. Beside the pixel
+    /// interlock it is false, as the pixel interlock orders every group there.
+    pub sample_interlock: bool,
     pub barycentric: bool,
     pub stencil_export: bool,
     pub sample_rate_shading: bool,

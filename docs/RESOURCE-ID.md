@@ -71,7 +71,11 @@ which a slot written or read at a level other than the constant 0 indexes. The s
 run's first element (`PushField::TextureLevelBase`) beside the texture's level count
 (`PushField::TextureLevels`), and an access at level `l` takes element
 `first + min(l, max(count, 1) - 1)` only where `l < count`; a texture of one level pushes its own
-index, and nil 0 with count 0. No ID reaches a level element. Element `i` of each image array is the
+index, and nil 0 with count 0. No ID reaches a level element. Where the runtime enables 64-bit
+image atomics (`shaderImageInt64Atomics`) its storage-image array holds 65,536 more, from element
+131,072 (`pipeline::INT64_ATOMIC_ELEMENTS`): element `131,072 + i` is the `R64_UINT` view of the
+`RG32Uint` texture whose ID holds index `i` where that texture has one, and a null descriptor
+otherwise, which a `ulong` texture's `atomic_min` and `atomic_max` index. Element `i` of each image array is the
 texture whose ID holds index `i`, and element `i` of each texel-buffer array the texture buffer
 whose ID holds it (a read texture buffer is a uniform texel buffer, a written one a storage texel
 buffer), so the consumer writes an element once, as it makes the texture, for every pipeline; a
@@ -85,7 +89,8 @@ compares with `NEVER`) in each sampler array, as Vulkan has no null sampler, and
 nobody owns, nil, freed or stale, reads as nil and cannot reach a destroyed view or sampler. Each
 texture class a shader declares (its shape, numeric type and depth
 comparison, sampled, or storage without a format, or storage of `R32Uint` or `R32Sint` for a
-texture atomic or of `RG32Uint` for a `ulong` texture's reads and writes; a texture buffer's of
+texture atomic or of `RG32Uint` for a `ulong` texture's reads and writes, or of `R64Uint` for its
+`atomic_min` and `atomic_max`; a texture buffer's of
 the same, a texel buffer) is a variable of its descriptor type's binding.
 
 A shader takes a texture slot's ID from the slot's push field (`PushField::SlotGuestBase`), and an

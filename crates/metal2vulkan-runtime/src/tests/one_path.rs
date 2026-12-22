@@ -76,6 +76,67 @@ const DEVICE_TYPE: &[&str] = &["device_type", "deviceType"];
 /// The lines that may hold what the scan finds on them, each by its crate's path and its text
 /// with the comment removed and trimmed.
 const ALLOWED: &[(&str, &str)] = &[
+    // The native AGX path (feature `native-agx`, isim only): which private ICD the loader holds
+    // (and that no layer sits between it and the app), and the operator's AOT cache, live
+    // compiler, compiler socket and stage-code prefix. None of it says how a device behaves:
+    // the ICD checks every recipe against its own chip, and a missing variable only means no
+    // native pipeline.
+    (
+        "metal2vulkan-runtime/src/agx_compiler.rs",
+        "let Some(socket) = std::env::var_os(\"ISIM_AGX_SOCKET\")",
+    ),
+    (
+        "metal2vulkan-runtime/src/agx_compiler.rs",
+        "let icd = std::ffi::CString::new(std::env::var_os(\"ISIM_AGX_ICD\")?.as_bytes()).ok()?;",
+    ),
+    (
+        "metal2vulkan-runtime/src/agx_compiler.rs",
+        "let socket = std::env::var_os(\"ISIM_AGX_SOCKET\");",
+    ),
+    (
+        "metal2vulkan-runtime/src/agx_compiler.rs",
+        "let tool = std::env::var_os(\"ISIM_AGX_COMPILER\");",
+    ),
+    (
+        "metal2vulkan-runtime/src/pipeline/agx.rs",
+        "if std::env::var_os(\"VK_LOADER_LAYERS_DISABLE\")? != \"~all~\"",
+    ),
+    (
+        "metal2vulkan-runtime/src/pipeline/agx.rs",
+        "let path = CString::new(std::env::var_os(\"ISIM_AGX_ICD\")?.as_bytes()).ok()?;",
+    ),
+    (
+        "metal2vulkan-runtime/src/pipeline/agx.rs",
+        "|| std::env::var_os(\"VK_DRIVER_FILES\")?",
+    ),
+    (
+        "metal2vulkan-runtime/src/render/agx.rs",
+        "if std::env::var_os(\"VK_LOADER_LAYERS_DISABLE\")? != \"~all~\"",
+    ),
+    (
+        "metal2vulkan-runtime/src/render/agx.rs",
+        "let d = std::env::temp_dir().join(format!(\"m2v-stage-code-{}-{name}\", std::process::id()));",
+    ),
+    (
+        "metal2vulkan-runtime/src/render/agx.rs",
+        "let icd = CString::new(std::env::var_os(\"ISIM_AGX_ICD\")?.as_bytes()).ok()?;",
+    ),
+    (
+        "metal2vulkan-runtime/src/render/agx.rs",
+        "std::env::var_os(\"ISIM_AGX_PREFIX\"),",
+    ),
+    (
+        "metal2vulkan-runtime/src/render/agx.rs",
+        "|| std::env::var_os(\"VK_DRIVER_FILES\")?",
+    ),
+    (
+        "metal2vulkan-runtime/src/pipeline/agx.rs",
+        "std::env::var_os(\"ISIM_AGX_CACHE\")",
+    ),
+    (
+        "metal2vulkan-runtime/src/render/agx/dynamic.rs",
+        "let dir = std::path::PathBuf::from(std::env::var_os(\"ISIM_AGX_CACHE\")?);",
+    ),
     // Unified memory, decided by Vulkan's device type alone (rule 2).
     (
         "metal2vulkan-runtime/src/device.rs",

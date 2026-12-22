@@ -8,6 +8,7 @@ use crate::coherence::{self, Ranges};
 use crate::complete::Completion;
 use crate::counters::{Metric, Stage, Tally};
 use crate::device::{lock, Core, Device};
+use crate::encoder::Stages;
 use crate::error::{Error, Refusal};
 use crate::event::{Event, EventInner};
 use crate::fault::{Binds, DeviceFault};
@@ -31,6 +32,7 @@ use std::ops::Range;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 /// `MTLCommandBuffer`.
 ///
@@ -118,6 +120,10 @@ pub enum CommandBufferError {
     /// The rest of the command buffer runs, where Metal documents nothing of what a failed
     /// command buffer ran.
     InvalidResource,
+    /// `MTLCommandBufferErrorTimeout`: a wait of its own with a limit
+    /// ([`CommandBuffer::encode_wait_for_event_within`]) was not met in that time. The commands
+    /// before the wait ran; none after it does, and no signal after it lands.
+    WaitTimeout,
     /// `MTLCommandBufferErrorOutOfMemory`: the `vkQueueSubmit2` of a part of its submission
     /// answered out of host or device memory twice, the second time after a wait for the work
     /// submitted before it and a free of the pool's idle allocations
@@ -402,6 +408,7 @@ impl Pushed {
 
 /// What the GPU uses: the recorder, the segments, and the blocks kept until retirement.
 pub(crate) struct Gpu {
+    pub(crate) accel: crate::accel::Recording,
     pub(crate) recorder: Option<Recorder>,
     pub(crate) segments: Vec<Segment>,
     /// Each heap's block the commands use (`useHeap:`), once: a block released meanwhile is
@@ -439,6 +446,10 @@ pub(crate) struct Gpu {
     /// The occlusion queries of its render encoders' visibility results, from pools of its own,
     /// each given back to the device as it retires (`crate::visibility`).
     pub(crate) queries: Queries,
+    /// The timestamp queries of the timestamps its blit encoders write into buffers
+    /// (`BlitCommandEncoder::write_timestamp`), from pools of its own, each given back to the
+    /// device as it retires (`crate::visibility`).
+    pub(crate) marks: Queries,
     /// The sets of set 0 its dispatches bound their kernels' storage buffers through, taken in
     /// runs from the device's shared pools and given back as it retires (`crate::bound`).
     pub(crate) sets: crate::bound::Sets,
@@ -508,6 +519,9 @@ impl Gpu {
 #[derive(Default)]
 pub(crate) struct Segment {
     pub(crate) waits: Vec<(Arc<EventInner>, u64)>,
+    /// How long the submit thread holds it for its wait, which is then its only one, in
+    /// nanoseconds; `None` for as long as it takes.
+    pub(crate) limit: Option<u64>,
     pub(crate) command: Option<vk::CommandBuffer>,
     /// At most one per event, the highest value.
     pub(crate) signals: Vec<(Arc<EventInner>, u64)>,
@@ -620,6 +634,7 @@ impl CommandBuffer {
                         reads_unbound: false,
                         writes_unbound: false,
                         gpu: Gpu {
+                            accel: crate::accel::Recording::default(),
                             recorder: None,
                             segments: vec![Segment::default()],
                             blocks: Vec::new(),
@@ -633,6 +648,7 @@ impl CommandBuffer {
                             executed: Vec::new(),
                             render_passes: Vec::new(),
                             queries: Queries::default(),
+                            marks: Queries::default(),
                             sets: crate::bound::Sets::default(),
                             input_sets: crate::bound::Sets::default(),
                             coherence,
@@ -677,7 +693,10 @@ impl CommandBuffer {
 
     /// Runs `f` on what is being recorded. Err: [`Refusal::Committed`];
     /// [`Refusal::EncoderOpen`].
-    fn building<R>(&self, f: impl FnOnce(&mut Building) -> Result<R, Error>) -> Result<R, Error> {
+    pub(crate) fn building<R>(
+        &self,
+        f: impl FnOnce(&mut Building) -> Result<R, Error>,
+    ) -> Result<R, Error> {
         let mut state = self.state();
         f(state.open()?)
     }
@@ -752,7 +771,26 @@ impl CommandBuffer {
     pub fn encode_wait_for_event(&self, event: &Event, value: u64) -> Result<(), Error> {
         self.building(|building| {
             building.check(event)?;
-            building.wait(event.inner(), value)
+            building.wait(event.inner(), value, None)
+        })
+    }
+
+    /// `encodeWaitForEvent:value:timeout:`: [`encode_wait_for_event`](Self::encode_wait_for_event)
+    /// that gives up. `limit` runs from the time the wait is all that holds the command buffer:
+    /// its queue's earlier command buffers and its own earlier commands submitted. Past it the
+    /// command buffer ends with [`CommandBufferError::WaitTimeout`], once what it submitted
+    /// completes, and its queue goes on.
+    ///
+    /// Err: as [`encode_wait_for_event`](Self::encode_wait_for_event).
+    pub fn encode_wait_for_event_within(
+        &self,
+        event: &Event,
+        value: u64,
+        limit: Duration,
+    ) -> Result<(), Error> {
+        self.building(|building| {
+            building.check(event)?;
+            building.wait(event.inner(), value, Some(limit))
         })
     }
 
@@ -1036,6 +1074,9 @@ impl CommandBuffer {
             drawable.presented();
         }
         let seq = work.seq();
+        if !work.lost() && state.ended.is_none() {
+            gpu.accel.commit();
+        }
         // What is given back from now waits for this command buffer where it may reach past what
         // it keeps (`crate::memory::Wait`).
         core.pool
@@ -1432,13 +1473,22 @@ impl Building {
             }
         }
         self.last().command = Some(command);
+        self.invalidate_bindings();
+        Ok(command)
+    }
+
+    /// A fresh segment or a driver build that may have replaced pipelines, sets and constants.
+    pub(crate) fn invalidate_bindings(&mut self) {
         self.bound = None;
         self.views.unbound();
         self.drawn = None;
         self.planes = [false; 2];
         self.pushed = Pushed::default();
         self.vertex.clear();
-        Ok(command)
+    }
+
+    pub(crate) fn acceleration(&mut self) -> &mut crate::accel::Recording {
+        &mut self.gpu.accel
     }
 
     /// Ends the last segment's commands, if it has any, `moves` in its end barrier and `end`, the
@@ -1500,12 +1550,21 @@ impl Building {
         Ok(())
     }
 
-    fn wait(&mut self, event: &Arc<EventInner>, value: u64) -> Result<(), Error> {
+    fn wait(
+        &mut self,
+        event: &Arc<EventInner>,
+        value: u64,
+        limit: Option<Duration>,
+    ) -> Result<(), Error> {
         let last = self.last();
-        if last.command.is_some() || !last.signals.is_empty() {
+        // A wait with a limit has a segment of its own, so that the limit is of that wait alone.
+        let shared = !last.waits.is_empty() && (limit.is_some() || last.limit.is_some());
+        if last.command.is_some() || !last.signals.is_empty() || shared {
             self.split()?;
         }
-        self.last().waits.push((Arc::clone(event), value));
+        let last = self.last();
+        last.waits.push((Arc::clone(event), value));
+        last.limit = limit.map(|limit| u64::try_from(limit.as_nanos()).unwrap_or(u64::MAX));
         Ok(())
     }
 
@@ -1754,6 +1813,26 @@ impl Building {
             .is_some_and(|recorder| recorder.hazards.touched())
         {
             self.owe(Owed::Other);
+        }
+    }
+
+    /// `barrierAfterQueueStages:beforeStages:`: the work of `before` encoded after it, in its
+    /// encoder and in later ones, waits for the work of `after` that earlier encoders encoded.
+    /// Metal may apply it at another point (`MTLCommandEncoder.h`), and every earlier encoder's
+    /// work is before the call. A render pass, a blit and an acceleration structure build each
+    /// record a barrier first that orders every earlier command before them, a render pass's end
+    /// owes one, and a blit's write ends in one that reaches every later command, so what the call
+    /// adds is the barrier dispatches leave out: one owed before the next command where a dispatch
+    /// read or wrote anything since the last barrier, which reaches every later command unless
+    /// both sets name dispatches alone. One already owed reaches as far. Where nothing was touched
+    /// since the last barrier, or either set is empty, it owes none.
+    pub(crate) fn owe_queue(&mut self, after: Stages, before: Stages) {
+        if after.is_empty() || before.is_empty() {
+            return;
+        }
+        self.owe_if_touched();
+        if self.owed.is_some() && !(after.dispatches_only() && before.dispatches_only()) {
+            self.owed_all = true;
         }
     }
 
@@ -2029,7 +2108,7 @@ impl Building {
     /// submission part too ([`Segment::handed`]).
     pub(crate) fn keep(&mut self, buffer: &Buffer) {
         if self.gpu.kept.buffers.hold(buffer) {
-            self.name_managed(BufferObject::object(buffer));
+            self.name_buffer(BufferObject::object(buffer));
         }
         self.hand_block(buffer.held().0);
     }
@@ -2037,7 +2116,11 @@ impl Building {
     /// Lists `buffer`, kept now for the first time by itself or through a texture over it, among
     /// those the commit looks up for ranges named (`ByKind::managed`) where it is a Managed buffer
     /// with a device copy.
-    fn name_managed(&mut self, buffer: &Arc<BufferInner>) {
+    fn name_buffer(&mut self, buffer: &Arc<BufferInner>) {
+        // Compute bindings name an acceleration structure through its ordinary buffer slot.
+        if let Some(support) = &self.device.core().accel {
+            self.gpu.accel.retain(support, buffer.id());
+        }
         if buffer.held().1.is_some() {
             (self.gpu.kept.managed).push(<Buffer as Handle>::address_of(buffer));
         }
@@ -2067,7 +2150,7 @@ impl Building {
         // only once the command buffer retired.
         let (lent, first) = unsafe { self.gpu.kept.buffers.keep_first(buffer) };
         if first {
-            self.name_managed(BufferObject::object(buffer));
+            self.name_buffer(BufferObject::object(buffer));
         }
         lent
     }
@@ -2089,13 +2172,45 @@ impl Building {
     ///
     /// Err: [`Error::Vulkan`] where the device makes no pool.
     pub(crate) fn take_query(&mut self) -> Result<Query, Error> {
-        self.gpu.queries.take(self.device.core())
+        let core = self.device.core();
+        self.gpu.queries.take(core, &core.occlusion)
+    }
+
+    /// The next timestamp query for a timestamp a blit encoder writes into a buffer, from the
+    /// command buffer's own pools (`crate::visibility`).
+    ///
+    /// Err: [`Error::Vulkan`] where the device makes no pool.
+    pub(crate) fn take_mark(&mut self) -> Result<Query, Error> {
+        let core = self.device.core();
+        self.gpu.marks.take(core, &core.marks)
     }
 
     /// The push bytes are undefined from now: an execution of an indirect command buffer's
     /// commands left them so, and the next draw pushes its own again.
     pub(crate) fn pushes_lost(&mut self) {
         self.pushed = Pushed::default();
+    }
+
+    /// The changed interval of the draw push bytes `push`, from offset 0, as
+    /// [`push_draw`](Self::push_draw) finds and counts it, for a caller that records it itself
+    /// (`crate::lane`): its offset and bytes, none where the command buffer holds them already.
+    /// The command buffer holds them from now.
+    pub(crate) fn push_changed<'a>(&mut self, push: &'a [u8]) -> Option<(u32, &'a [u8])> {
+        if push.is_empty() {
+            return None;
+        }
+        let range = self.pushed.draw_range(push);
+        self.tally.count(match range {
+            Some(_) => Metric::Pushes,
+            None => Metric::PushesHeld,
+        });
+        range.map(|range| (range.start as u32, &push[range]))
+    }
+
+    /// Whether `pipeline` is the graphics pipeline the current command buffer holds bound
+    /// ([`bind_graphics`](Self::bind_graphics)).
+    pub(crate) fn graphics_bound(&self, pipeline: vk::Pipeline) -> bool {
+        self.drawn == Some(pipeline)
     }
 
     /// Keeps `block` until the command buffer retires, handed over by the current segment's
@@ -2219,7 +2334,7 @@ impl Building {
         if self.gpu.kept.textures.hold(texture) {
             self.gpu.managed |= texture.managed_over().is_some();
             if let Some(buffer) = texture.over_buffer() {
-                self.name_managed(buffer);
+                self.name_buffer(buffer);
             }
         }
         texture.keep_handed(&mut self.last().handed);
@@ -2585,6 +2700,11 @@ pub(crate) fn retire(
             coherence.retired(reach);
         }
     }
+    let error = error.or_else(|| {
+        gpu.accel
+            .invalid_instances()
+            .then_some(CommandBufferError::InvalidResource)
+    });
     // What was released while it was in flight may go (`crate::memory::Wait`).
     core.pool.ended(gpu.unbound.is_some());
     let (stamps, stages) = {
@@ -2627,6 +2747,7 @@ pub(crate) fn retire(
         (state.stamps.take(), stages)
     };
     let Gpu {
+        accel,
         recorder,
         segments,
         blocks,
@@ -2640,6 +2761,7 @@ pub(crate) fn retire(
         executed,
         render_passes,
         queries,
+        marks,
         sets,
         input_sets,
         coherence: _,
@@ -2650,6 +2772,7 @@ pub(crate) fn retire(
         core.recorders.give_back(core, recorder);
     }
     ring.give_back(core);
+    drop(accel);
     drop((
         segments,
         blocks,
@@ -2659,7 +2782,8 @@ pub(crate) fn retire(
         executed,
         render_passes,
     ));
-    queries.give_back(core);
+    queries.give_back(core, &core.occlusion);
+    marks.give_back(core, &core.marks);
     sets.give_back(core, &core.buffer_sets);
     input_sets.give_back(core, &core.input_sets);
     kept.clear();
@@ -2740,6 +2864,7 @@ impl Drop for CbInner {
                 mut kept,
                 ring,
                 queries,
+                marks,
                 sets,
                 input_sets,
                 ..
@@ -2752,7 +2877,8 @@ impl Drop for CbInner {
             if let Some(pair) = stamps {
                 core.stamps.give_back(pair);
             }
-            queries.give_back(core);
+            queries.give_back(core, &core.occlusion);
+            marks.give_back(core, &core.marks);
             sets.give_back(core, &core.buffer_sets);
             input_sets.give_back(core, &core.input_sets);
             kept.clear();

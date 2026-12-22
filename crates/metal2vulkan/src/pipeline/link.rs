@@ -506,6 +506,15 @@ fn render_state(
     p: &DeviceProfile,
 ) -> Result<GraphicsState, Error> {
     let fs = fragment.map(|f| &f.interface);
+    // A function compiled for one sample under the sample interlock (`lower::fragment::rog`)
+    // orders only invocations that cover a common sample: with more samples Metal's raster order
+    // groups need the pixel interlock.
+    let sample_interlock = |f: &FunctionArtifact| {
+        (f.requirements.features).contains(&VkFeature::FragmentShaderSampleInterlock)
+    };
+    if r.raster_sample_count > 1 && fragment.is_some_and(sample_interlock) {
+        return Err(crate::lower::fragment::rog::pixel_interlock_refused());
+    }
     let mut gs = graphics::graphics_state(r, (geometry, fs), vi, ts, p)?;
     // The color writes the fragment rounds against this pipeline's attachments, once the
     // descriptor's checks of its outputs passed.
@@ -929,6 +938,16 @@ pub(crate) const SECOND_PLANE_SAMPLED_IMAGES: u32 = 4 * IDENTITY_TEXTURES;
 /// Set 1's storage images: the storage-image array's textures and the level elements past them, and
 /// the storage texel buffers, which count as storage images, [`IDENTITY_TEXTURES`] each.
 pub(crate) const IDENTITY_STORAGE_IMAGES: u32 = 3 * IDENTITY_TEXTURES;
+
+/// The first of the storage-image array's 64-bit atomic elements, past its textures and their
+/// level elements: element `INT64_ATOMIC_ELEMENTS + i` is the `R64_UINT` storage view of the
+/// texture at index `i`, an `RG32Uint` texture whose usage holds `ShaderAtomic`, on a device where
+/// the consumer enables `shaderImageInt64Atomics`, and a null descriptor elsewhere. A `ulong`
+/// texture's `atomic_min` and `atomic_max` update it (`lower::texture::atomic`), through the slot's
+/// `R64ui` class; no resource ID and no grant reaches it. A consumer that does not enable the
+/// feature holds no such element, and no module it compiles reads one.
+pub const INT64_ATOMIC_ELEMENTS: u32 = 131_072;
+const _: () = assert!(INT64_ATOMIC_ELEMENTS == 2 * IDENTITY_TEXTURES);
 
 /// Set 1's sampler descriptors: each of the three sampler arrays' indices
 /// ([`IDENTITY_SAMPLERS`]) and the variants past them, as many.

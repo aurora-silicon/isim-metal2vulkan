@@ -54,6 +54,10 @@ pub(crate) struct KernelKey {
     /// content. A consumer's kernel lowered under the descriptor's inputs and the runtime's
     /// lowering of the same function so have two keys.
     pub(crate) constant_views: bool,
+    /// SHA-256 of a native AGX compiler request (`Device::native_render_pipeline_state`): one
+    /// descriptor compiles to different programs when the request differs (x86Sim modern-raster:
+    /// mtlvks per-view vertex amplification variants change only the requests driver words).
+    pub(crate) request: Option<[u8; 32]>,
 }
 
 impl KernelKey {
@@ -68,6 +72,7 @@ impl KernelKey {
             chroma: Chroma::default(),
             constant_views: core.constant_views
                 && matches!(descriptor.kernel, crate::StageSource::Function(_)),
+            request: None,
         }
     }
 }

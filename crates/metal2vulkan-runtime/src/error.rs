@@ -93,6 +93,30 @@ pub enum Error {
     /// consumer's [`BlockMappings`](crate::BlockMappings) hooks: that end stops the pool as a
     /// quiesce does. Metal has no counterpart.
     Quiesced,
+    /// [`Device::native_compute_pipeline_state`](crate::Device::native_compute_pipeline_state) and
+    /// the native render, mesh and tile pipelines: the live AGX compiler refused the pipeline and
+    /// said why. A refusal that says nothing is
+    /// [`Error::Vulkan`] with `ERROR_FEATURE_NOT_PRESENT`. Metal has no counterpart: Metal's
+    /// compiler service makes every pipeline of a descriptor Metal takes.
+    CompilerRefused {
+        /// The call, as [`Error::Vulkan`] names it for a refusal that says nothing.
+        call: &'static str,
+        /// The compiler's reason, on one line, as its refusal gave it: a diagnostic for the
+        /// program's log and the app's `NSError`, as [`Error::Translation`]'s function names are,
+        /// that nothing decides by.
+        reason: Box<str>,
+    },
+    /// [`Device::native_mesh_render_pipeline_state`](crate::Device::native_mesh_render_pipeline_state):
+    /// the runtime or the private driver does not import the compiled pipeline, or a draw's
+    /// threadgroup sizes, which are part of it. Metal has no counterpart: Metal draws every pipeline
+    /// of a descriptor it takes.
+    ImportRefused {
+        /// The call, as in [`Error::CompilerRefused`].
+        call: &'static str,
+        /// What is not imported and why, on one line: a diagnostic, as
+        /// [`Error::CompilerRefused`]'s is.
+        reason: Box<str>,
+    },
 }
 
 /// Where the belief that a call must be refused comes from ([`Error::basis`]): the translator's
@@ -340,6 +364,23 @@ pub enum Refusal {
     /// Basis: metal-documented (a compute dispatch needs a compute pipeline state set first, and a
     /// draw a render pipeline state).
     NoPipeline,
+    /// An intersection pipeline's table, owner or acceleration structure does not match.
+    ///
+    /// Basis: ours (the runtime makes the table a native kernel's rays call through, for one pipeline
+    /// and at fixed bindings; a Metal program names none of the three).
+    IntersectionTableBinding,
+    /// A dispatch of a native kernel whose rays trace the other kind of acceleration structure
+    /// than the one bound at buffer index `slot`. Its ray scratch is laid out for its own kind: the
+    /// GPU would write an instance's ray over the result, or read an instance nothing wrote.
+    ///
+    /// Basis: ours (Metal's answer to such a dispatch is not measured).
+    AccelerationStructureKind {
+        /// The buffer index.
+        slot: u32,
+        /// The structure bound there is an instance one, and the kernel's rays trace primitive
+        /// ones. Otherwise the reverse.
+        instances: bool,
+    },
     /// A range of an indirect command buffer's commands past them, in an execution
     /// ([`RenderCommandEncoder::execute_commands_in_buffer`](crate::RenderCommandEncoder::execute_commands_in_buffer)),
     /// a reset or an optimization
@@ -1383,8 +1424,8 @@ pub enum Gap {
         kind: KernelInputKind,
     },
     /// A form of a kernel's `[[stage_in]]` that is not built, `kind` naming which: a stage-in
-    /// region the GPU reads. Metal's counterpart is
-    /// `setStageInRegionWithIndirectBuffer:indirectBufferOffset:`.
+    /// region the GPU reads, for a translated kernel (an Apple-compiled one reads it). Metal's
+    /// counterpart is `setStageInRegionWithIndirectBuffer:indirectBufferOffset:`.
     ///
     /// Basis: ours (no replay stream sets a stage-in region indirectly).
     StageIn {
@@ -1633,6 +1674,17 @@ pub enum Gap {
     HeapTexture {
         /// The texture's pixel format.
         pixel_format: PixelFormat,
+    },
+    /// A sparse texture or buffer ([`Device::new_sparse_texture`](crate::Device::new_sparse_texture),
+    /// [`Device::new_sparse_block`](crate::Device::new_sparse_block)) the device does not make:
+    /// one of a kind it has no sparse residency for (a buffer, a 2D or 3D image, its sample
+    /// count), or a texture whose format and usage its sparse image query answers nothing for, or
+    /// whose image does not take the Private memory type.
+    ///
+    /// Basis: device (the sparse residency features and `vkGetPhysicalDeviceSparseImageFormatProperties`).
+    SparseResource {
+        /// The texture's pixel format; `None` for a buffer.
+        pixel_format: Option<PixelFormat>,
     },
     /// A plane of a Direct3D 11 texture's import (`Device::import_d3d11_surface`, on Windows)
     /// whose texture's uses ask an image usage the texture's bind flags do not give, or that the
@@ -2162,7 +2214,8 @@ pub enum KernelInputKind {
 pub enum StageInKind {
     /// A stage-in region the GPU reads from a buffer, in `MTLStageInRegionIndirectArguments`'
     /// layout
-    /// ([`ComputeCommandEncoder::set_stage_in_region_with_indirect_buffer`](crate::ComputeCommandEncoder::set_stage_in_region_with_indirect_buffer)).
+    /// ([`ComputeCommandEncoder::set_stage_in_region_with_indirect_buffer`](crate::ComputeCommandEncoder::set_stage_in_region_with_indirect_buffer)),
+    /// at the dispatch of a translated kernel that reads the region.
     /// Metal's counterpart is `setStageInRegionWithIndirectBuffer:indirectBufferOffset:`.
     IndirectRegion,
 }
@@ -2288,8 +2341,20 @@ pub enum DrawKind {
     /// whose number only the counts decide, which the runtime never reads on the host and no
     /// command inside the pass can write. Metal draws it. The same grid drawn directly runs, and
     /// so does an indirect draw of a state without an object function, whose launcher reads the
-    /// counts on the GPU.
+    /// counts on the GPU. A native AGX state (Apple's object program) is refused too: the private
+    /// ICD records one object workgroup and patches the launch on the GPU, with a predicate for
+    /// an empty grid that Apple's object program never reads.
     IndirectObjectGrid,
+    /// A native AGX mesh draw (Apple-compiled mesh function) whose mesh grid the private ICD does
+    /// not launch as the one grid Apple's program reads: past the device's mesh workgroup limits,
+    /// or, on a chip whose object launches a large grid in pieces (before M5), past one launch
+    /// or read by the GPU (`drawMeshThreadgroupsWithIndirectBuffer:`). A grid without an object
+    /// function past Metal's limits is not one: Metal draws none of it, and neither does the
+    /// draw.
+    NativeMeshGrid,
+    /// A native AGX mesh draw whose `threadsPerMeshThreadgroup` is not the one its state was
+    /// made for (the caller keeps one state per size).
+    NativeMeshThreadgroup,
     /// A draw through a pipeline state whose vertex descriptor's layout of
     /// `MTLBufferLayoutStrideDynamic` is fetched by fixed-function vertex input, at a stride its
     /// bind set
@@ -3086,6 +3151,8 @@ impl Error {
     ///   the platform or a Vulkan call failed, which refuses no Metal input.
     /// - [`Error::NoSuchBlock`], [`Error::StageUnfilled`] and [`Error::Quiesced`]: `None`, as the
     ///   consumer's own block, stage or quiesce stops the call, which refuses no Metal input.
+    /// - [`Error::CompilerRefused`] and [`Error::ImportRefused`]: `None`, as for the
+    ///   [`Error::Vulkan`] of a refusal that says nothing.
     pub fn basis(&self) -> Option<RefusalBasis> {
         match self {
             Error::Refused(refusal) => Some(refusal.basis()),
@@ -3095,6 +3162,7 @@ impl Error {
             Error::Translation { error, .. } => error.basis(),
             Error::Loader(_) | Error::Vulkan { .. } | Error::Thread(_) | Error::Fd(_) => None,
             Error::NoSuchBlock(_) | Error::StageUnfilled(_) | Error::Quiesced => None,
+            Error::CompilerRefused { .. } | Error::ImportRefused { .. } => None,
         }
     }
 
@@ -3181,6 +3249,12 @@ impl fmt::Display for Error {
                  holds no helper's compile of it",
                 request.weight()
             ),
+            Error::CompilerRefused { call, reason } => {
+                write!(f, "{call} failed: the compiler refused it: {reason}")
+            }
+            Error::ImportRefused { call, reason } => {
+                write!(f, "{call} failed: not imported: {reason}")
+            }
         }
     }
 }
@@ -3280,6 +3354,18 @@ impl fmt::Display for Refusal {
             }
             Refusal::EncoderOpen => f.write_str("an encoder of the command buffer is open"),
             Refusal::NoPipeline => f.write_str("no pipeline state is set"),
+            Refusal::IntersectionTableBinding => f.write_str("missing or mismatched intersection function table or acceleration structure"),
+            Refusal::AccelerationStructureKind { slot, instances } => {
+                let (bound, traced) = match instances {
+                    true => ("an instance", "primitive"),
+                    false => ("a primitive", "instance"),
+                };
+                write!(
+                    f,
+                    "{bound} acceleration structure is bound at buffer index {slot}, and the \
+                     kernel's rays trace {traced} acceleration structures"
+                )
+            }
             Refusal::CommandRange => f.write_str(
                 "the range lies past the indirect command buffer's commands, or the range \
                  buffer's offset is not a multiple of 4 or leaves the buffer",
@@ -3747,6 +3833,15 @@ impl fmt::Display for Gap {
                 f,
                 "a heap texture of {pixel_format:?} is not placed in this heap on this device"
             ),
+            Gap::SparseResource {
+                pixel_format: Some(pixel_format),
+            } => write!(
+                f,
+                "a sparse texture of {pixel_format:?} is not made on this device"
+            ),
+            Gap::SparseResource { pixel_format: None } => {
+                write!(f, "a sparse buffer is not made on this device")
+            }
             Gap::SurfaceUsage {
                 pixel_format,
                 missing,
@@ -3992,7 +4087,9 @@ impl std::error::Error for Error {
             | Error::NoSuchBlock(_)
             | Error::Quiesced
             | Error::Unsupported(_)
-            | Error::StageUnfilled(_) => None,
+            | Error::StageUnfilled(_)
+            | Error::CompilerRefused { .. }
+            | Error::ImportRefused { .. } => None,
         }
     }
 }

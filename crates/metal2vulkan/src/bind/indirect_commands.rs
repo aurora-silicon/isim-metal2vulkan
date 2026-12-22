@@ -1,6 +1,9 @@
 //! The indirect-command record format: what a CPU encoder writes into an indirect command
-//! buffer's storage, a header and one fixed-size record per command. No translated function
-//! writes it: a function's command encoders (`compute_command`, `render_command`) are refused,
+//! buffer's storage, a header and one fixed-size record per command. Under the identity domains a
+//! translated function's compute commands (`compute_command`'s pipeline, kernel buffer and
+//! threadgroup-memory setters, barriers, concurrent dispatches and reset) write it too, through
+//! the buffer's records' device address; its render commands write `pipeline::IndirectDrawLayout`'s
+//! records instead, and its other compute operations are refused,
 //! `Unsupported{GpuEncodedIndirectCommands, NotImplemented}`.
 //!
 //! A consumer that writes an indirect command buffer's records on the CPU and reads them back

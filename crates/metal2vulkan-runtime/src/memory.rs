@@ -558,6 +558,9 @@ pub(crate) enum Own {
     /// One dma-buf's import under such a buffer: memory and no buffer.
     #[cfg(unix)]
     Chunk,
+    /// A sparse resident buffer ([`crate::Device::new_sparse_block`]): no memory of its own, its
+    /// tiles bound to the consumer's sparse memory ([`crate::Device::bind_sparse`]).
+    Residency,
 }
 
 impl Memory {
@@ -789,6 +792,7 @@ fn note(core: &Core, memory: &Memory) {
         Some(Own::Sparse { .. }) => RangeKind::Sparse,
         #[cfg(unix)]
         Some(Own::Chunk) => return,
+        Some(Own::Residency) => RangeKind::Residency,
     };
     (core.spans).made(memory.buffer, memory.address, memory.len, kind);
 }
@@ -3864,6 +3868,49 @@ pub(crate) fn sparse_block(
     }
 }
 
+/// The block of a sparse resident buffer ([`crate::Device::new_sparse_block`]): Private, over the
+/// buffer `buffer` of `len` bytes from its first byte, at the buffer's device address, never
+/// mapped, of the numbers `numbers`; its memory is none.
+pub(crate) fn residency_block(
+    core: &Arc<Core>,
+    buffer: vk::Buffer,
+    len: u64,
+    numbers: (BlockId, AllocationId),
+) -> Block {
+    let (id, allocation) = numbers;
+    let address = vk::BufferDeviceAddressInfo::default().buffer(buffer);
+    // SAFETY: the buffer has device-address usage, and it is sparse
+    // (`VUID-vkGetBufferDeviceAddress-bufferDeviceAddress-03324`).
+    let address = unsafe { core.device.get_buffer_device_address(&address) };
+    let memory = Memory {
+        id,
+        class: MemoryClass::Private,
+        len,
+        allocation,
+        memory: vk::DeviceMemory::null(),
+        base: 0,
+        buffer,
+        address,
+        mapping: None,
+        device_local: true,
+        spilled: false,
+        own: Some(Own::Residency),
+    };
+    note(core, &memory);
+    Block {
+        memory,
+        core: Arc::clone(core),
+        release: Mutex::new(None),
+        _under: None,
+        _chunks: Vec::new(),
+        #[cfg(unix)]
+        dma_buf: None,
+        addressed: None,
+        unseen_writers: AtomicBool::new(false),
+        aliases: None,
+    }
+}
+
 /// Makes an export's block: a buffer of `len` bytes rounded up to 64 KiB, as a take's are, that
 /// exports `handle`, its dedicated allocation in the Private memory type, exportable as `handle`
 /// (counted against the device's allocations, [`allocate`]), bound at its first byte, the
@@ -4161,6 +4208,13 @@ fn free_own(core: &Core, memory: &Memory, release: Option<Release>) {
         // A chunk has no buffer.
         #[cfg(unix)]
         Some(Own::Chunk) => {}
+        // A sparse resident buffer's binds each completed before `bind_sparse` returned, and its
+        // memory is the consumer's.
+        Some(Own::Residency) => {
+            // SAFETY: as below.
+            unsafe { core.device.destroy_buffer(memory.buffer, None) };
+            return;
+        }
         // SAFETY: no GPU work that uses the block is pending (a command buffer or upload that
         // uses it holds it until it retires), and no buffer of it is left.
         _ => unsafe { core.device.destroy_buffer(memory.buffer, None) },

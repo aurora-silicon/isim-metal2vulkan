@@ -1327,7 +1327,14 @@ pub enum ExecMode {
     DepthGreater,
     DepthLess,
     StencilRefReplacing,
+    /// `PixelInterlockOrderedEXT`: the critical section orders every invocation that covers the
+    /// pixel, in primitive order.
     PixelInterlockOrdered,
+    /// `SampleInterlockOrderedEXT`: the critical section orders the invocations that cover a
+    /// common sample, in primitive order. In a pipeline of one sample every invocation that covers
+    /// the pixel covers its sample, so it orders what
+    /// [`PixelInterlockOrdered`](Self::PixelInterlockOrdered) does.
+    SampleInterlockOrdered,
     LocalSize {
         x: u32,
         y: u32,
@@ -1383,7 +1390,10 @@ pub enum ExecMode {
 impl ExecMode {
     /// Whether this mode declares fragment shader interlock.
     pub fn is_interlock(self) -> bool {
-        matches!(self, ExecMode::PixelInterlockOrdered)
+        matches!(
+            self,
+            ExecMode::PixelInterlockOrdered | ExecMode::SampleInterlockOrdered
+        )
     }
 }
 

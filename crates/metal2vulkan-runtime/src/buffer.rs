@@ -802,6 +802,20 @@ pub(crate) trait BufferObject {
     }
 }
 
+/// A sparse resident buffer's `VkBuffer` ([`Device::new_sparse_block`](crate::Device::new_sparse_block))
+/// and the offset there of `buffer`'s byte `offset`, where `buffer` lies in such a block of
+/// `core`'s device; `None` for every other buffer.
+pub(crate) fn sparse_range(
+    buffer: &Buffer,
+    core: &Arc<Core>,
+    offset: u64,
+) -> Option<(vk::Buffer, u64)> {
+    let inner = buffer.object();
+    let memory = &inner.block.memory;
+    (Arc::ptr_eq(&inner.core, core) && memory.own == Some(crate::memory::Own::Residency))
+        .then(|| memory.range(inner.offset + offset))
+}
+
 impl BufferObject for Buffer {
     fn object(&self) -> &Arc<BufferInner> {
         &self.inner

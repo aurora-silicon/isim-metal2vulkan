@@ -9,11 +9,14 @@ use crate::floor::{
     MemoryTypes, Missing, Promoted, Queried, ALPHA_TO_ONE, ATTACHMENT_READS,
     ATTACHMENT_READ_EXTENSIONS, BARYCENTRICS, BARYCENTRIC_EXTENSIONS, BORDER_SWIZZLE,
     BORDER_SWIZZLE_EXTENSIONS, CALIBRATED_TIMESTAMP_EXTENSIONS, DEVICE_EXTENSIONS,
-    EXTENDED_DYNAMIC_STATE, FAULT_REPORTS, FILL_MODES, INDIRECT_COMMANDS, INSTANCE_EXTENSIONS,
-    LINEAR_ATTACHMENTS, LOCAL_READ_EXTENSIONS, MEMORY_FLAG_NAMES, MIN_LOD_CLAMPS, OPTIONAL,
-    OPTIONAL_EXTENSIONS, OPTIONAL_INSTANCE_EXTENSIONS, PIPELINE_ROBUSTNESS, PIXEL_INTERLOCK,
-    PORTABILITY, PORTABILITY_STATED, PRIVATE_MEMORY, PROMOTED, QUAD_CONTROL, REQUIRED, RING_MEMORY,
-    SHARED_MEMORY, STEP_RATES, TILE_IMAGE_EXTENSIONS, TIMESTAMP_BITS, TIME_DOMAINS, VERSION,
+    EXTENDED_DYNAMIC_STATE, FAULT_REPORTS, FILL_MODES, IMAGE_INT64_ATOMICS,
+    IMAGE_INT64_ATOMIC_EXTENSIONS, INDIRECT_COMMANDS, INSTANCE_EXTENSIONS, LINEAR_ATTACHMENTS,
+    LOCAL_READ_EXTENSIONS, MEMORY_FLAG_NAMES, MIN_LOD_CLAMPS, OPTIONAL, OPTIONAL_EXTENSIONS,
+    OPTIONAL_INSTANCE_EXTENSIONS, PIPELINE_ROBUSTNESS, PIXEL_INTERLOCK, PORTABILITY,
+    PORTABILITY_STATED, PRIVATE_MEMORY, PROMOTED, QUAD_CONTROL, REQUIRED, RING_MEMORY,
+    SAMPLE_INTERLOCK, SHARED_MEMORY, SPARSE_RESOURCES, STEP_RATES, TILE_IMAGE_EXTENSIONS,
+    TIMESTAMP_BITS, TIME_DOMAINS, VERSION,
+    REDUCTIONS,
 };
 use ash::vk;
 use std::collections::BTreeSet;
@@ -426,6 +429,7 @@ fn a_device_at_the_floor_is_above_it() {
     assert!(!capabilities.maximal_reconvergence);
     assert!(!capabilities.subgroup_uniform_control_flow);
     assert!(!capabilities.texel_offset_operand);
+    assert!(!capabilities.image_int64_atomics);
     assert_eq!(capabilities.extensions, DEVICE_EXTENSIONS);
     assert_eq!(capabilities.queue_family, 0);
     assert_eq!(
@@ -446,11 +450,15 @@ fn a_device_at_the_floor_is_above_it() {
     }
     for optional in (OPTIONAL.iter().chain(STEP_RATES))
         .chain(MIN_LOD_CLAMPS)
+        .chain(REDUCTIONS)
         .chain(FILL_MODES)
         .chain(ALPHA_TO_ONE)
         .chain(QUAD_CONTROL)
         .chain(PIXEL_INTERLOCK)
+        .chain(SAMPLE_INTERLOCK)
+        .chain(SPARSE_RESOURCES)
         .chain(BARYCENTRICS)
+        .chain(IMAGE_INT64_ATOMICS)
     {
         assert!(!holds(enabled, optional), "{} is enabled", optional.member);
     }
@@ -1628,6 +1636,39 @@ fn the_pixel_interlock_is_enabled_where_reported() {
         .contains(&VkExtension::ExtFragmentShaderInterlock));
 }
 
+/// A device that lists `VK_EXT_fragment_shader_interlock` and reports
+/// `fragmentShaderSampleInterlock` without `fragmentShaderPixelInterlock` (Borealis on Apple's
+/// GPUs) is given the sample interlock, and the translator sees it and not the pixel interlock: its
+/// profile orders a raster order group in a pipeline of one sample (`SAMPLE_INTERLOCK`). The
+/// extension's other features stay off.
+#[test]
+fn the_sample_interlock_is_enabled_without_the_pixel_interlock() {
+    use crate::floor::shader_enables;
+    use metal2vulkan::device::{VkExtension, VkFeature};
+    let mut device = at_the_floor();
+    device
+        .extensions
+        .push(ash::ext::fragment_shader_interlock::NAME.to_owned());
+    device.features.interlock.fragment_shader_sample_interlock = vk::TRUE;
+    let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+    let interlock = &capabilities.features.interlock;
+    assert_eq!(interlock.fragment_shader_sample_interlock, vk::TRUE);
+    assert_eq!(interlock.fragment_shader_pixel_interlock, vk::FALSE);
+    assert!(SAMPLE_INTERLOCK
+        .iter()
+        .all(|feature| holds(&capabilities.features, feature)));
+    let enables = shader_enables(&capabilities);
+    assert!(enables
+        .features
+        .contains(&VkFeature::FragmentShaderSampleInterlock));
+    assert!(!enables
+        .features
+        .contains(&VkFeature::FragmentShaderPixelInterlock));
+    assert!(enables
+        .extensions
+        .contains(&VkExtension::ExtFragmentShaderInterlock));
+}
+
 /// A device that reports `shaderResourceMinLod` is given it, and the translator sees it; one that
 /// does not is given neither.
 #[test]
@@ -1647,6 +1688,22 @@ fn the_min_lod_clamp_is_enabled_where_reported() {
     assert!(shader_enables(&capabilities)
         .features
         .contains(&VkFeature::ShaderResourceMinLod));
+}
+
+/// A device that reports `samplerFilterMinmax` is given it, and the translator sees it; one that
+/// does not is given neither.
+#[test]
+fn the_sampler_reduction_is_enabled_where_reported() {
+    use crate::floor::shader_enables;
+    use metal2vulkan::device::VkFeature;
+    let mut device = at_the_floor();
+    for reported in [vk::FALSE, vk::TRUE] {
+        device.features.vulkan12.sampler_filter_minmax = reported;
+        let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+        assert_eq!(capabilities.features.vulkan12.sampler_filter_minmax, reported);
+        let seen = shader_enables(&capabilities).features;
+        assert_eq!(seen.contains(&VkFeature::SamplerFilterMinmax), reported == vk::TRUE);
+    }
 }
 
 /// A device that reports `fillModeNonSolid` is given it, and the translator sees it; one that does
@@ -2265,6 +2322,12 @@ fn the_readme_states_the_floor() {
                  reads, where listed with its feature",
             )
         }))
+        .chain(IMAGE_INT64_ATOMIC_EXTENSIONS.iter().map(|name| {
+            (
+                name,
+                "device, where reported, with room for the 64-bit atomic elements",
+            )
+        }))
         .map(|(name, place)| (name.to_string_lossy().into_owned(), place.to_string()))
         .collect();
     let created: BTreeSet<String> = crate::floor::creation_extensions()
@@ -2298,6 +2361,7 @@ fn the_readme_states_the_floor() {
         ),
         (["Step-rate feature", "Structure", "Used for"], STEP_RATES),
         (["Min-LOD feature", "Structure", "Used for"], MIN_LOD_CLAMPS),
+        (["Reduction feature", "Structure", "Used for"], REDUCTIONS),
         (["Fill-mode feature", "Structure", "Used for"], FILL_MODES),
         (
             ["Alpha-to-one feature", "Structure", "Used for"],
@@ -2310,6 +2374,14 @@ fn the_readme_states_the_floor() {
         (
             ["Pixel-interlock feature", "Structure", "Used for"],
             PIXEL_INTERLOCK,
+        ),
+        (
+            ["Sample-interlock feature", "Structure", "Used for"],
+            SAMPLE_INTERLOCK,
+        ),
+        (
+            ["Sparse feature", "Structure", "Used for"],
+            SPARSE_RESOURCES,
         ),
         (
             ["Barycentric feature", "Structure", "Used for"],
@@ -2338,6 +2410,10 @@ fn the_readme_states_the_floor() {
         (
             ["Mesh-stage feature", "Structure", "Used for"],
             crate::floor::MESH_STAGES,
+        ),
+        (
+            ["Image-int64-atomic feature", "Structure", "Used for"],
+            IMAGE_INT64_ATOMICS,
         ),
     ] {
         let stated: BTreeSet<(String, String)> = table(&section, &header)
@@ -2528,6 +2604,7 @@ fn every_device_the_loader_lists_is_above_the_floor() {
             mut mesh,
             mut tile_image,
             mut local_read,
+            mut image_int64,
         } = capabilities.features;
         let mut features = vk::PhysicalDeviceFeatures2::default()
             .features(core)
@@ -2563,6 +2640,9 @@ fn every_device_the_loader_lists_is_above_the_floor() {
         }
         if capabilities.local_read {
             features = features.push_next(&mut local_read);
+        }
+        if capabilities.image_int64_atomics {
+            features = features.push_next(&mut image_int64);
         }
         if enabled(ash::khr::vertex_attribute_divisor::NAME)
             || enabled(ash::ext::vertex_attribute_divisor::NAME)

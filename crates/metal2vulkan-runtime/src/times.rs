@@ -143,6 +143,11 @@ impl Ticks {
         }
     }
 
+    /// The nanoseconds of a tick and the bits that count, as `new` took them.
+    pub(crate) fn facts(&self) -> (f64, u32) {
+        (self.period, self.mask.count_ones())
+    }
+
     /// Nanoseconds from timestamp `start` to `end`, to the nearest whole one, 0 where `end` is
     /// the earlier.
     pub(crate) fn span(&self, start: u64, end: u64) -> u64 {

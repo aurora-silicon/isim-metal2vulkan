@@ -20,9 +20,10 @@
 //! - **one module per pulled format.** Where a pipeline pulls every attribute (the de-indexed and
 //!   private list forms and a pipeline made for indirect command buffers,
 //!   `pipeline::link::vertex::vertex_fetch_projection_for`) each attribute is decoded in the
-//!   shader, and each decode is its own code: the 44 formats fixed function fetches are 44
-//!   modules. In either form a format the fixed-function path cannot fetch is refused: of the 45,
-//!   `FloatRGB9E5`, on every device (`metal::vertex::attribute_fetch`).
+//!   shader, and each decode is its own code: the 45 formats are 45 modules. In either form
+//!   `FloatRGB9E5`, which no fixed-function input fetches, is pulled, on every device
+//!   (`metal::vertex::attribute_fetch`), so the per-vertex sweep is two modules: the fixed-function
+//!   one and its decode.
 //! - **the step function: nothing, where the device fetches it.** Metal's constant step is a Vulkan
 //!   vertex-rate binding of stride 0 (`metal::vertex::attribute_fetch`,
 //!   `link::vertex::binding_stride`), which is `VertexAttribute` and `VertexBinding` state and
@@ -245,9 +246,9 @@ fn count(
 
 /// `vertex-format-float4`'s own sweep: the device fetches 44 of the 45 formats in fixed function,
 /// which share **one** module of one translation, and `FloatRGB9E5`, which no fixed-function input
-/// fetches, is refused, as on every device. Where every attribute is pulled every format fixed
-/// function takes is decoded in the shader, one module a creation, and `FloatRGB9E5` is refused
-/// there too: such a form pulls only what fixed function takes.
+/// fetches, is pulled and decoded in the shader, its own module, as on every device. Where every
+/// attribute is pulled every format is decoded in the shader, one module a creation. Nothing is
+/// refused.
 #[test]
 fn a_float_read_compiles_one_module_for_the_fetched_formats() {
     let Some(bc) = fixture() else { return };
@@ -260,41 +261,46 @@ fn a_float_read_compiles_one_module_for_the_fetched_formats() {
     );
     assert_eq!(got.creations, 45, "the swept formats");
     assert_eq!(
-        (got.pulled.len(), got.refused),
-        (0, vec!["MTLVertexFormatFloatRGB9E5"]),
+        (got.pulled, got.refused),
+        (vec!["MTLVertexFormatFloatRGB9E5"], Vec::<&str>::new()),
         "the formats of the sweep pulled and refused on {PROFILE}"
     );
     assert_eq!(
         (got.projections, got.modules),
-        (1, 1),
+        (2, 2),
         "projections and modules of {} creations",
         got.creations
     );
     let got = count(&bc, &prof(), TO_FLOAT4, VertexStepFunction::PerVertex, true);
     assert_eq!(
         (got.pulled.len(), got.projections, got.modules, got.refused),
-        (44, 44, 44, vec!["MTLVertexFormatFloatRGB9E5"]),
+        (45, 45, 45, Vec::<&str>::new()),
         "pulled formats, projections, modules and refusals where every attribute is pulled"
     );
 }
 
-/// The same sweep read as a `half4`: one module of one translation too, and one a creation of the
-/// 44 fetched formats where every attribute is pulled.
+/// The same sweep read as a `half4`: one module of one translation for the fetched formats and
+/// one for the pulled `FloatRGB9E5` too, and one a creation where every attribute is pulled.
 #[test]
 fn a_half_read_compiles_one_module_for_the_fetched_formats() {
     let Some(bc) = fixture() else { return };
     let got = count(&bc, &prof(), TO_HALF4, VertexStepFunction::PerVertex, false);
     assert_eq!(got.creations, 45, "the swept formats");
     assert_eq!(
-        (got.refused.len(), got.projections, got.modules),
-        (1, 1, 1),
-        "refusals, projections and modules of {} creations",
+        (
+            got.refused.len(),
+            got.pulled.len(),
+            got.projections,
+            got.modules
+        ),
+        (0, 1, 2, 2),
+        "refusals, pulled formats, projections and modules of {} creations",
         got.creations
     );
     let got = count(&bc, &prof(), TO_HALF4, VertexStepFunction::PerVertex, true);
     assert_eq!(
         (got.refused.len(), got.projections, got.modules),
-        (1, 44, 44),
+        (0, 45, 45),
         "refusals, projections and modules where every attribute is pulled"
     );
 }
@@ -342,6 +348,19 @@ fn a_pipeline_notes_what_the_device_converts_from_one_translation() {
                     Err(Error::Unsupported(u)) if u.feature == Feature::Format => continue,
                     Err(e) => panic!("{what}: {e}"),
                 };
+                // `FloatRGB9E5` alone is pulled, on every device: its decode is the module's own,
+                // and it records neither note.
+                if format == VertexFormat::FloatRGB9E5 {
+                    assert_eq!(pipeline.vertex_input.pulled.len(), 1, "{what}");
+                    assert!(pipeline.vertex_input.attributes.is_empty(), "{what}");
+                    let notes = &pipeline.stages[0].precision_notes;
+                    assert!(
+                        !notes.contains(&PrecisionNote::DeviceVertexConversion)
+                            && !notes.contains(&PrecisionNote::DeviceNanEncoding),
+                        "{what}: {notes:?}"
+                    );
+                    continue;
+                }
                 let notes = &pipeline.stages[0].precision_notes;
                 assert!(pipeline.vertex_input.pulled.is_empty(), "{what}");
                 fixed += 1;
@@ -481,21 +500,9 @@ fn a_pulled_normalized_decode_notes_the_device_s_product() {
     for (entry, want) in [(TO_FLOAT4, 18), (TO_HALF4, 8)] {
         let mut noted = Vec::new();
         for (at, &format) in formats.iter().enumerate() {
-            // `FloatRGB9E5`, which fixed function does not fetch, is refused here too.
-            let proj = match try_projection_for(
-                &p,
-                format,
-                at,
-                stride,
-                VertexStepFunction::PerVertex,
-                true,
-            ) {
-                Err(Error::Unsupported(u)) if format == VertexFormat::FloatRGB9E5 => {
-                    assert_eq!(u.feature, Feature::Format, "{format:?}");
-                    continue;
-                }
-                r => r.expect("the sweeps' descriptors are valid"),
-            };
+            let proj =
+                try_projection_for(&p, format, at, stride, VertexStepFunction::PerVertex, true)
+                    .expect("the sweeps' descriptors are valid");
             assert!(
                 matches!(proj.attributes[&0], VertexFetch::Pulled { .. }),
                 "{format:?} is pulled on {PROFILE}"

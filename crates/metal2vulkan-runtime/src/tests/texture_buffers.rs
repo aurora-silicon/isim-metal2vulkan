@@ -845,4 +845,83 @@ declare { <4 x float>, i8 } @air.read_texture_buffer_1d.v4f32(ptr addrspace(1), 
             );
         });
     }
+
+    /// What a consumer makes of `newTextureWithDescriptor:` of a texture buffer, which Metal
+    /// makes with texels of its own (mtlvk's TEX_NEW): `Device::new_texture` refuses its
+    /// descriptor (`Refusal::TextureBufferNotOverBuffer`), so the consumer places a Shared buffer
+    /// of the bytes `Device::heap_texture_size_and_align` answers for it and makes the texture
+    /// buffer over that buffer from its first byte. The texture keeps the buffer once the
+    /// consumer lets its own go, its texels round-trip through `replace_region` and `get_bytes`,
+    /// and what Metal refuses of the descriptor (more than one row or level, a width past the
+    /// device's texel-buffer elements) is refused by the answer itself, before a buffer is placed.
+    #[test]
+    fn every_device_makes_a_texture_buffer_over_the_bytes_its_answer_sizes() {
+        each_device(Label::TextureBufferOverItsAnswer, |name, _, device| {
+            let _grant = (device.grant_indices(IndexClass::Texture, 1, 1))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let usage = TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE;
+            let d = descriptor(PixelFormat::R32Uint, 64, usage);
+            assert!(
+                matches!(
+                    device.new_texture(&d, Some(1)),
+                    Err(Error::Refused(Refusal::TextureBufferNotOverBuffer))
+                ),
+                "{name}"
+            );
+            let fit = (device.heap_texture_size_and_align(&d))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(fit.size, 256, "{name}: 64 texels of 4 bytes");
+            let block = (device.take_block(MemoryClass::Shared, fit.size)).expect("a block");
+            let buffer = (device.new_buffer(block.id, 0, fit.size, Some(0))).expect("a buffer");
+            let texels = (buffer.new_texture(&d, Some(1), 0, fit.size))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            drop(buffer);
+            let known: Vec<u8> = (0..256u32).map(|i| (i * 7 + 3) as u8).collect();
+            let region = Region {
+                origin: [0; 3],
+                size: [64, 1, 1],
+            };
+            (texels.replace_region(region, 0, 0, known[..].into(), fit.size, 0))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let mut bytes = vec![0u8; 256];
+            (texels.get_bytes(&mut bytes, fit.size, 0, region, 0, 0))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(bytes, known, "{name}: the texels round-trip");
+            let mut tall = d;
+            tall.height = 2;
+            assert!(
+                matches!(
+                    device.heap_texture_size_and_align(&tall),
+                    Err(Error::Refused(Refusal::TextureExtentForType))
+                ),
+                "{name}"
+            );
+            let mut levels = d;
+            levels.mipmap_level_count = 2;
+            assert!(
+                matches!(
+                    device.heap_texture_size_and_align(&levels),
+                    Err(Error::Refused(Refusal::TextureLevelCount {
+                        levels: 2,
+                        max: 1
+                    }))
+                ),
+                "{name}"
+            );
+            let mut wide = d;
+            wide.width = 1 << 31;
+            assert!(
+                matches!(
+                    device.heap_texture_size_and_align(&wide),
+                    Err(Error::Limit(crate::Limit::TextureSize { .. }))
+                ),
+                "{name}"
+            );
+            drop(texels);
+            println!(
+                "{name}: a texture buffer over the {} bytes its answer sizes, aligned {}",
+                fit.size, fit.align
+            );
+        });
+    }
 }

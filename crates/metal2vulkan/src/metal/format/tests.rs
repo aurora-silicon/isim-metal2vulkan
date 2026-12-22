@@ -1927,8 +1927,14 @@ fn queries_cover_candidates_and_neutrals() {
             assert!(c.iter().all(|c| set.contains(&c.format)), "{pf:?}");
         }
     }
-    // No Metal format maps to `R64_UINT`, and nothing else queries it.
-    assert!(!set.contains(&vk::Format::R64_UINT));
+    // No Metal format maps to `R64_UINT`; it is queried for the view a `ulong` texture's
+    // `atomic_min` and `atomic_max` take, whose storage atomics the translator asks about.
+    assert!(set.contains(&vk::Format::R64_UINT));
+    for &pf in PixelFormat::ALL {
+        if let Repr::Candidates(_, c) = repr(pf) {
+            assert!(c.iter().all(|c| c.format != vk::Format::R64_UINT), "{pf:?}");
+        }
+    }
 }
 
 #[test]

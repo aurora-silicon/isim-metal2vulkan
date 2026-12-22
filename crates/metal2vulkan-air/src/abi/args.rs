@@ -346,10 +346,11 @@ impl<'m> Cx<'m, '_> {
             pointer,
             MemberSpace::Unstated,
         )?;
-        // Only a kernel takes an argument by value.
-        let by_value_outside_kernel =
-            node.role == Key::Constant && !matches!(stage, Stage::Kernel { .. });
-        if by_value_outside_kernel || !input_in_stage(&role, stage) {
+        // Only a kernel takes an argument by value, and a device tensor is read in a kernel only
+        // (the measured form).
+        let kernel_only_outside_kernel = matches!(node.role, Key::Constant | Key::Tensor)
+            && !matches!(stage, Stage::Kernel { .. });
+        if kernel_only_outside_kernel || !input_in_stage(&role, stage) {
             return Err(node.site.err(AbiError::UnknownKey, Some(node.role.name())));
         }
         Ok(ParamBinding {
@@ -764,6 +765,40 @@ impl<'m> Cx<'m, '_> {
                     space: AddrSpace::Constant,
                     buffer_size: Some(size),
                     layout: l.layout,
+                    raster_order_group: None,
+                })
+            }
+            // A device tensor (`tensor<device T, …>`): its parameter points at the tensor's
+            // descriptor, which the kernel reads only through the `air.*_global_tensor`
+            // intrinsics (canonicalization expands them into loads of its fields), and the
+            // elements are reached at the data address that descriptor holds. So it is a device
+            // buffer at its location that the kernel only reads; the access the node states is the
+            // elements'. Only the node form the measured kernels carry is read: `air.read_write`
+            // in device space, with no size, layout or raster order group.
+            Key::Tensor if !indirect => {
+                a.allow(
+                    self.meter,
+                    site,
+                    &[&[Key::LocationIndex, Key::AddressSpace, Key::ReadWrite]],
+                )?;
+                if a.access != Some(Access::ReadWrite) {
+                    return Err(site.err(AbiError::MissingKey, Some(Key::ReadWrite.name())));
+                }
+                match a.space.map(AddrSpace::from_raw) {
+                    Some(Ok(AddrSpace::Device)) => {}
+                    Some(_) => {
+                        return Err(site.err(AbiError::BadValue, Some(Key::AddressSpace.name())))
+                    }
+                    None => {
+                        return Err(site.err(AbiError::MissingKey, Some(Key::AddressSpace.name())))
+                    }
+                }
+                ParamRole::Buffer(BufferArg {
+                    location: a.location(site)?,
+                    access: Access::Read,
+                    space: AddrSpace::Device,
+                    buffer_size: None,
+                    layout: None,
                     raster_order_group: None,
                 })
             }

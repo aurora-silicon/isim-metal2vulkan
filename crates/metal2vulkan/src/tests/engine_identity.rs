@@ -109,10 +109,10 @@
 //!   the sampler's resource ID as its handle: the element of the set-1 sampler array of its use at
 //!   the ID's index, element 0 where the index is past the arrays, and the word's fields from the
 //!   ID's high word; each passes L3.
-//! - A kernel that encodes compute commands into an indirect command buffer it reaches through an
-//!   argument buffer (`engine/icb_replay_encode`) is refused as
-//!   `Unsupported{GpuEncodedIndirectCommands}`, not implemented: the feature it uses, not the
-//!   domains' generic refusal.
+//! - A kernel that copies a compute command of an indirect command buffer it reaches through an
+//!   argument buffer (`engine/icb_copy_encode`), the one compute command operation not lowered, is
+//!   refused as `Unsupported{GpuEncodedIndirectCommands}`, not implemented: the feature it uses,
+//!   not the domains' generic refusal (the operations lowered are `tests::engine_identity_icb`'s).
 //! - A kernel that reads the compute encoder's stage-in region (`engine/kernel_stage_in`'s
 //!   `stage_in_region_short`: `[[grid_origin]]` and `[[grid_size]]`, with no `[[stage_in]]`)
 //!   reads it from its pushed field (`PushField::StageInRegion`), with no descriptor; it passes
@@ -1626,16 +1626,16 @@ fn an_argument_buffers_sampler_samples_through_the_identity_arrays_by_its_resour
     }
 }
 
-/// Under the identity domains a kernel that encodes indirect commands is refused for that feature,
-/// `Unsupported{GpuEncodedIndirectCommands}`, not implemented, on every profile.
+/// Under the identity domains a kernel that copies an indirect compute command is refused for that
+/// feature, `Unsupported{GpuEncodedIndirectCommands}`, not implemented, on every profile.
 #[test]
 fn a_gpu_encoding_kernel_is_refused_as_gpu_encoded_commands_under_the_identity_domains() {
-    let Some(bc) = assemble("icb_replay_encode") else {
+    let Some(bc) = assemble("icb_copy_encode") else {
         return;
     };
     for stem in PROFILES {
         let p = profile(stem).unwrap_or_else(|e| panic!("{e}"));
-        match compile(&bc, "icb_replay_encode", &p) {
+        match compile(&bc, "icb_copy_encode", &p) {
             Err(Error::Unsupported(u)) => {
                 assert_eq!(
                     (u.feature, u.needs),

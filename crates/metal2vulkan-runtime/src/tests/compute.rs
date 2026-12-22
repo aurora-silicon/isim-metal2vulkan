@@ -20,7 +20,7 @@ pub(crate) mod on_device {
     use crate::{
         Buffer, CommandBuffer, ComputeCommandEncoder, ComputePipelineState, Device, DispatchType,
         Error, Gap, HeapRange, Limit, LoadAction, MemoryClass, PixelFormat, Refusal, RefusalBasis,
-        RenderPassDescriptor, StoreAction, TextureDescriptor, TextureType, TextureUsage,
+        RenderPassDescriptor, Stages, StoreAction, TextureDescriptor, TextureType, TextureUsage,
     };
     use metal2vulkan::pipeline::{Axis, SpecKey};
 
@@ -1053,6 +1053,31 @@ entry:
             assert_eq!(moved, 0, "{name}: the pass moves nothing home");
             assert_eq!(split.0, only(3, 1), "{name}: a render pass's end");
 
+            // A queue barrier in that pass: the rendering goes on, and the dispatch after the pass
+            // pays the one barrier its end owes, as it does with none.
+            let interrupts = counters.metrics().rendering_interrupts;
+            let [plain, queued] = [false, true].map(|queue_barrier| {
+                grown(&|command_buffer| {
+                    let mut render = (command_buffer.render_command_encoder(&pass))
+                        .unwrap_or_else(|error| panic!("{name}: {error}"));
+                    if queue_barrier {
+                        render.barrier_after_queue_stages(Stages::FRAGMENT, Stages::DISPATCH);
+                    }
+                    render.end_encoding();
+                    let mut encoder = serial(command_buffer);
+                    dispatch(&mut encoder, &step, &[&y]);
+                    encoder.end_encoding();
+                })
+            });
+            assert_eq!(queued, plain, "{name}: a queue barrier in a render pass");
+            assert_eq!(
+                queued.0,
+                only(3, 1),
+                "{name}: a queue barrier in a render pass"
+            );
+            let interrupted = counters.metrics().rendering_interrupts - interrupts;
+            assert_eq!(interrupted, 0, "{name}: a queue barrier in a render pass");
+
             // An indirect dispatch over another buffer after a write.
             let split = grown(&|command_buffer| {
                 let mut encoder = serial(command_buffer);
@@ -1088,6 +1113,68 @@ entry:
                 encoder.end_encoding();
             });
             assert_eq!(split, (only(8, 1), 2), "{name}: a memory barrier");
+
+            // A queue barrier from dispatches to dispatches after a dispatch, before a dispatch of
+            // another buffer: owed as a memory barrier is. With an empty set, none.
+            for (after, counted) in [
+                (Stages::DISPATCH, (only(8, 1), 2)),
+                (Stages::from_bits(0), ([0; 9], 1)),
+            ] {
+                let split = grown(&|command_buffer| {
+                    let mut encoder = (command_buffer
+                        .compute_command_encoder(DispatchType::Concurrent))
+                    .expect("an encoder");
+                    dispatch(&mut encoder, &step, &[&x]);
+                    encoder.barrier_after_queue_stages(after, Stages::DISPATCH);
+                    dispatch(&mut encoder, &step, &[&y]);
+                    encoder.end_encoding();
+                });
+                assert_eq!(split, counted, "{name}: a queue barrier after {after:?}");
+            }
+
+            // One after an encoder that wrote merges with the barrier its end owes; one before
+            // anything was touched owes none; one after a blit owes none, the blit's write ending
+            // in a barrier that reaches every later command.
+            let split = grown(&|command_buffer| {
+                let mut encoder = serial(command_buffer);
+                dispatch(&mut encoder, &step, &[&x]);
+                encoder.end_encoding();
+                let mut encoder = serial(command_buffer);
+                encoder.barrier_after_queue_stages(Stages::ALL, Stages::ALL);
+                dispatch(&mut encoder, &step, &[&y]);
+                encoder.end_encoding();
+            });
+            assert_eq!(
+                split,
+                (only(2, 1), 2),
+                "{name}: a queue barrier after an encoder's end"
+            );
+            let split = grown(&|command_buffer| {
+                let mut encoder = (command_buffer
+                    .compute_command_encoder(DispatchType::Concurrent))
+                .expect("an encoder");
+                encoder.barrier_after_queue_stages(Stages::ALL, Stages::ALL);
+                dispatch(&mut encoder, &step, &[&x]);
+                encoder.end_encoding();
+            });
+            assert_eq!(
+                split,
+                ([0; 9], 1),
+                "{name}: a queue barrier before anything"
+            );
+            let split = grown(&|command_buffer| {
+                let mut blit = command_buffer
+                    .blit_command_encoder()
+                    .expect("a blit encoder");
+                blit.fill_buffer(&x, 0..64, 7).expect("a fill");
+                blit.barrier_after_queue_stages(Stages::BLIT, Stages::DISPATCH);
+                blit.end_encoding();
+                let mut encoder = serial(command_buffer);
+                encoder.barrier_after_queue_stages(Stages::BLIT, Stages::DISPATCH);
+                dispatch(&mut encoder, &step, &[&y]);
+                encoder.end_encoding();
+            });
+            assert_eq!(split.0, [0; 9], "{name}: a queue barrier after a blit");
             drop((target, add, step, wild));
         });
     }

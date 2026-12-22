@@ -220,7 +220,7 @@ mod on_device {
             let empty = vk::DescriptorSetLayoutCreateInfo::default();
             // SAFETY: the device is live, with the floor's features.
             unsafe { supported(raw, &empty, 0) }.unwrap_or_else(|error| panic!("{name}: {error}"));
-            with_arrays_layout(layout_counts(), |info| {
+            with_arrays_layout(layout_counts(device.core().image_int64_atomics), |info| {
                 // SAFETY: the device is live, with the floor's features.
                 unsafe { supported(raw, info, 1) }
             })
@@ -276,7 +276,7 @@ mod on_device {
             };
             let planes = core.translator.profile().second_planes();
             let inputs = !core.feedback_loop;
-            let made = (buffers, planes, inputs);
+            let made = (buffers, planes, inputs, core.image_int64_atomics);
             let second = unsafe { Arrays::new(&core.device, &counters, made) }
                 .unwrap_or_else(|error| panic!("{name}: a second set 1: {error}"));
             let micros = start.elapsed().as_micros();

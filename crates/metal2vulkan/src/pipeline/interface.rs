@@ -636,3 +636,21 @@ pub struct ThreadgroupArgument {
     /// The alignment the arena gives the argument.
     pub alignment: u32,
 }
+
+/// What a kernel reads and writes through anything but its bound slots, as its compile states it
+/// in its interface (`PipelineInterface::reads_unbound_resources`, `writes_unbound_resources`,
+/// `unbound_storage_textures` and `reaches_unbound_handles`), decided from its AIR without
+/// lowering it (`Device::kernel_unbound_accesses`). `false` is proven of the entry its function
+/// constants specialized.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct UnboundAccesses {
+    /// It may read a resource through something other than its bound slots.
+    pub reads: bool,
+    /// It may write a resource through something other than its bound slots.
+    pub writes: bool,
+    /// It may reach a texture through its storage image through something other than its bound
+    /// slots.
+    pub storage_textures: bool,
+    /// It may reach a resource through something other than its bound slots, for any use.
+    pub handles: bool,
+}
