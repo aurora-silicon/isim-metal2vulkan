@@ -682,11 +682,14 @@ pub(crate) unsafe fn recorded(
             flags: asked.flags.as_raw(),
         })
         .collect();
+    // The driver's commands as the runtime loads them: a Vulkan 1.2 device (Dozen) answers its
+    // Vulkan 1.3 ones only by their extensions' names (`crate::vk12`).
     // SAFETY: the caller's contract: `handle` is a device of `instance`.
-    let driver_fn = |name: &CStr| unsafe { instance.get_device_proc_addr(handle, name.as_ptr()) };
+    let driver_fn = |name: &CStr| unsafe { crate::vk12::command_of(instance, handle, name) };
     let load = |name: &CStr| {
-        let function = driver_fn(name).unwrap_or_else(|| panic!("the driver's {name:?}"));
-        function as *const c_void
+        let function = driver_fn(name);
+        assert!(!function.is_null(), "the driver's {name:?}");
+        function
     };
     // SAFETY: each pointer is the driver's command of its name, whose type its field names.
     let driver = unsafe {
@@ -826,7 +829,7 @@ pub(crate) unsafe fn recorded(
             |name| match (ours(name), UNRECORDED.contains(&name)) {
                 (Some(function), _) => function,
                 (None, true) => std::ptr::null(),
-                (None, false) => driver_fn(name).map_or(std::ptr::null(), |f| f as *const c_void),
+                (None, false) => driver_fn(name),
             },
             handle,
         )
