@@ -48,23 +48,36 @@ fn partial(area: [u32; 2], tile: [u32; 2]) -> bool {
     area.iter().zip(tile).any(|(&n, side)| n % side != 0)
 }
 
-/// Whether past the edge of a pass of `area` its tiles read otherwise once its rendering has ended
-/// and begun again, which loads every attachment: zero is what a colour reads there then where
-/// every attachment ends with the pass, and before it `start`. What it reads beside a `larger`
-/// attachment is not known.
-fn edge_lost(area: [u32; 2], tile: [u32; 2], start: &[u32; 32], larger: bool) -> bool {
-    partial(area, tile) && (larger || *start != [0; 32])
+/// The pixels a pass of `area` has in whole tiles of size `tile`: where the threads of a tile
+/// function run. An empty tile, which the driver refuses, has none past the area.
+fn grid(area: [u32; 2], tile: [u32; 2]) -> [u32; 2] {
+    std::array::from_fn(|k| area[k].checked_next_multiple_of(tile[k]).unwrap_or(area[k]))
 }
 
-/// Whether what tiles of a rendering of `reach` ([`Pass::reach`]) hold past its edge is not known:
-/// the last of them are partial, and an attachment, one of `extents`, goes on there.
-fn edge_unknown(reach: [u32; 2], tile: [u32; 2], extents: impl IntoIterator<Item = [u32; 2]>) -> bool {
-    partial(reach, tile) && extents.into_iter().any(|extent| extent != reach)
+/// Whether past a rendering's `reach` ([`Pass::reach`]) the threads of `grid` read otherwise once
+/// it has ended and begun again, which loads every attachment that far: zero is what a colour reads
+/// there then where every attachment ends with the pass, and before it `start`. What it reads
+/// beside a `larger` attachment is not known. Nearer, a load brings back what was there.
+fn edge_lost(reach: [u32; 2], grid: [u32; 2], start: &[u32; 32], larger: bool) -> bool {
+    grid.iter().zip(reach).any(|(&n, reach)| n > reach) && (larger || *start != [0; 32])
+}
+
+/// Whether the threads of `grid` read what is not known: past a rendering's `reach`
+/// ([`Pass::reach`]), which nothing loads or clears, in one of the attachments, of `extents`.
+fn edge_unknown(reach: [u32; 2], grid: [u32; 2], extents: impl IntoIterator<Item = [u32; 2]>) -> bool {
+    extents.into_iter().any(|extent| (0..2).any(|k| grid[k].min(extent[k]) > reach[k]))
 }
 
 /// How many tiles of size `tile` a pass of `area` has across and down.
 fn tiles(area: [u32; 2], tile: [u32; 2]) -> [u32; 2] {
     [area[0].div_ceil(tile[0]), area[1].div_ceil(tile[1])]
+}
+
+/// Whether one of `extents`, the sizes of a pass's attachments, has tiles of size `tile` that the
+/// pass, which ends at `area`, has not.
+fn tiles_past(area: [u32; 2], tile: [u32; 2], extents: impl IntoIterator<Item = [u32; 2]>) -> bool {
+    // An empty tile is the driver's to refuse.
+    !tile.contains(&0) && extents.into_iter().any(|extent| tiles(extent, tile) != tiles(area, tile))
 }
 
 /// Where words 8 and 9 (`MEMORY` and `LOAD`) are.
@@ -184,6 +197,31 @@ fn placed(block: &memory::Block) -> Placed {
     }
 }
 
+/// Why a tile function that runs as a draw is refused in a pass with tiles of another size, `$tile`.
+macro_rules! other_size {
+    ($tile:literal) => {
+        concat!(
+            "dispatchThreadsPerTile: threadsPerTile is not the pass's tile size, ", $tile,
+            ", and the tile function has no threadgroup barrier and no threadgroup memory"
+        )
+    };
+}
+
+/// Whether a tile function that runs as a draw, one thread for each pixel, can run with `threads` a
+/// tile in a pass that names tiles of size `named`.
+///
+/// Err: why it does not.
+fn whole_tile(threads: [u32; 2], named: Option<[u32; 2]>) -> Result<(), &'static str> {
+    match named {
+        Some(tile) if threads != tile => Err(match tile {
+            [32, 32] => other_size!("32x32"),
+            [32, 16] => other_size!("32x16"),
+            _ => other_size!("16x16"),
+        }),
+        _ => Ok(()),
+    }
+}
+
 fn refused(call: &'static str) -> Error {
     Error::Vulkan {
         call,
@@ -192,6 +230,25 @@ fn refused(call: &'static str) -> Error {
 }
 
 impl RenderCommandEncoder {
+    /// Refuses `threads` a tile of a tile function that runs as a draw ([`whole_tile`]).
+    pub(super) fn whole_tile(&self, threads: [u32; 2]) -> Result<(), Error> {
+        let named = self.pass.native.as_ref().and_then(|native| native.size);
+        whole_tile(threads, named.map(|(tile, _)| tile)).map_err(refused)
+    }
+
+    /// Refuses `threads` a tile of a tile function that runs as a draw where the driver would run it
+    /// on tiles outside the pass too, and keep what it writes there.
+    pub(super) fn tiles_end(&self, threads: [u32; 2]) -> Result<(), Error> {
+        let tile = self.base.as_ref().and_then(|state| state.inner.compiled.native_tile());
+        let extents = || self.pass.targets().map(|target| target.attachment.extent);
+        if tile.is_some_and(|tile| !tile.takes_area()) && tiles_past(self.pass.area, threads, extents()) {
+            return Err(refused(
+                "dispatchThreadsPerTile: a tile function without a threadgroup barrier and without threadgroup memory, in a pass that ends a tile or more before an attachment does, where this driver would run it too (TDA)",
+            ));
+        }
+        Ok(())
+    }
+
     /// What each colour holds past the pass's edge from its start to its end, as a kernel reads it:
     /// its clear value, zero for one the pass loads or does not care for (`tile_edges_values`).
     fn tile_start(&self) -> [u32; 32] {
@@ -220,7 +277,12 @@ impl RenderCommandEncoder {
     /// Notes that the rendering ends and begins again.
     pub(super) fn tile_interrupted(&mut self) {
         if self.pass.native.is_some()
-            && edge_lost(self.pass.area, self.pass.tile().0, &self.tile_start(), self.larger_attachment())
+            && edge_lost(
+                self.pass.reach,
+                grid(self.pass.area, self.pass.tile().0),
+                &self.tile_start(),
+                self.larger_attachment(),
+            )
         {
             self.tile_memory().edge_lost = true;
         }
@@ -238,7 +300,8 @@ impl RenderCommandEncoder {
         if !named && !state.is_some_and(|state| state.native_unnamed_stores()) {
             return Ok(());
         }
-        let call = if edge_unknown(self.pass.reach, self.pass.tile().0, self.extents()) {
+        let threads = grid(self.pass.area, self.pass.tile().0);
+        let call = if edge_unknown(self.pass.reach, threads, self.extents()) {
             "dispatchThreadsPerTile: a tile function without a threadgroup barrier that writes memory, in a pass whose last tiles are partial, where an attachment goes on past them"
         } else if self.pass.native.as_ref().is_some_and(|native| native.memory.edge_lost) {
             "dispatchThreadsPerTile: a tile function without a threadgroup barrier that writes memory, after one with a barrier or another interruption of the pass, with partial tiles and a clear colour other than zero or an attachment larger than the pass"
@@ -562,18 +625,63 @@ mod tests {
     }
 
     #[test]
+    fn a_drawn_tile_function_covers_the_tile_the_pass_names() {
+        for (threads, named, runs) in [
+            ([32, 32], Some([32, 32]), true),
+            ([32, 16], Some([32, 16]), true),
+            ([32, 16], Some([32, 32]), false), // four samples: what the driver's own tile is
+            ([16, 16], Some([32, 32]), false),
+            ([32, 32], Some([16, 16]), false),
+            ([16, 32], Some([32, 16]), false),
+            ([32, 16], None, true), // the driver compares it with its own
+        ] {
+            let refused = whole_tile(threads, named).err();
+            let [w, h] = named.unwrap_or(threads);
+            let size = format!("dispatchThreadsPerTile: threadsPerTile is not the pass's tile size, {w}x{h}, and");
+            assert_eq!(refused.is_none(), runs, "{threads:?} {named:?}");
+            assert!(refused.is_none_or(|why| why.starts_with(&size)), "{refused:?} {named:?}");
+        }
+    }
+
+    #[test]
+    fn a_smaller_pass_has_fewer_tiles_than_an_attachment() {
+        let (whole, narrow) = ([128, 128], [128, 64]);
+        for (area, tile, extents, past) in [
+            ([64, 64], [32, 16], vec![whole], true),
+            ([64, 128], [32, 32], vec![whole], true),
+            ([64, 64], [32, 32], vec![[64, 64], narrow], true), // a larger depth beside the colour
+            ([128, 64], [32, 32], vec![narrow, narrow], false),
+            ([47, 49], [32, 32], vec![[64, 64]], false), // the last tiles are the attachment's
+            ([47, 49], [32, 16], vec![[64, 64]], false),
+            ([47, 40], [32, 32], vec![[64, 64]], false),
+            ([47, 40], [32, 16], vec![[64, 64]], true), // 40 rounds up to 64 with 32, to 48 with 16
+            ([47, 64], [16, 16], vec![[64, 64]], true),
+            ([64, 64], [0, 0], vec![whole], false), // the driver's to refuse
+            ([64, 64], [32, 32], vec![], false),    // no attachment
+        ] {
+            assert_eq!(tiles_past(area, tile, extents.clone()), past, "{area:?} {tile:?} {extents:?}");
+        }
+    }
+
+    #[test]
     fn the_edge_is_lost_where_the_tiles_held_more_than_zero() {
         let (zero, mut clear) = ([0; 32], [0; 32]);
         clear[7] = 1;
-        for (area, start, larger, lost) in [
-            ([64, 32], &clear, true, false), // whole tiles
-            ([47, 32], &zero, false, false),
-            ([47, 32], &clear, false, true),
-            ([64, 49], &clear, false, true),
-            ([47, 32], &zero, true, true),
+        for (area, reach, start, larger, lost) in [
+            ([64, 32], [64, 32], &clear, true, false), // whole tiles
+            ([47, 32], [47, 32], &zero, false, false),
+            ([47, 32], [47, 32], &clear, false, true),
+            ([64, 49], [64, 49], &clear, false, true),
+            ([47, 32], [47, 32], &zero, true, true),
+            ([97, 97], [128, 128], &clear, true, false), // the rendering reaches the tiles' end
+            ([97, 97], [128, 120], &clear, true, true),
         ] {
-            assert_eq!(edge_lost(area, [32, 32], start, larger), lost, "{area:?}");
+            assert_eq!(edge_lost(reach, grid(area, [32, 32]), start, larger), lost, "{area:?} {reach:?}");
         }
+        // The threads end before the rendering does.
+        assert!(!edge_lost([64, 60], grid([64, 40], [32, 16]), &clear, true));
+        assert_eq!((grid([64, 40], [32, 16]), grid([1, 33], [16, 16])), ([64, 48], [16, 48]));
+        assert_eq!((grid([47, 49], [0, 0]), grid([u32::MAX, 1], [32, 32])), ([47, 49], [u32::MAX, 32]));
         assert!(partial([48, 32], [32, 32]) && !partial([48, 32], [16, 16]));
         assert!(!partial([64, 48], [32, 16]) && partial([48, 32], [32, 16]) && partial([64, 40], [32, 16]));
     }
@@ -581,15 +689,22 @@ mod tests {
     #[test]
     fn the_edge_is_unknown_where_an_attachment_passes_a_partial_rendering() {
         let (small, whole) = ([47, 49], [64, 64]);
-        for (reach, extents, unknown) in [
-            (small, vec![small, small], false),
-            (small, vec![small, whole], true), // depth past the colour
-            (small, vec![whole, small], true), // colour past the depth
-            (small, vec![[47, 64]], true),
-            (whole, vec![whole, [128, 128]], false), // renderTargetWidth: 47, 49 of one size
-            (whole, vec![whole], false),
+        for (area, reach, tile, extents, unknown) in [
+            (small, small, [32, 32], vec![small, small], false),
+            (small, small, [32, 32], vec![small, whole], true), // depth past the colour
+            (small, small, [32, 32], vec![whole, small], true), // colour past the depth
+            (small, small, [32, 32], vec![[47, 64]], true),
+            (small, whole, [32, 32], vec![whole, [128, 128]], false), // renderTargetWidth: 47, 49 of one size
+            (small, whole, [32, 32], vec![whole], false),
+            // The rendering ends inside a tile, and the threads before that: 40 has tiles to 48.
+            ([64, 40], [64, 60], [32, 16], vec![[96, 60]], false),
+            ([64, 40], [64, 60], [32, 32], vec![[96, 60]], false), // to 64, past which nothing is
+            ([64, 40], [64, 60], [32, 32], vec![[96, 60], [64, 64]], true),
+            ([64, 60], [64, 60], [32, 16], vec![[96, 60]], false), // the attachment goes on beside the tiles
+            ([97, 97], [128, 128], [32, 32], vec![[200, 200], [200, 200]], false),
+            (small, small, [0, 0], vec![whole], false), // the driver's to refuse
         ] {
-            assert_eq!(edge_unknown(reach, [32, 32], extents.clone()), unknown, "{reach:?} {extents:?}");
+            assert_eq!(edge_unknown(reach, grid(area, tile), extents.clone()), unknown, "{area:?} {reach:?} {tile:?} {extents:?}");
         }
     }
 

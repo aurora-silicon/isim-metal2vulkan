@@ -10,6 +10,7 @@ mod resources;
 use super::*;
 use metal2vulkan::metal::PixelFormat;
 use metal2vulkan::pipeline::{ColorAttachmentDescriptor, FunctionDescriptor};
+use std::ffi::CStr;
 use std::os::unix::ffi::OsStrExt;
 
 /// The private native ICD, where it is the single, explicitly selected driver: only it may
@@ -124,6 +125,14 @@ struct IsimTileDispatchLocal {
     arguments: TileArguments,
 }
 const ISIM_TILE_DISPATCH_LOCAL_VERSION: u32 = 2;
+/// `struct isim_tile_dispatch_area` (hk_isim_tile.h), field for field: the size of the pass's area
+/// follows the grid.
+#[repr(C)]
+struct IsimTileDispatchArea {
+    base: IsimTileDispatch,
+    area: [u32; 2],
+}
+const ISIM_TILE_DISPATCH_AREA_VERSION: u32 = 3;
 /// A tile function's threadgroup memory arguments, by Metal index: length and offset. A length of
 /// 0 is an argument never set.
 pub(crate) type TileArguments = [[u32; 2]; 31];
@@ -133,6 +142,10 @@ pub(crate) type ObjectMemory = [u32; 31];
 /// `isim_cmd_dispatch_tile` (hk_isim_tile.h): records one tile dispatch with the bound native
 /// tile pipeline inside the rendering; a refusal records nothing.
 type DispatchTile = unsafe extern "C" fn(vk::CommandBuffer, *const IsimTileDispatch) -> vk::Result;
+/// `isim_tile_dispatch_refusal` (hk_isim_tile.h): why the driver refuses a dispatch in the
+/// rendering as it stands, a text that lives as long as the driver, or null.
+type TileRefusal =
+    unsafe extern "C" fn(vk::CommandBuffer, *const IsimTileDispatch) -> *const libc::c_char;
 
 /// A native tile function's dispatch (`dispatchThreadsPerTile:`) through the private ICD: the
 /// worker imports the tile function as the fragment stage behind a vertex program of its own
@@ -140,11 +153,22 @@ type DispatchTile = unsafe extern "C" fn(vk::CommandBuffer, *const IsimTileDispa
 #[derive(Clone, Copy)]
 pub(crate) struct Tile {
     dispatch: DispatchTile,
+    /// `None` for a driver that gives the reason of a refusal in its log alone.
+    refusal: Option<TileRefusal>,
+    /// Whether the driver takes the pass's area with a dispatch (its form TDA). Any other draws
+    /// over the tiles of the largest attachment.
+    area: bool,
 }
 
 impl Tile {
-    /// Records one dispatch of `threads` (`threadsPerTile`, width and height) through the ICD,
-    /// with the threadgroup memory `arguments` where the encoder set any.
+    /// Whether a dispatch ends with the pass's area where an attachment is larger.
+    pub(crate) fn takes_area(&self) -> bool {
+        self.area
+    }
+
+    /// Records one dispatch of `threads` (`threadsPerTile`, width and height) over the tiles of a
+    /// pass of `area` through the ICD, with the threadgroup memory `arguments` where the encoder
+    /// set any and the driver takes no area: one that does has no tile function that reads them.
     ///
     /// # Safety
     ///
@@ -155,6 +179,7 @@ impl Tile {
         &self,
         command: vk::CommandBuffer,
         [width, height]: [u32; 2],
+        area: [u32; 2],
         arguments: Option<&TileArguments>,
     ) -> vk::Result {
         let base = |version| IsimTileDispatch {
@@ -162,6 +187,15 @@ impl Tile {
             width,
             height,
         };
+        if self.area {
+            let dispatch = IsimTileDispatchArea {
+                base: base(ISIM_TILE_DISPATCH_AREA_VERSION),
+                area,
+            };
+            // SAFETY: the ICD's entry point of this exact signature; the struct lives through the
+            // call, and the version tells the ICD that the area follows.
+            return unsafe { (self.dispatch)(command, (&raw const dispatch).cast()) };
+        }
         match arguments {
             None => {
                 let dispatch = base(ISIM_TILE_DISPATCH_VERSION);
@@ -179,6 +213,70 @@ impl Tile {
                 unsafe { (self.dispatch)(command, (&raw const dispatch).cast()) }
             }
         }
+    }
+
+    /// Why the driver returned `result` for the dispatch [`record`](Self::record) has just been
+    /// given with the same `threads` and `area`: its entry point with the reason it gives. `None`
+    /// for any other failure than a refusal, and from a driver that gives none.
+    ///
+    /// # Safety
+    ///
+    /// As for `record`, with nothing recorded since.
+    pub(crate) unsafe fn why(
+        &self,
+        command: vk::CommandBuffer,
+        [width, height]: [u32; 2],
+        area: [u32; 2],
+        result: vk::Result,
+    ) -> Option<&'static str> {
+        let refusal = (self.refusal)
+            .filter(|_| self.area && result == vk::Result::ERROR_FEATURE_NOT_PRESENT)?;
+        let dispatch = IsimTileDispatchArea {
+            base: IsimTileDispatch {
+                version: ISIM_TILE_DISPATCH_AREA_VERSION,
+                width,
+                height,
+            },
+            area,
+        };
+        // SAFETY: the ICD's entry point of this exact signature, which records nothing; the struct
+        // lives through the call, and the text is NUL-terminated.
+        let reason = unsafe {
+            let reason = refusal(command, (&raw const dispatch).cast());
+            (!reason.is_null()).then(|| CStr::from_ptr(reason))?
+        };
+        Some(dispatch_refused(&reason.to_string_lossy()))
+    }
+}
+
+/// `isim_cmd_dispatch_tile` with the driver's `reason`, as an [`Error::Vulkan`] names a call. Each
+/// text is made once and kept: a driver has a handful of reasons.
+fn dispatch_refused(reason: &str) -> &'static str {
+    static SAID: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let text = format!("isim_cmd_dispatch_tile ({reason})");
+    let mut said = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(known) = said.iter().find(|&&known| known == text) {
+        return known;
+    }
+    said.push(Box::leak(text.into_boxed_str()));
+    said[said.len() - 1]
+}
+
+/// [`crate::Device::native_tile_memory`]: the driver's `isim_tile_memory` (hk_isim_tile.h).
+pub(super) fn tile_memory(core: &Core) -> Option<u32> {
+    type Memory = unsafe extern "C" fn(vk::Device) -> u32;
+    let icd = private_icd()?;
+    // SAFETY: as in `load`: NOLOAD finds the ICD the Vulkan instance holds, whose symbol has this
+    // signature and only reads the device.
+    unsafe {
+        let handle = libc::dlopen(icd.as_ptr(), libc::RTLD_NOW | libc::RTLD_NOLOAD);
+        if handle.is_null() {
+            return None;
+        }
+        let symbol = libc::dlsym(handle, c"isim_tile_memory".as_ptr());
+        libc::dlclose(handle);
+        (!symbol.is_null())
+            .then(|| std::mem::transmute::<*mut libc::c_void, Memory>(symbol)(core.device.handle()))
     }
 }
 
@@ -480,7 +578,8 @@ pub(super) fn load(
 ) -> Result<RenderCompiled, Unmade> {
     let answered = request.and_then(dynamic::compile);
     if (answered.as_ref()).is_some_and(|data| {
-        tile_request(request) && runs_twice(data.tile.is_some(), d.raster_sample_count)
+        let once = crate::agx_compiler::takes("TM1");
+        tile_request(request) && runs_twice(data.tile.is_some(), d.raster_sample_count, once)
     }) {
         return no(
             "a tile function without a threadgroup barrier or threadgroup memory in a pass with \
@@ -494,10 +593,11 @@ pub(super) fn load(
 /// wait for its tile as a triangle larger than the pass, a fragment a thread, and the hardware cuts
 /// a triangle this large into pieces: on G15S along two lines through the pass. With one sample a
 /// pixel belongs to one piece. With several, a pixel on a line has samples in two pieces and gets a
-/// fragment of each. One that waits runs as a kernel; its save and restore programs, drawn the same
-/// way, leave the same values the second time.
-fn runs_twice(waits: bool, samples: u32) -> bool {
-    !waits && samples > 1
+/// fragment of each. A driver that keeps the lines outside the pass says so (`once`: its form TM1).
+/// A function that waits runs as a kernel; its save and restore programs, drawn the same way, leave
+/// the same values the second time.
+fn runs_twice(waits: bool, samples: u32, once: bool) -> bool {
+    !waits && samples > 1 && !once
 }
 
 /// The kernel and the restore program of a tile function that waits for its whole tile, `name`, of
@@ -855,6 +955,7 @@ fn load_with(
         };
         let draw_patches = libc::dlsym(handle, c"isim_cmd_draw_patches".as_ptr());
         let dispatch_tile = libc::dlsym(handle, c"isim_cmd_dispatch_tile".as_ptr());
+        let tile_refusal = libc::dlsym(handle, c"isim_tile_dispatch_refusal".as_ptr());
         libc::dlclose(handle);
         if import.is_null() || create.is_null() || release.is_null() {
             return no(format!("the driver has no {symbol:?}"));
@@ -874,7 +975,10 @@ fn load_with(
                 return no("the driver has no isim_cmd_dispatch_tile");
             }
             let dispatch = std::mem::transmute::<*mut libc::c_void, DispatchTile>(dispatch_tile);
-            tile = Some(Tile { dispatch });
+            let area = crate::agx_compiler::takes("TDA");
+            let refusal = (!tile_refusal.is_null())
+                .then(|| std::mem::transmute::<*mut libc::c_void, TileRefusal>(tile_refusal));
+            tile = Some(Tile { dispatch, refusal, area });
         }
         let handle = core.device.handle();
         if let Some(ref data) = extra {
@@ -1068,10 +1172,11 @@ mod tile_tests {
     #[test]
     fn only_a_drawn_tile_function_with_several_samples_runs_twice() {
         for samples in [2, 4, 8] {
-            assert!(runs_twice(false, samples));
-            assert!(!runs_twice(true, samples));
+            assert!(runs_twice(false, samples, false));
+            assert!(!runs_twice(false, samples, true));
+            assert!(!runs_twice(true, samples, false) && !runs_twice(true, samples, true));
         }
-        assert!(!runs_twice(false, 1) && !runs_twice(true, 1));
+        assert!(!runs_twice(false, 1, false) && !runs_twice(true, 1, false));
         // A fragment function's request with several samples is no tile function's.
         assert!(tile_request(Some(b"\x04\0\0\0tile colors [] samples 4 matches 1")));
         assert!(!tile_request(Some(b"\x04\0\0\0colors [] depth 0 stencil 0 samples 4")));

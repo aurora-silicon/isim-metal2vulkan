@@ -1741,6 +1741,139 @@ pub(crate) mod on_device {
         });
     }
 
+    /// A command buffer that signals one event and then waits for another with no value, behind
+    /// three running submissions of its queue, waits for room and is not scheduled meanwhile. It
+    /// goes to its wait once the first of them completes, with no later commit, host value or host
+    /// wait: the waiter for its signal on another queue runs, and it ends once its own value is set.
+    #[test]
+    fn every_device_sends_a_signal_ahead_of_an_unmet_wait_when_a_submission_completes() {
+        each_device(Label::EventSignalAheadOfAWait, |name, _, device| {
+            let mut arena = Arena::new(&device);
+            let (signalled, waited) = (arena.buffer(), arena.buffer());
+            let (event, later) = (shared_event(&device), shared_event(&device));
+            let (signaller_queue, waiter_queue) = (queue(&device), queue(&device));
+            let mut last = None;
+            behind_busy(name, &device, &signaller_queue, |busy, before, _| {
+                let signaller = signaller_queue.command_buffer().expect("a command buffer");
+                fill(&signaller, &signalled, 1);
+                (signaller.encode_signal_event(event.as_event(), 1)).expect("a signal");
+                (signaller.encode_wait_for_event(later.as_event(), 1)).expect("a wait");
+                signaller.commit().expect("a commit");
+                let waiter = waiter_queue.command_buffer().expect("a command buffer");
+                (waiter.encode_wait_for_event(event.as_event(), 1)).expect("a wait");
+                fill(&waiter, &waited, 2);
+                waiter.commit().expect("a commit");
+                // From here on only a completion can have the submit thread look at them again.
+                within(name, || device.core().work.passed());
+                let submissions = device.counters().metrics().submissions - before;
+                assert_eq!(submissions, AHEAD, "{name}: both held behind the busy work");
+                busy.open();
+                finished(name, &waiter);
+                assert_eq!([&signalled, &waited].map(word), [1, 2], "{name}");
+                assert_eq!(
+                    signaller.status(),
+                    CommandBufferStatus::Committed,
+                    "{name}: its own wait stands"
+                );
+                last = Some(signaller);
+            });
+            later.set_signaled_value(1);
+            finished(name, &last.expect("the signaller"));
+            drop((
+                arena,
+                signalled,
+                waited,
+                event,
+                later,
+                signaller_queue,
+                waiter_queue,
+                device,
+            ));
+        });
+    }
+
+    /// What a sparse bind waits for (`Work::send_ready`): the call returns with every command
+    /// buffer that can run submitted, though its queue has no room for it and the GPU is busy, a
+    /// waiter for a signal among them included; not for one held at a value nobody has promised,
+    /// nor for the one behind it, which go once the value is set.
+    #[test]
+    fn every_device_sends_what_can_run_and_waits_for_no_event() {
+        each_device(Label::EventSendReady, |name, _, device| {
+            let mut arena = Arena::new(&device);
+            let words = [(); 5].map(|()| arena.buffer());
+            let (event, later) = (shared_event(&device), shared_event(&device));
+            let (busy_queue, waiter_queue, held_queue) =
+                (queue(&device), queue(&device), queue(&device));
+            let work = |queue: &CommandQueue, wait: Option<&SharedEvent>, word: usize| {
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                if let Some(event) = wait {
+                    (command_buffer.encode_wait_for_event(event.as_event(), 1)).expect("a wait");
+                }
+                fill(&command_buffer, &words[word], word as u32 + 1);
+                if word == 1 {
+                    let signal = command_buffer.encode_signal_event(event.as_event(), 1);
+                    signal.expect("a signal");
+                }
+                command_buffer.commit().expect("a commit");
+                command_buffer
+            };
+            let mut held = Vec::new();
+            behind_busy(name, &device, &busy_queue, |busy, before, _| {
+                held.push(work(&held_queue, Some(&later), 3));
+                held.push(work(&held_queue, None, 4));
+                let run = [
+                    work(&busy_queue, None, 0),
+                    work(&busy_queue, None, 1),
+                    work(&waiter_queue, Some(&event), 2),
+                ];
+                device.core().work.send_ready();
+                assert!(
+                    device.counters().metrics().submissions - before > AHEAD,
+                    "{name}: sent without room"
+                );
+                for command_buffer in &run {
+                    assert_ne!(
+                        command_buffer.status(),
+                        CommandBufferStatus::Committed,
+                        "{name}: it can run"
+                    );
+                }
+                for command_buffer in &held {
+                    assert_eq!(
+                        command_buffer.status(),
+                        CommandBufferStatus::Committed,
+                        "{name}: it waits for a value"
+                    );
+                }
+                busy.open();
+                for command_buffer in &run {
+                    finished(name, command_buffer);
+                }
+            });
+            // With nothing left but what waits: at once.
+            device.core().work.send_ready();
+            assert_eq!(held[0].status(), CommandBufferStatus::Committed, "{name}");
+            later.set_signaled_value(1);
+            for command_buffer in &held {
+                finished(name, command_buffer);
+            }
+            assert_eq!(words.each_ref().map(word), [1, 2, 3, 4, 5], "{name}");
+            // And with nothing at all.
+            device.core().work.send_ready();
+            drop((
+                arena,
+                words,
+                event,
+                later,
+                busy_queue,
+                waiter_queue,
+                held_queue,
+                held,
+                device,
+            ));
+        });
+    }
+
     /// A listener runs when the GPU reaches its value in the middle of a command buffer, at once
     /// for a value already reached, and for a host value.
     #[test]

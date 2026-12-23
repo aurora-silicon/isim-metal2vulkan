@@ -56,8 +56,22 @@ impl Tile {
         &self,
         _: vk::CommandBuffer,
         _: [u32; 2],
+        _: [u32; 2],
         _: Option<&TileArguments>,
     ) -> vk::Result {
+        match *self {}
+    }
+
+    /// # Safety
+    ///
+    /// None needed: there is no tile to record.
+    pub(crate) unsafe fn why(
+        &self,
+        _: vk::CommandBuffer,
+        _: [u32; 2],
+        _: [u32; 2],
+        _: vk::Result,
+    ) -> Option<&'static str> {
         match *self {}
     }
 }
@@ -134,6 +148,11 @@ pub(super) fn check_mesh(
     _: &[u8],
 ) -> Result<(), Unmade> {
     Err(Unmade::NoReply)
+}
+
+/// No private driver off unix, so nothing answers for its tiles.
+pub(super) fn tile_memory(_: &Core) -> Option<u32> {
+    None
 }
 
 /// No private driver off unix, so nothing answers for its object functions.

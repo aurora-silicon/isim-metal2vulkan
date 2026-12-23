@@ -407,6 +407,8 @@ labels! {
     EventLowerSignal = "event_lower_signal",
     EventManyPending = "event_many_pending",
     EventRace = "event_race",
+    EventSendReady = "event_send_ready",
+    EventSignalAheadOfAWait = "event_signal_ahead_of_a_wait",
     EventSignalDropped = "event_signal_dropped",
     EventSignalThreeDeep = "event_signal_three_deep",
     EventSignalsCounted = "event_signals_counted",

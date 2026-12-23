@@ -1533,6 +1533,14 @@ impl crate::Device {
         agx::object_functions(self.core())
     }
 
+    /// The bytes of tile memory that the private native driver gives a pass with several samples a
+    /// pixel, on this GPU and its kernel: the size of the pass's tiles follows from it
+    /// (hk_isim_tile.h, `isim_tile_memory`), which a consumer tells an app before the pass begins.
+    /// `None` without such a driver, or from one that does not say.
+    pub fn native_tile_memory(&self) -> Option<u32> {
+        agx::tile_memory(self.core())
+    }
+
     /// Whether the compiler and the private ICD take a mesh pipeline, asked when it is made: they
     /// refuse for the same reasons, and with the same errors, as
     /// [`native_mesh_render_pipeline_state`](Self::native_mesh_render_pipeline_state), which a

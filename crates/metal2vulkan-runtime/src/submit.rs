@@ -201,6 +201,8 @@ pub(crate) mod waits {
 pub(crate) struct Work {
     state: Mutex<WorkState>,
     changed: Condvar,
+    /// The submit thread answered [`Work::send_ready`], or the device closed or was lost.
+    answered: Condvar,
     /// A span of the staging region another call held was released, or the device closed or was
     /// lost: a staging call asleep for it looks again ([`Work::stage`]). Signalled only while one
     /// sleeps ([`WorkState::span_sleepers`]), and at the end of each make of the staging region,
@@ -277,6 +279,10 @@ pub(crate) struct WorkState {
     /// they then end a batch of their own ahead of the group's, which signals a progress value of
     /// its own ([`close`](WorkState::close)).
     awaited: bool,
+    /// The calls of [`Work::send_ready`] so far, and how many of them a pass has answered since: it
+    /// ended with nothing left that can go.
+    ready_asked: u64,
+    ready_answered: u64,
     /// The staging region, from the first copy on until the device is quiet
     /// ([`Work::idle_region`]).
     region: Option<Region>,
@@ -882,6 +888,8 @@ impl Work {
                 sealed: VecDeque::new(),
                 flush: 0,
                 awaited: false,
+                ready_asked: 0,
+                ready_answered: 0,
                 region: None,
                 region_making: false,
                 changes: Changes::default(),
@@ -904,6 +912,7 @@ impl Work {
                 region_waiters: 0,
             }),
             changed: Condvar::new(),
+            answered: Condvar::new(),
             spans: Condvar::new(),
             wake_at: AtomicU64::new(u64::MAX),
             released: AtomicU64::new(0),
@@ -979,6 +988,15 @@ impl Work {
         state.dirty = true;
         drop(state);
         self.wake();
+    }
+
+    /// For the device tests: whether the submit thread has passed over everything committed so far
+    /// and sleeps, or is about to, until something changes. A pass marks `wake_at` with 0 from its
+    /// start to its end, and both hold the lock.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fn passed(&self) -> bool {
+        let state = self.lock();
+        !state.dirty && self.wake_at.load(Ordering::SeqCst) != 0
     }
 
     /// For the device tests: whether a flush waits for the submit thread to send the uploads
@@ -1108,6 +1126,26 @@ impl Work {
         state.dirty = true;
         drop(state);
         self.wake();
+    }
+
+    /// Returns once every command buffer committed before the call that can run is submitted, as a
+    /// host wait for each queue's last sends them. What is left then waits for an event's value
+    /// neither set nor promised by a submitted signal, or behind one that does on its queue, and
+    /// may do so for good: only the program knows. At once where the device closed or is lost.
+    /// It waits for no GPU work. Not for the submit thread, which a scheduled handler runs on.
+    pub(crate) fn send_ready(&self) {
+        let mut state = self.lock();
+        let last = state.next_place;
+        for fifo in &mut state.fifos {
+            fifo.send_through = fifo.send_through.max(last);
+        }
+        state.ready_asked += 1;
+        let asked = state.ready_asked;
+        state.dirty = true;
+        self.wake();
+        while state.ready_answered < asked && !state.stop && !state.lost() {
+            state = (self.answered.wait(state)).unwrap_or_else(PoisonError::into_inner);
+        }
     }
 
     /// Records into the upload of the next commit ([`WorkState::current`]) with `record`, which is
@@ -1837,6 +1875,7 @@ impl Work {
         state.stop = true;
         state.dirty = true;
         self.wake();
+        self.answered.notify_all();
         self.release_spans(&state);
     }
 
@@ -1851,6 +1890,7 @@ impl Work {
         state.loss.get_or_insert(loss);
         state.dirty = true;
         self.wake();
+        self.answered.notify_all();
         self.release_spans(&state);
     }
 
@@ -3099,6 +3139,10 @@ fn pass<'a>(core: &'a Core, mut state: MutexGuard<'a, WorkState>) -> MutexGuard<
         state = work.lock();
         state.withdrawn(core, &withdrawn);
     }
+    if state.ready_answered < state.ready_asked {
+        state.ready_answered = state.ready_asked;
+        work.answered.notify_all();
+    }
     if state.flush > 0 && !sent {
         let (earlier, value) = (state.progress, state.progress + 1);
         let uploads = state.take_uploads(core, &work.released, value, 0);
@@ -3116,9 +3160,11 @@ fn pass<'a>(core: &'a Core, mut state: MutexGuard<'a, WorkState>) -> MutexGuard<
     };
     // What a queue holds goes once its first submission in flight completes, so completions
     // short of that one, as a group's members before its last, wake nothing. One during the pass
-    // saw the mark of 0 and wakes the thread again.
+    // saw the mark of 0 and wakes the thread again. A head may wait for room and not be held: a
+    // command buffer that signals an event and then waits for one with no value is not scheduled
+    // before it goes, and a waiter for its signal waits with it.
     let wake_at = (state.fifos.iter())
-        .filter(|fifo| fifo.group.is_some() || holds(fifo))
+        .filter(|fifo| fifo.group.is_some() || holds(fifo) || state.waits_for_room(fifo))
         .map(|fifo| (fifo.in_flight.front()).map_or(0, |&(value, _)| value))
         .min()
         .unwrap_or(u64::MAX);

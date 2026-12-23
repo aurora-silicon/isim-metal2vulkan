@@ -8,10 +8,12 @@
 //! them from. What a texel no memory backs reads is the device's: zero, and writes dropped, where
 //! it reports `residencyNonResidentStrict` ([`SparseSupport::non_resident_strict`]).
 //!
-//! A bind changes what every later command reads: [`Device::bind_sparse`] waits, under the queue's
-//! lock, until every submission made before it completed, binds, and waits for the bind, so the
-//! next submission sees it. Work the consumer has not committed yet is the consumer's to commit
-//! and wait for first.
+//! A bind changes what every later command reads: [`Device::bind_sparse`] has the work committed
+//! before it that can run submitted, waits, under the queue's lock, until every submission made
+//! before it completed, binds, and waits for the bind, so the next submission sees it. Work held at
+//! an event nobody has signalled is submitted after the bind and reads what it bound: the signal
+//! may be the consumer's to give after this call. That work, as work not committed yet, is the
+//! consumer's to wait for first where it must read what was bound before.
 
 use crate::buffer::sparse_range;
 use crate::counters::{Gauge, Metric};
@@ -344,10 +346,12 @@ impl Device {
     }
 
     /// Binds each of `binds` to its memory, or unbinds it, by one `vkQueueBindSparse` on the
-    /// runtime's queue: after every command buffer committed before it and every upload recorded
-    /// before it (a CPU write of a texture's bytes) completed, as a Metal mapping change lands
-    /// after the work before it, then under the queue's lock, and waited for, so the next
-    /// submission reads what it bound. Counted in
+    /// runtime's queue: after every command buffer committed before it that can run and every
+    /// upload recorded before it (a CPU write of a texture's bytes) completed, as a Metal mapping
+    /// change lands after the work before it, then under the queue's lock, and waited for, so the
+    /// next submission reads what it bound. It waits for no command buffer held at an event's value
+    /// neither set nor promised by a submitted signal, nor for one behind it on its queue: they go
+    /// after the bind. Counted in
     /// [`Metrics::sparse_binds`](crate::Metrics::sparse_binds).
     ///
     /// Err: [`Refusal::OtherDevice`] for a resource or memory of another device, or one that is
@@ -448,10 +452,10 @@ impl Device {
         if core.closed() {
             return Err(Error::Quiesced);
         }
-        // Everything committed and every upload recorded completes first: a bind is ordered
-        // against no command buffer, and the runtime's submissions may still be on their way.
+        // Everything committed that can run and every upload recorded is submitted first, and
+        // completes below: a bind is ordered against no command buffer.
         let uploads = core.work.flush();
-        core.pool.await_retired(None);
+        core.work.send_ready();
         core.done.wait(core, uploads)?;
         let buffer_binds: Vec<_> = (buffers.iter())
             .map(|(buffer, binds)| {

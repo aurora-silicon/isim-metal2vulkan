@@ -1489,8 +1489,7 @@ impl CommandBuffer {
             crate::agx_compiler::accepted().is_some_and(|forms| forms.split(|&b| b == b' ').any(|form| form == name))
         };
         let kernels = takes(b"TC");
-        let mut colors = descriptor.color_attachments.iter().filter_map(|a| a.texture.as_ref());
-        let several = colors.any(|t| t.descriptor().sample_count > 1);
+        let several = descriptor.samples() > 1;
         let (side, (size, indices)) = (tile[0], block);
         let layered = descriptor.render_target_array_length > 1;
         let known = match several {
@@ -2843,7 +2842,7 @@ impl RenderCommandEncoder {
     ///
     /// Err: [`Refusal::NoPipeline`]; [`Error::Vulkan`] of `isim_cmd_dispatch_tile` with
     /// `ERROR_FEATURE_NOT_PRESENT` for a state without a native tile function, and where the
-    /// driver refuses the dispatch, naming why in its log: a grid other than the pass's tile, a
+    /// driver refuses the dispatch, with the driver's reason: a grid other than the pass's tile, a
     /// layered pass, among others; as
     /// [`draw_primitives`](Self::draw_primitives) otherwise.
     ///
@@ -2851,7 +2850,10 @@ impl RenderCommandEncoder {
     /// between two renderings in place of that ([`tile`]), with the encoder's bindings and any
     /// thread grid within the tile, unless its state's `threadgroupSizeMatchesTileSize` is set.
     /// Err, besides the above: [`Error::Vulkan`] of `dispatchThreadsPerTile` naming what does not
-    /// run so.
+    /// run so, and for any other function a grid that is not the tile the pass names: the driver
+    /// knows only the tile it chose itself, and would run the function on every pixel where the
+    /// grid is that one. With a driver that takes no area (its form TDA), so is a pass that ends a
+    /// tile or more before an attachment does.
     ///
     /// Either kind of dispatch draws no fragment of the app's, so a visibility result counts
     /// nothing of it: a query that counts the draws ends before it, and the mode's draws after it
@@ -2862,6 +2864,10 @@ impl RenderCommandEncoder {
         if let Some(state) = (self.base.clone()).filter(|s| s.inner.compiled.tile_kernel.is_some()) {
             return self.dispatch_tile_kernel(state, [width, height]);
         }
+        #[cfg(unix)]
+        self.whole_tile([width, height])?;
+        #[cfg(unix)]
+        self.tiles_end([width, height])?;
         #[cfg(unix)]
         self.tile_start_kept()?;
         self.results_paused()?;
@@ -5568,9 +5574,12 @@ impl RenderCommandEncoder {
                         if let Some((tile, threads)) = &native_tile {
                             let memory = self.threadgroup_memory.as_deref();
                             let arguments = memory.and_then(|memory| memory.tile.as_ref());
-                            match tile.record(command, *threads, arguments) {
+                            match tile.record(command, *threads, self.pass.area, arguments) {
                                 vk::Result::SUCCESS => {}
-                                refused => tile_refused = Some(refused),
+                                refused => {
+                                    let why = tile.why(command, *threads, self.pass.area, refused);
+                                    tile_refused = Some((refused, why));
+                                }
                             }
                         }
                     }
@@ -5760,9 +5769,9 @@ impl RenderCommandEncoder {
             });
         }
         // The driver refused the tile dispatch and recorded nothing of it.
-        if let Some(result) = tile_refused {
+        if let Some((result, why)) = tile_refused {
             return Err(Error::Vulkan {
-                call: "isim_cmd_dispatch_tile",
+                call: why.unwrap_or("isim_cmd_dispatch_tile"),
                 result,
             });
         }

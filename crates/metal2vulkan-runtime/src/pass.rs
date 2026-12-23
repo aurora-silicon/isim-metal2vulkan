@@ -477,6 +477,17 @@ pub struct RenderPassDescriptor {
 }
 
 impl RenderPassDescriptor {
+    /// No Metal counterpart: the samples a pixel of the pass, at least 1. They are those of its
+    /// attachments, which all have the same number, also where the only one is a depth or stencil
+    /// attachment. A pass with no attachment has [`Self::default_raster_sample_count`].
+    #[doc(hidden)]
+    pub fn samples(&self) -> u32 {
+        let colors = self.color_attachments.iter().map(|a| &a.texture);
+        let planes = [&self.depth_attachment.texture, &self.stencil_attachment.texture];
+        let first = colors.chain(planes).flatten().next();
+        first.map_or(self.default_raster_sample_count, |t| t.descriptor().sample_count).max(1)
+    }
+
     /// No Metal counterpart: the static notes of the pass's clears, its stores into an
     /// `RGB8_444_2P` texture's planes and its color resolves, each once,
     /// in [`PrecisionNote`]'s order, decided by the descriptor alone, never by a clear's colour,
@@ -1033,12 +1044,16 @@ impl Pass {
     /// tile holds 2048, and none.
     #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn tile(&self) -> ([u32; 2], u32) {
-        let open = || match self.samples.as_raw() {
+        (self.native.as_ref()).and_then(|native| native.size).unwrap_or_else(|| (self.open_tile(), 0))
+    }
+
+    /// The largest tile with the pass's samples a pixel.
+    pub(crate) fn open_tile(&self) -> [u32; 2] {
+        match self.samples.as_raw() {
             0..=2 => [32, 32],
             4 => [32, 16],
             _ => [16, 16],
-        };
-        (self.native.as_ref()).and_then(|native| native.size).unwrap_or_else(|| (open(), 0))
+        }
     }
 
     /// Every attachment's image once, colors first: the stencil attachment's only where there is

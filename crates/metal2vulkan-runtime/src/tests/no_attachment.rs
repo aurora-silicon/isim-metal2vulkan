@@ -11,6 +11,8 @@
 //!   holds every sample and the count is 4 times the samples, Metal's answer. `rt6_mark_coverage`
 //!   runs as the device runs it: every pixel's word holds every sample, and it ran at least once
 //!   a pixel.
+//! - `RenderPassDescriptor::samples` answers the default count of a pass with no attachment, 1
+//!   where that is 0, and that of the only attachment, a depth or a stencil one, of another.
 //! - A pass of no area or of 0 samples is `Refusal::NoAttachmentPass`, one past the device's
 //!   `maxFramebufferWidth` is `Gap::RenderPass` of `NoAttachment`, and a draw of a pipeline state
 //!   of another sample count than the pass's is `DrawKind::AttachmentFormats`.
@@ -21,8 +23,9 @@ mod on_device {
     use crate::tests::draw::on_device::{library, run, state, Buffers};
     use crate::tests::labels::Label;
     use crate::{
-        Buffer, DrawKind, Error, FunctionDescriptor, Gap, PrimitiveType, Refusal,
-        RenderPassDescriptor, RenderPassKind, RenderPipelineDescriptor, StageSource,
+        Buffer, DrawKind, Error, FunctionDescriptor, Gap, PixelFormat, PrimitiveType, Refusal,
+        RenderPassDescriptor, RenderPassKind, RenderPipelineDescriptor, StageSource, StorageMode,
+        TextureDescriptor, TextureType, TextureUsage,
     };
     use metal2vulkan_devtools::engine_dir;
 
@@ -95,6 +98,20 @@ mod on_device {
                     runs.push((fragment, samples, count));
                 }
             }
+            for (default, samples) in [(0, 1), (1, 1), (4, 4)] {
+                assert_eq!(pass(2, 2, default).samples(), samples, "{name}: {default}");
+            }
+            let mut d = TextureDescriptor::new(
+                TextureType::Type2DMultisample, PixelFormat::Depth32Float, 2, 2,
+            );
+            d.sample_count = 4;
+            d.usage = TextureUsage::RENDER_TARGET;
+            d.storage_mode = StorageMode::Private;
+            let texture = (device.new_texture(&d, None)).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let (mut depth, mut stencil) = (pass(2, 2, 1), pass(2, 2, 0));
+            depth.depth_attachment.texture = Some(texture.clone());
+            stencil.stencil_attachment.texture = Some(texture);
+            assert_eq!((depth.samples(), stencil.samples()), (4, 4), "{name}");
             // A pipeline state of 4 samples in a pass of 1.
             let state = state(name, &device, &descriptor("rt6_mark_sample", 4));
             let command_buffer = queue.command_buffer().expect("a command buffer");
