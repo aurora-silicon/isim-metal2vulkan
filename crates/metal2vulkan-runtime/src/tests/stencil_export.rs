@@ -72,6 +72,7 @@ fn a_draw_by_bits_takes_a_draw_for_each_bit_its_state_can_replace() {
     let plain = DepthStencilDescriptor::default();
     let alone = draws(&plain).expect("no stencil test");
     assert!(alone.draws() == [own(&plain)]);
+    assert_eq!(alone.counted(), 0);
     let mut unwritten = replacing(DepthStencilDescriptor::default());
     unwritten.front_face_stencil.write_mask = 0x100;
     unwritten.back_face_stencil.write_mask = 0;
@@ -88,6 +89,8 @@ fn a_draw_by_bits_takes_a_draw_for_each_bit_its_state_can_replace() {
         ..own(&replace)
     };
     assert_eq!(all.draws().len(), 9);
+    // The one whose samples a visibility result counts: every fragment, under the state's tests.
+    assert_eq!(all.counted(), 0);
     assert!(all.draws()[0] == zeroing);
     for (k, draw) in all.draws()[1..].iter().enumerate() {
         assert_eq!((draw.bit, draw.reference), (k as u32, [255; 2]), "bit {k}");
@@ -106,6 +109,8 @@ fn a_draw_by_bits_takes_a_draw_for_each_bit_its_state_can_replace() {
     replace.depth_compare_function = CompareFunction::Less;
     let last = draws(&replace).expect("Always");
     assert_eq!(last.draws().len(), 10);
+    // The last: a fragment is tested against the depth an earlier one of the draw wrote.
+    assert_eq!(last.counted(), 9);
     assert!(last.draws()[..9].iter().all(|draw| !draw.tests.depth_write));
     let fin = last.draws()[9];
     assert_eq!((fin.bit, fin.reference), (EVERY_FRAGMENT, reference));
@@ -682,9 +687,10 @@ mod on_device {
     }
 
     /// Without the extension: a function that writes a colour beside its stencil is refused at
-    /// the state's creation, a draw under a stencil compare of `Equal` and one in a `Counting`
-    /// visibility result's segment are refused; a draw in a `Boolean` segment is drawn. With it,
-    /// each is made and drawn.
+    /// the state's creation, and a draw under a stencil compare of `Equal` is refused. With it, each
+    /// is made and drawn. With and without it, a `Counting` visibility result of two draws over the
+    /// whole target is twice its texels, whatever draws the runtime takes for them, and a `Boolean`
+    /// one's is not 0.
     #[test]
     fn without_stencil_export_what_draws_by_bits_cannot_answer_is_refused() {
         let (Some(examples), Some(stencils), Some(colors)) = (
@@ -767,7 +773,8 @@ mod on_device {
             refused(quad(&mut encoder), "under Equal");
             ok(encoder.set_depth_stencil_state(Some(&replace)));
             ok(encoder.set_visibility_result_mode(VisibilityResultMode::Counting, 0));
-            refused(quad(&mut encoder), "in a Counting segment");
+            ok(quad(&mut encoder));
+            ok(quad(&mut encoder));
             ok(encoder.set_visibility_result_mode(VisibilityResultMode::Boolean, 8));
             ok(quad(&mut encoder));
             ok(encoder.set_visibility_result_mode(VisibilityResultMode::Disabled, 0));
@@ -778,14 +785,24 @@ mod on_device {
             let boolean =
                 u64::from_le_bytes((&bytes(&visibility)[8..16]).try_into().expect("8 bytes"));
             assert_ne!(boolean, 0, "{name}: the Boolean segment saw no sample");
+            let counted =
+                u64::from_le_bytes((&bytes(&visibility)[..8]).try_into().expect("8 bytes"));
+            assert_eq!(
+                counted,
+                2 * u64::from(SIDE * SIDE),
+                "{name}: the Counting segment's samples"
+            );
             let refusals = match export {
-                true => "made and drawn: a colour beside the stencil, Equal, a Counting segment",
+                true => "made and drawn: a colour beside the stencil, Equal",
                 false => {
-                    "refused: a colour beside the stencil (StencilExport), Equal and a \
-                          Counting segment (DrawKind::StencilOutput)"
+                    "refused: a colour beside the stencil (StencilExport), Equal \
+                          (DrawKind::StencilOutput)"
                 }
             };
-            println!("{name}: {refusals}; a Boolean segment drawn, its result {boolean}");
+            println!(
+                "{name}: {refusals}; a Counting segment of two draws counted {counted}, a Boolean \
+                 one {boolean}"
+            );
         });
     }
 

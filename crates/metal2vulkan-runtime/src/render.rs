@@ -295,6 +295,10 @@ pub(crate) enum OffsetUse {
 
 const OFFSET_SLOTS: usize = TABLES * BUFFER_SLOTS as usize;
 
+/// The fragment table's slot past the application's, of what a fragment function with threadgroup
+/// arguments finds its tile's memory through (`RenderCompiled::tile_arguments`).
+pub(crate) const TILE_MEMORY_SLOT: u32 = BUFFER_SLOTS;
+
 /// A flat index into the offset uses, grouped by stage and buffer slot.
 pub(crate) struct OffsetLayout {
     starts: [usize; OFFSET_SLOTS + 1],
@@ -522,7 +526,8 @@ pub(crate) struct Draws {
     /// (`crate::pipeline::reads_input_attachments`): the content's pipelines are made with the
     /// device's layout of them, and a draw of it binds its pass's set 3 first.
     pub(crate) inputs: bool,
-    /// Whether a function writes through an address that is not one of its slots.
+    /// Whether a function writes through an address that is not one of its slots, or, of a native
+    /// content (`agx`), stores to memory at all: its slots do not say which buffers.
     pub(crate) writes_unbound: bool,
     /// Whether a function may reach a texture through its storage image through something other
     /// than its slots (`PipelineInterface::unbound_storage_textures`): an argument buffer's
@@ -534,6 +539,12 @@ pub(crate) struct Draws {
     pub(crate) reaches_unbound: bool,
     /// Whether a function writes memory (`PipelineInterface::writes_memory`).
     pub(crate) writes_memory: bool,
+    /// Whether a function of a native content (`agx`) stores to memory: to which, neither the slots
+    /// nor `writes_unbound` say.
+    pub(crate) native_writes: bool,
+    /// Whether a function before the rasterizer (vertex, mesh or object) may write memory: a draw
+    /// that runs again stores again.
+    pub(crate) geometry_writes: bool,
     /// The bytes of the push range the functions read, from 0.
     pub(crate) push_len: u32,
     /// Each field: where it goes, the tables it reads, and its value.
@@ -643,6 +654,9 @@ pub(crate) struct TileLayout {
     /// The parameter words end with the colours' starting values, which the kernel reads past the
     /// pass's edge; without, what the function reads there is not known and it needs whole tiles.
     pub(crate) edges: bool,
+    /// The programs find their layer's part of the frame and of the threadgroup memory, one behind
+    /// the other: a layered pass takes them.
+    pub(crate) layered: bool,
 }
 
 impl TileLayout {
@@ -668,7 +682,7 @@ impl TileLayout {
         };
         let (words, frame) = (slot(words)?, slot(frame)?);
         let own: Vec<u32> = [words, frame].into_iter().chain(memory).collect();
-        if flags & !31 != 0
+        if flags & !63 != 0
             || pixel_bytes == 0
             || arguments.len() != usize::from(count)
             || memory.is_some() == arguments.is_empty()
@@ -688,6 +702,7 @@ impl TileLayout {
             arguments,
             pixel_bytes,
             edges: flags & 16 != 0,
+            layered: flags & 32 != 0,
         })
     }
 }
@@ -736,6 +751,10 @@ pub(crate) struct RenderCompiled {
     native: Option<agx::Native>,
     /// Set for a native tile function that waits for its whole tile.
     pub(crate) tile_kernel: Option<TileKernel>,
+    /// The `[[threadgroup(n)]]` arguments of a native fragment function that has some
+    /// (tests/metal/native/tile_draw.py): its tile's threadgroup memory, which the encoder keeps in a
+    /// buffer (`crate::render_encoder::tile`).
+    pub(crate) tile_arguments: Option<Box<[u32]>>,
     core: Arc<Core>,
     /// On a device without the attachment feedback loop, the render pass object of the own inputs
     /// form of the content's attachment formats and samples that its `VkPipeline`s of
@@ -1276,6 +1295,8 @@ struct Fixed {
     imageblock: u32,
     /// Whether a native content's fragment or tile function stores to memory.
     stores_memory: bool,
+    /// Whether instead it is a tile function that stores to memory where its code alone shows it.
+    unnamed_stores: bool,
     bindings: Vec<vk::VertexInputBindingDescription>,
     /// Whether a binding's stride is set per bind: every binding's stride is dynamic state
     /// (`VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE`, core in Vulkan 1.3), which each draw binds
@@ -2086,6 +2107,8 @@ fn draws(
     planes_fetched.dedup();
     let offsets = (blocks == [None; TABLES])
         .then(|| Box::new(OffsetLayout::new(&fields, &bindings, &buffers)));
+    let task = metal2vulkan::vk::ShaderStage::TASK_EXT;
+    let object = (pipeline.stages.iter()).any(|stage| stage.stage == task);
     let draws = Draws {
         buffers,
         textures,
@@ -2111,6 +2134,10 @@ fn draws(
         unbound_storage: translated.unbound_storage_textures,
         reaches_unbound: translated.reaches_unbound_handles,
         writes_memory: translated.writes_memory,
+        native_writes: false,
+        // The state speaks of the vertex or mesh function. An object function has only the union.
+        geometry_writes: pipeline.graphics.vertex_writes_memory
+            || (object && translated.writes_memory),
         push_len,
         fields,
         offsets,
@@ -2322,6 +2349,7 @@ impl Fixed {
         Fixed {
             imageblock: 0,
             stores_memory: false,
+            unnamed_stores: false,
             bindings,
             strides: per_bind_strides(pipeline),
             divisors,
@@ -2764,6 +2792,7 @@ impl RenderCompiled {
         Ok(RenderCompiled {
             native: None,
             tile_kernel: None,
+            tile_arguments: None,
             core: Arc::clone(core),
             pass,
             stages,
@@ -3954,6 +3983,12 @@ impl RenderPipelineState {
     /// Whether a native content's fragment or tile function stores to memory.
     pub(crate) fn native_stores(&self) -> bool {
         self.inner.compiled.fixed.stores_memory
+    }
+
+    /// Whether instead it is a tile function that stores to memory where its code alone shows it, as
+    /// through a pointer in an argument buffer.
+    pub(crate) fn native_unnamed_stores(&self) -> bool {
+        self.inner.compiled.fixed.unnamed_stores
     }
 
     /// `imageblockSampleLength`: the bytes of one sample of the state's imageblock, its color

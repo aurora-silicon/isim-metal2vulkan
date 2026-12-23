@@ -382,8 +382,8 @@ pub(crate) enum Metric {
     StageFills,
     /// [`Metrics::pipelines_from_stage_fills`].
     PipelinesFromStageFills,
-    /// [`Metrics::visibility_interrupts_refused`].
-    VisibilityInterruptsRefused,
+    /// [`Metrics::visibility_query_splits`].
+    VisibilityQuerySplits,
     /// [`Metrics::overlapping_copies_refused`].
     OverlappingCopiesRefused,
     /// [`Metrics::heap_moves`].
@@ -522,7 +522,7 @@ const METRIC_ORDER: [Metric; METRICS] = [
     Metric::PreprocessRegionsRemade,
     Metric::StageFills,
     Metric::PipelinesFromStageFills,
-    Metric::VisibilityInterruptsRefused,
+    Metric::VisibilityQuerySplits,
     Metric::OverlappingCopiesRefused,
     Metric::HeapMoves,
     Metric::StencilBitDraws,
@@ -1122,7 +1122,7 @@ struct Atomics {
     pipelines_from_stage_fills: AtomicU64,
     render_makes_past_kernel_bound: AtomicU64,
     render_weight_past_kernel_bound_max: AtomicU64,
-    visibility_interrupts_refused: AtomicU64,
+    visibility_query_splits: AtomicU64,
     overlapping_copies_refused: AtomicU64,
     heap_moves: AtomicU64,
     stencil_bit_draws: AtomicU64,
@@ -1398,7 +1398,7 @@ impl Counters {
             Metric::PreprocessRegionsRemade => &a.preprocess_regions_remade,
             Metric::StageFills => &a.stage_fills,
             Metric::PipelinesFromStageFills => &a.pipelines_from_stage_fills,
-            Metric::VisibilityInterruptsRefused => &a.visibility_interrupts_refused,
+            Metric::VisibilityQuerySplits => &a.visibility_query_splits,
             Metric::OverlappingCopiesRefused => &a.overlapping_copies_refused,
             Metric::HeapMoves => &a.heap_moves,
             Metric::StencilBitDraws => &a.stencil_bit_draws,
@@ -2750,7 +2750,7 @@ impl Counters {
             render_weight_past_kernel_bound_max: a
                 .render_weight_past_kernel_bound_max
                 .load(Relaxed),
-            visibility_interrupts_refused: a.visibility_interrupts_refused.load(Relaxed),
+            visibility_query_splits: a.visibility_query_splits.load(Relaxed),
             overlapping_copies_refused: a.overlapping_copies_refused.load(Relaxed),
             heap_moves: a.heap_moves.load(Relaxed),
             stencil_bit_draws: a.stencil_bit_draws.load(Relaxed),
@@ -4306,11 +4306,12 @@ pub struct Metrics {
     /// none; a maximum since the device was made, so the difference of two reads does not apply
     /// to it.
     pub render_weight_past_kernel_bound_max: u64,
-    /// Commands a render encoder refused because they would end its pass's rendering while a
-    /// `Boolean` or `Counting` visibility result's query counts the draws
-    /// ([`DrawKind::VisibilityResultInterrupt`](crate::DrawKind::VisibilityResultInterrupt)):
-    /// memory barriers and draws the guest asked for that did not run.
-    pub visibility_interrupts_refused: u64,
+    /// No Metal counterpart: the occlusion queries that ended before their `Boolean` or `Counting`
+    /// visibility result mode did, each by a command that ends the pass's rendering, a tile
+    /// function's dispatch or a draw by stencil bits: the mode's draws after it count in a query
+    /// more, which the pass adds to the result after its rendering, in a dispatch of the device's
+    /// own ([`RenderCommandEncoder::set_visibility_result_mode`](crate::RenderCommandEncoder::set_visibility_result_mode)).
+    pub visibility_query_splits: u64,
     /// Blit copies refused because their source and destination share memory that no copy
     /// command orders as from the source before the copy
     /// ([`Gap::OverlappingCopy`](crate::Gap::OverlappingCopy)): rows of a texture in place over

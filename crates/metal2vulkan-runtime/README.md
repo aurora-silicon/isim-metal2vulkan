@@ -5983,17 +5983,18 @@ cache is answered compile-required on both.
   creation there, an `Error::Translation` naming `StencilExport`: a function that also writes a
   colour or memory, one whose returns cannot discard, a mesh pipeline, and a state made for indirect
   command buffers. Refused at a draw, `Gap::Draw` of `DrawKind::StencilOutput`: a stencil compare
-  other than `Always` and `Never` on a face, whose answer the output decides, and, where the state
-  replaces a bit, a draw inside a `Counting` visibility result's segment, whose count every one of
-  the draws would add to. A colour beside the output can be built under this form when a guest needs
-  it: every draw through the one pipeline, the colour written the same each time, with blending off
-  on every attachment, the logic operation off and no colour input. Metal's feature set tables give
-  stencil feedback to the Apple5 family and later and to Metal 3 and Metal 4. NVIDIA's 615 and 620
-  drivers on the RTX 2080, RTX 3090 and RTX 5080 Laptop list none (`vulkaninfo`); RADV on the RX
-  7900 XTX, the 780Ms and the RX 550, ANV on the Iris Xe, lavapipe, KosmicKrisp and the UHD 630's
-  Windows driver list it. A WebGL 2 page reaches it: a browser's GL-on-Metal layer copies stencil
-  for `blitFramebuffer` with `STENCIL_BUFFER_BIT` by a draw whose fragment function writes
-  `[[stencil]]`, on a Metal device that it does not take for an Intel or NVIDIA GPU.
+  other than `Always` and `Never` on a face, whose answer the output decides. A `Counting`
+  visibility result counts the one of the draws whose samples are the draw's (the last where it
+  alone writes depth, else the first), in a query that the others do not run in. A colour beside the
+  output can be built under this form when a guest needs it: every draw through the one pipeline,
+  the colour written the same each time, with blending off on every attachment, the logic operation
+  off and no colour input. Metal's feature set tables give stencil feedback to the Apple5 family and
+  later and to Metal 3 and Metal 4. NVIDIA's 615 and 620 drivers on the RTX 2080, RTX 3090 and RTX
+  5080 Laptop list none (`vulkaninfo`); RADV on the RX 7900 XTX, the 780Ms and the RX 550, ANV on
+  the Iris Xe, lavapipe, KosmicKrisp and the UHD 630's Windows driver list it. A WebGL 2 page
+  reaches it: a browser's GL-on-Metal layer copies stencil for `blitFramebuffer` with
+  `STENCIL_BUFFER_BIT` by a draw whose fragment function writes `[[stencil]]`, on a Metal device
+  that it does not take for an Intel or NVIDIA GPU.
 - On a device without `shaderQuadControl` (Quad control, under Floor), a fragment function whose
   group operations read, combine or count other lanes (every SIMD-group and quad group function, and
   the SIMD-group matrix functions) is refused at creation, an `Error::Translation` naming
@@ -6084,7 +6085,8 @@ cache is answered compile-required on both.
   object function is refused at the draw (`Gap::Draw` of `DrawKind::IndirectObjectGrid`), where
   Metal draws it: its object grid is the GPU's, and one past the device's task limits runs in pieces
   whose number only the counts decide, which the runtime never reads on the host and no command
-  inside the pass can write. An indirect draw of a state without an object function is drawn through
+  inside the pass can write. A native AGX state's private driver may take such a draw
+  (`isim_object_grid_ok`). An indirect draw of a state without an object function is drawn through
   the launcher. Each recorded draw is counted by its form (`Metrics::mesh_draws_launched`,
   `Metrics::mesh_object_grids_whole`, `Metrics::mesh_object_grids_in_pieces`). No guest has met
   either refusal: no replay stream or live session has used a mesh
@@ -6829,12 +6831,7 @@ cache is answered compile-required on both.
   `set_triangle_fill_mode`), and no viewport or scissor rectangle, or more than 16 (`Viewports`,
   `set_viewports`, `set_scissor_rects`), each refused where it is set, the encoder's state
   unchanged; the replay streams set Metal's defaults alone, which those setters take as nothing;
-  while a `Boolean` or `Counting` mode's query counts the draws, an execution of an indirect command
-  buffer over a range a buffer holds (`VisibilityResultInterrupt`,
-  `execute_commands_in_buffer_with_range`; counted in `Metrics::visibility_interrupts_refused`),
-  refused where it is called: its count kernel ends the rendering, and its answer needs a count
-  carried across two queries with the parts added into the word, the add `Accumulate`'s sum would
-  take too, which is not built; a draw of lines or a line strip while the encoder's line width
+  a draw of lines or a line strip while the encoder's line width
   (`set_line_width`, which keeps every width) is not 1 (`LineWidth`): Metal draws such a line as a
   parallelogram that width wide, and Vulkan's wider lines are a device feature (`wideLines`) the
   floor does not require; a viewport Vulkan's is not that covers a pixel of Metal's render area
@@ -7034,44 +7031,42 @@ cache is answered compile-required on both.
   other byte of the buffer keeps its value, as Metal's pass keeps it; a pass whose encoder
   enables no mode leaves the buffer as it was under either `visibility_result_type` (an Apple M3
   Max, macOS 27.0.1; the conformance cases `visibility-disabled-reset` and
-  `visibility-disabled-accumulate`). A pass whose `visibility_result_type` is `Accumulate` writes
-  each mode's count as a `Reset` pass does, in place of its word, on every device, as Metal on a
-  Radeon Pro 5300M and a UHD Graphics 630 does, the Intel Macs' answer, which today's x86 guests
-  expect; Metal on an Apple M3 Max adds a `Counting` count into the word's low 32 bits and ORs a
-  `Boolean` one, an Apple GPU's answer, which needs an add of a query's count into a word that is
-  not built (docs/API.md, accepted differences). `Disabled` takes any offset, with
-  or without a buffer. A
-  `Boolean` mode writes the count too, which is nonzero exactly where a sample passed (Metal
-  documents a nonzero word; an Apple M3 Max writes 1), and the count is the device's own
-  (`RenderCommandEncoder::VISIBILITY_NOTE`, `PrecisionNote::DeviceOcclusionCount`). Metal's own
-  refusals, each where the mode is set, the encoder's mode unchanged: a mode with no visibility
-  result buffer (`Refusal::NoVisibilityResultBuffer`), at an offset that is not a multiple of 8
-  or whose 8 bytes run past the buffer (`Refusal::VisibilityResultOffset`), and at an offset a
-  mode of the encoder took before (`Refusal::VisibilityResultOffsetTaken`: Apple documents each
-  offset as set once per pass). A command buffer takes its queries from pools of its own, 256
-  queries each, which the device lends it and takes back as it retires, each query reset on the
-  host (`hostQueryReset`); the device keeps at most 16 free and destroys the rest.
-  `Gauges::occlusion_pools` counts the pools alive, the free ones and those command buffers hold,
-  and reads 0 once the device drops. A command buffer gives its pools back before its
-  `wait_until_completed` returns, so passes that set a mode, each waited for before the next,
-  hold one pool between them however many run.
-- While a `Boolean` or `Counting` mode's query counts the draws (from the mode's first draw to the
-  next mode set or the encoder's end), a command that would end the pass's rendering is refused,
-  `Gap::Draw` of `VisibilityResultInterrupt`, the encoder as it was, and counted in
-  `Metrics::visibility_interrupts_refused`: a memory barrier after a draw that wrote memory; an
-  execution of an indirect command buffer over a range a buffer holds, whose count kernel runs
-  outside the rendering; a
-  draw that moves an attachment to the feedback layout, pays the barrier owed before an
-  attachment read, or copies into an attachment's shadow what it reads; and, whether or not a
-  copy is owed, a draw that looks at textures over a buffer in images of their own (one bound or
-  declared, or, while such a texture lives, a draw through addresses outside its resources, an
-  execution of an indirect command buffer, or a draw while such a texture's image is ahead of its
-  buffer) or that reaches a Managed buffer with textures over its device copy. Vulkan's query
-  begins and ends inside one rendering, and carrying a count across the rendering's end into a
-  second query, with the parts added into the word, is not built: it is the add a sum of
-  `Accumulate`'s results takes, and stays refused until that add is built. A mode's first draw may still end the
-  rendering, before the query begins, and so may every command after a mode set before its first
-  draw.
+  `visibility-disabled-accumulate`). A count is added to its word in place of written, into the
+  word's low 32 bits, which wrap, its high 32 bits kept, and a `Boolean` mode ORs 1 into it where a
+  sample passed, as Metal on an Apple M3 Max does (the conformance cases
+  `visibility-*-accumulate*` and `visibility-*-revisit*`): in a pass whose
+  `visibility_result_type` is `Accumulate`; at an offset a mode of the encoder took before, which
+  Apple's page allows once a pass and Metal's validation stops; and at one that an encoder it goes
+  on from took (`visibility_offsets_taken`, for the encoders of a parallel render command encoder).
+  A mode with no draw leaves such a word. The pass copies those counts into blocks of the command
+  buffer's ring, records one global barrier, and dispatches the device's own kernel (the
+  translator's `OwnKernel::CountSums`, made at its first use and counted in `pipelines_created`),
+  one workgroup a count, at most 64 a dispatch; a pass with none records neither. `Disabled` takes
+  any offset, with or without a buffer. A `Boolean` mode writes the count too, which is nonzero
+  exactly where a sample passed (Metal documents a nonzero word; an Apple M3 Max writes 1), and the
+  count is the device's own (`RenderCommandEncoder::VISIBILITY_NOTE`,
+  `PrecisionNote::DeviceOcclusionCount`). Metal's own refusals, each where the mode is set, the
+  encoder's mode unchanged: a mode with no visibility result buffer
+  (`Refusal::NoVisibilityResultBuffer`), at an offset that is not a multiple of 8 or whose 8 bytes
+  run past the buffer (`Refusal::VisibilityResultOffset`). A command buffer takes its queries from
+  pools of its own, 256 queries each, which the device lends it and takes back as it retires, each
+  query reset on the host (`hostQueryReset`); the device keeps at most 16 free and destroys the
+  rest. `Gauges::occlusion_pools` counts the pools alive, the free ones and those command buffers
+  hold, and reads 0 once the device drops. A command buffer gives its pools back before its
+  `wait_until_completed` returns, so passes that set a mode, each waited for before the next, hold
+  one pool between them however many run.
+- Vulkan's query begins and ends inside one rendering. So a command that ends the pass's rendering
+  while a `Boolean` or `Counting` mode's query counts the draws (from the mode's first draw to the
+  next mode set or the encoder's end) ends the query first, and the mode's later draws count in a
+  query more, whose count the pass adds to the word as above, counted in
+  `Metrics::visibility_query_splits`: a memory barrier after a draw that wrote memory; an execution
+  of an indirect command buffer over a range a buffer holds, whose count kernel runs outside the
+  rendering; a draw that moves an attachment to the feedback layout, pays the barrier owed before an
+  attachment read, or copies into an attachment's shadow what it reads; and a draw that a copy goes
+  ahead of, of a texture over a buffer in an image of its own or over a Managed buffer's device
+  copy. A tile function's dispatch, and the draws of a stencil output drawn by bits that count
+  nothing, end it the same way. A mode's first draw may end the rendering before its query begins,
+  which splits none.
 - `use_resource` is `useResource:usage:stages:`, its plural and their deprecated forms without
   stages: the command buffer keeps the buffer or the texture until it retires, and nothing is
   recorded. The stages are not read: every resource is resident to every function, and the pass's
@@ -7427,10 +7422,8 @@ pass's end orders its writes before every later command.
   no execution, took 1,088.5 and 1,122.3 us against 1,070.1 and 1,070.1, so a command buffer
   boundary ahead of each of the frame's 6 render encoders' renderings added 18.4 to 52.2 us a frame
   (the two builds alternated, each pair at one clock state, medians of 9 turns). No form adds a
-  command buffer boundary per render encoder. While a visibility result's query counts the draws
-  (after a draw under a `Boolean` or `Counting` mode) the rendering cannot end, so such an execution
-  is refused, `Gap::Draw` of `DrawKind::VisibilityResultInterrupt`, counted in
-  `Metrics::visibility_interrupts_refused`; one before the mode's first draw runs.
+  command buffer boundary per render encoder. A visibility result's query that
+  counts the draws ends before the rendering does, and the mode's later draws count in one more.
 - A kernel that encodes a command naming a nil buffer (a vertex or fragment buffer, an indexed
   draw's indices, a patch draw's factors or control-point indices) writes the nil buffer's address
   in its place, so the execution reads its 64 KiB of zeros rather than address 0. A read 64 KiB or

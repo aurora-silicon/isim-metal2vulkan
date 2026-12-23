@@ -82,10 +82,12 @@ fn fields(masks: Masks, pushed: &[(usize, u32)], window: u32) -> Option<Fields> 
 /// pushed buffer (`pushed`: table and Metal slot) is read as they are.
 /// `first` is the table of the stage before the fragment one: `VERTEX`, or a
 /// mesh content's `MESH`, whose resources the driver reads as its first
-/// stage's.
+/// stage's. The fragment function writes its texture slots in `written`
+/// (`Pair::writes_textures`); whether it reads them as well is not known.
 pub(super) fn bind(
     draws: &mut Draws,
     masks: Masks,
+    written: u32,
     pushed: &[(usize, u32)],
     window: u32,
     first: usize,
@@ -103,8 +105,12 @@ pub(super) fn bind(
     for &(_, table, field) in &draws.fields {
         match field {
             FieldValue::TextureId(slot) => {
-                draws.textures.push((table, slot, Access::Read));
-                draws.usages.push((table, slot, TextureUsage::SHADER_READ));
+                let (access, usage) = match table == FRAGMENT && written >> slot & 1 == 1 {
+                    true => (Access::ReadWrite, TextureUsage::SHADER_WRITE),
+                    false => (Access::Read, TextureUsage::SHADER_READ),
+                };
+                draws.textures.push((table, slot, access));
+                draws.usages.push((table, slot, usage));
             }
             FieldValue::BufferAddress { slot, .. } => draws.buffers.push((table, slot, Access::Read)),
             _ => {}
@@ -131,6 +137,27 @@ mod tests {
                 _ => panic!("unexpected Xgc resource"),
             }
         }
+    }
+
+    #[test]
+    fn a_written_texture_is_the_fragment_functions() {
+        let mut draws = crate::tests::indirect::draws(Vec::new());
+        draws.push_len = 0;
+        // Slots 1 and 3 of both stages; the fragment function writes 3, and 5, which it does not name.
+        bind(&mut draws, [(0b1010, 0), (0b1010, 0)], 0b10_1000, &[], 128, VERTEX).unwrap();
+        assert_eq!(
+            draws.textures,
+            [
+                (VERTEX, 1, Access::Read),
+                (VERTEX, 3, Access::Read),
+                (FRAGMENT, 1, Access::Read),
+                (FRAGMENT, 3, Access::ReadWrite),
+            ]
+        );
+        // A texture made to be written alone is one it may write.
+        let asked: Vec<_> = draws.usages.iter().map(|&(_, _, usage)| usage).collect();
+        let (read, write) = (TextureUsage::SHADER_READ, TextureUsage::SHADER_WRITE);
+        assert_eq!(asked, [read, read, read, write]);
     }
 
     #[test]

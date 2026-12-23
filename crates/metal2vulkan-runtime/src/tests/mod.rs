@@ -96,7 +96,7 @@ mod import_time;
 mod imported_aliases;
 mod in_place_reads;
 mod in_place_views;
-mod indirect;
+pub(crate) mod indirect;
 mod instances;
 mod interpolation;
 mod interpolation_exact;

@@ -176,6 +176,11 @@ mod on_device {
                 let value = 0x10 + i as u8;
                 (blit.fill_buffer(&filled, 0..len as u64, value))
                     .unwrap_or_else(|error| panic!("{name}: {what}: the fill: {error}"));
+                assert_eq!(
+                    blit.uses_invalid_resource(),
+                    fails,
+                    "{name}: {what}: the encoder at fault"
+                );
                 blit.end_encoding();
                 ended(name, what, &command_buffer, fails);
                 let contents = filled.contents().expect("a Shared buffer");
@@ -274,6 +279,11 @@ mod on_device {
                 }
                 (blit.fill_buffer(&filled, 0..len as u64, value))
                     .unwrap_or_else(|error| panic!("{name}: {what}: the fill: {error}"));
+                assert_eq!(
+                    blit.uses_invalid_resource(),
+                    fails,
+                    "{name}: {what}: the encoder at fault"
+                );
                 blit.end_encoding();
                 ended(name, what, &command_buffer, fails);
                 let contents = filled.contents().expect("a Shared buffer");
@@ -500,6 +510,11 @@ mod on_device {
                     ),
                 }
                 bind(what, encoder.dispatch_threads([2, 2, 1], [2, 2, 1]));
+                assert_eq!(
+                    encoder.uses_invalid_resource(),
+                    fails,
+                    "{name}: {what}: the encoder at fault"
+                );
                 encoder.end_encoding();
                 ended(name, what, &command_buffer, fails);
                 // A failed command buffer's dispatch that samples the texture records nothing.
@@ -552,6 +567,11 @@ mod on_device {
                 bind(
                     what,
                     encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0),
+                );
+                assert_eq!(
+                    encoder.uses_invalid_resource(),
+                    fails,
+                    "{name}: {what}: the encoder at fault"
                 );
                 encoder.end_encoding();
                 ended(name, what, &command_buffer, fails);
@@ -608,6 +628,11 @@ mod on_device {
                 let command_buffer = queue.command_buffer().expect("a command buffer");
                 let encoder = (command_buffer.render_command_encoder(&descriptor))
                     .unwrap_or_else(|error| panic!("{name}: {what}: {error}"));
+                assert_eq!(
+                    encoder.uses_invalid_resource(),
+                    fails,
+                    "{name}: {what}: the encoder at fault"
+                );
                 encoder.end_encoding();
                 ended(name, what, &command_buffer, fails);
             }

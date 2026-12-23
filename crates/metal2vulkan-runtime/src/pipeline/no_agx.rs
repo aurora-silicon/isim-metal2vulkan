@@ -9,6 +9,9 @@ use super::*;
 /// unix no table is ever set ([`icb_table`]), so no dispatch reads it.
 pub(crate) const ICB_TABLE_SLOT: u32 = 49;
 
+/// The bytes of that table a kernel may read by itself, as `pipeline::agx` has them.
+pub(crate) const ICB_TABLE_BYTES: u64 = 16;
+
 /// Sets the address every kernel that encodes indirect command buffers reads its object table
 /// from. Only native kernels read it, and off unix none is native, so the address is not kept.
 pub fn set_icb_table(_: u64) {}

@@ -209,6 +209,14 @@ pub(crate) fn memory_barrier(reach: Reach) -> vk::MemoryBarrier2<'static> {
         .dst_access_mask(accesses)
 }
 
+/// The global memory barrier that ends a segment ([`end`]): it reaches the host where `host`.
+pub(crate) fn end_barrier(host: bool) -> vk::MemoryBarrier2<'static> {
+    memory_barrier(match host {
+        true => Reach::Host,
+        false => Reach::Commands,
+    })
+}
+
 /// Ends a segment's command buffer after its one barrier: a later command buffer's commands run
 /// after this one's, as Metal orders the command buffers of a queue, and where `host` (the segment
 /// wrote Shared memory, or signals an event) the barrier also reaches the host, so Shared memory
@@ -225,10 +233,7 @@ pub(crate) fn end(
     stamp: Option<Pair>,
     counters: &Counters,
 ) -> Result<(), Error> {
-    let barrier = [memory_barrier(match host {
-        true => Reach::Host,
-        false => Reach::Commands,
-    })];
+    let barrier = [end_barrier(host)];
     let dependency = vk::DependencyInfo::default()
         .memory_barriers(&barrier)
         .image_memory_barriers(images);

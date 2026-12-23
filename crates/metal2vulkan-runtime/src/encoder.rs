@@ -1444,6 +1444,15 @@ impl ComputeCommandEncoder {
         self.dispatch(Grid::Indirect(buffer, offset), threads_per_threadgroup)
     }
 
+    /// Whether a command of its command buffer so far used a texture of `Memoryless` storage where plain
+    /// Metal fails the command buffer for it, which then ends with
+    /// [`CommandBufferError::InvalidResource`](crate::CommandBufferError::InvalidResource). Metal
+    /// names the encoder at fault (`MTLCommandEncoderErrorState`, `Faulted`): it is the first one
+    /// that answers true before it ends.
+    pub fn uses_invalid_resource(&self) -> bool {
+        (self.building.as_ref()).is_some_and(|building| building.uses_invalid_resource())
+    }
+
     /// `endEncoding`: an encoder that wrote anything owes one barrier, which the next command or
     /// the segment's end records.
     pub fn end_encoding(mut self) {
@@ -2452,6 +2461,9 @@ impl Parameters {
                             bounds(buffer.length(), *offset)
                         }
                         Some(Slot::Bytes(_, length, _)) => bounds(u64::from(*length), 0),
+                        None if slot == crate::pipeline::ICB_TABLE_SLOT && crate::pipeline::icb_table() != 0 => {
+                            bounds(crate::pipeline::ICB_TABLE_BYTES, 0)
+                        }
                         Some(Slot::Empty) | None => [0; 8],
                     };
                     bytes[at..at + 8].copy_from_slice(&bounds);

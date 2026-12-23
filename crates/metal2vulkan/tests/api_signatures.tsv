@@ -157,6 +157,12 @@ assoc-const	metal2vulkan::pipeline::CommandWrites::RENDER_STATE	pub const RENDER
 assoc-const	metal2vulkan::pipeline::CommandWrites::RESET	pub const RESET: u32
 assoc-const	metal2vulkan::pipeline::CommandWrites::STAGE_IN_REGION	pub const STAGE_IN_REGION: u32
 assoc-const	metal2vulkan::pipeline::CommandWrites::THREADGROUP_MEMORY	pub const THREADGROUP_MEMORY: u32
+assoc-const	metal2vulkan::pipeline::CountSums::ADDRESS_AT	pub const ADDRESS_AT: u32
+assoc-const	metal2vulkan::pipeline::CountSums::BYTES	pub const BYTES: u32
+assoc-const	metal2vulkan::pipeline::CountSums::COUNTS_AT	pub const COUNTS_AT: u32
+assoc-const	metal2vulkan::pipeline::CountSums::HOW_AT	pub const HOW_AT: u32
+assoc-const	metal2vulkan::pipeline::CountSums::MOST	pub const MOST: u32
+assoc-const	metal2vulkan::pipeline::CountSums::STRIDE	pub const STRIDE: u32
 assoc-const	metal2vulkan::pipeline::ExecutionCounts::CAPACITY_AT	pub const CAPACITY_AT: u32
 assoc-const	metal2vulkan::pipeline::ExecutionCounts::COUNTS_AT	pub const COUNTS_AT: u32
 assoc-const	metal2vulkan::pipeline::ExecutionCounts::PART_AT	pub const PART_AT: u32
@@ -341,6 +347,12 @@ assoc-const-value	metal2vulkan::pipeline::CommandWrites::RENDER_STATE	1 <<9
 assoc-const-value	metal2vulkan::pipeline::CommandWrites::RESET	1 <<13
 assoc-const-value	metal2vulkan::pipeline::CommandWrites::STAGE_IN_REGION	1 <<11
 assoc-const-value	metal2vulkan::pipeline::CommandWrites::THREADGROUP_MEMORY	1 <<10
+assoc-const-value	metal2vulkan::pipeline::CountSums::ADDRESS_AT	0
+assoc-const-value	metal2vulkan::pipeline::CountSums::BYTES	Self::COUNTS_AT + 8 * Self::MOST
+assoc-const-value	metal2vulkan::pipeline::CountSums::COUNTS_AT	Self::MOST * Self::STRIDE
+assoc-const-value	metal2vulkan::pipeline::CountSums::HOW_AT	8
+assoc-const-value	metal2vulkan::pipeline::CountSums::MOST	64
+assoc-const-value	metal2vulkan::pipeline::CountSums::STRIDE	16
 assoc-const-value	metal2vulkan::pipeline::ExecutionCounts::CAPACITY_AT	8
 assoc-const-value	metal2vulkan::pipeline::ExecutionCounts::COUNTS_AT	16
 assoc-const-value	metal2vulkan::pipeline::ExecutionCounts::PART_AT	12
@@ -1899,7 +1911,7 @@ field	metal2vulkan-runtime::Metrics.unslotted_attachment_reads	pub unslotted_att
 field	metal2vulkan-runtime::Metrics.untimed_command_buffers	pub untimed_command_buffers: u64
 field	metal2vulkan-runtime::Metrics.upload_barriers	pub upload_barriers: u64
 field	metal2vulkan-runtime::Metrics.upload_waits	pub upload_waits: u64
-field	metal2vulkan-runtime::Metrics.visibility_interrupts_refused	pub visibility_interrupts_refused: u64
+field	metal2vulkan-runtime::Metrics.visibility_query_splits	pub visibility_query_splits: u64
 field	metal2vulkan-runtime::Metrics.waits_behind_counter	pub waits_behind_counter: u64
 field	metal2vulkan-runtime::Metrics.word_contents	pub word_contents: u64
 field	metal2vulkan-runtime::Metrics.word_pipeline_nanos	pub word_pipeline_nanos: u64
@@ -1971,6 +1983,7 @@ field	metal2vulkan-runtime::RenderPassDescriptor.render_target_height	pub render
 field	metal2vulkan-runtime::RenderPassDescriptor.render_target_width	pub render_target_width: u32
 field	metal2vulkan-runtime::RenderPassDescriptor.sample_positions	pub sample_positions: Vec<crate::SamplePosition>
 field	metal2vulkan-runtime::RenderPassDescriptor.stencil_attachment	pub stencil_attachment: RenderPassStencilAttachmentDescriptor
+field	metal2vulkan-runtime::RenderPassDescriptor.visibility_offsets_taken	pub visibility_offsets_taken: Vec<u64>
 field	metal2vulkan-runtime::RenderPassDescriptor.visibility_result_buffer	pub visibility_result_buffer: Option<Buffer>
 field	metal2vulkan-runtime::RenderPassDescriptor.visibility_result_type	pub visibility_result_type: VisibilityResultType
 field	metal2vulkan-runtime::RenderPassStencilAttachmentDescriptor.clear_stencil	pub clear_stencil: u32
@@ -6266,6 +6279,7 @@ method	metal2vulkan-runtime::BlitCommandEncoder::optimize_indirect_command_buffe
 method	metal2vulkan-runtime::BlitCommandEncoder::reset_commands_in_buffer	pub fn reset_commands_in_buffer(&mut self, buffer: &IndirectCommandBuffer, range: Range<u32>) -> Result<(), Error>
 method	metal2vulkan-runtime::BlitCommandEncoder::synchronize_resource	pub fn synchronize_resource(&mut self, resource: Resource<'_>) -> Result<(), Error>
 method	metal2vulkan-runtime::BlitCommandEncoder::update_fence	pub fn update_fence(&mut self, fence: &Fence) -> Result<(), Error>
+method	metal2vulkan-runtime::BlitCommandEncoder::uses_invalid_resource	pub fn uses_invalid_resource(&self) -> bool
 method	metal2vulkan-runtime::BlitCommandEncoder::wait_for_fence	pub fn wait_for_fence(&mut self, fence: &Fence) -> Result<(), Error>
 method	metal2vulkan-runtime::BlitCommandEncoder::write_timestamp	pub fn write_timestamp(&mut self, buffer: &Buffer, offset: u64) -> Result<(), Error>
 method	metal2vulkan-runtime::Block::external_writes_done	pub fn external_writes_done(&self) -> Result<(), Error>
@@ -6305,7 +6319,7 @@ method	metal2vulkan-runtime::CommandBuffer::gpu_start_time	pub fn gpu_start_time
 method	metal2vulkan-runtime::CommandBuffer::kernel_end_time	pub fn kernel_end_time(&self) -> u64
 method	metal2vulkan-runtime::CommandBuffer::kernel_start_time	pub fn kernel_start_time(&self) -> u64
 method	metal2vulkan-runtime::CommandBuffer::native_imageblock_encoder	pub fn native_imageblock_encoder(&self, device: &crate::Device, descriptor: &RenderPassDescriptor, side: u32, size: u32, indices: &[u32]) -> Result<RenderCommandEncoder, Error>
-method	metal2vulkan-runtime::CommandBuffer::native_tile_pass_encoder	pub fn native_tile_pass_encoder(&self, device: &crate::Device, descriptor: &RenderPassDescriptor, side: u32, block: (u32, &[u32]), threadgroup: u32) -> Result<RenderCommandEncoder, Error>
+method	metal2vulkan-runtime::CommandBuffer::native_tile_pass_encoder	pub fn native_tile_pass_encoder(&self, device: &crate::Device, descriptor: &RenderPassDescriptor, tile: [u32; 2], block: (u32, &[u32]), threadgroup: u32) -> Result<RenderCommandEncoder, Error>
 method	metal2vulkan-runtime::CommandBuffer::present_drawable	pub unsafe fn present_drawable(&self, drawable: &Texture, ready: vk::Semaphore) -> Result<(), Error>
 method	metal2vulkan-runtime::CommandBuffer::reads_unbound	pub fn reads_unbound(&self) -> bool
 method	metal2vulkan-runtime::CommandBuffer::render_command_encoder	pub fn render_command_encoder(&self, descriptor: &RenderPassDescriptor) -> Result<RenderCommandEncoder, Error>
@@ -6346,6 +6360,7 @@ method	metal2vulkan-runtime::ComputeCommandEncoder::set_visible_function_table	p
 method	metal2vulkan-runtime::ComputeCommandEncoder::update_fence	pub fn update_fence(&mut self, fence: &Fence) -> Result<(), Error>
 method	metal2vulkan-runtime::ComputeCommandEncoder::use_heap	pub fn use_heap(&mut self, heap: BlockId) -> Result<(), Error>
 method	metal2vulkan-runtime::ComputeCommandEncoder::use_resource	pub fn use_resource(&mut self, resource: Resource<'_>, usage: ResourceUsage) -> Result<(), Error>
+method	metal2vulkan-runtime::ComputeCommandEncoder::uses_invalid_resource	pub fn uses_invalid_resource(&self) -> bool
 method	metal2vulkan-runtime::ComputeCommandEncoder::wait_for_fence	pub fn wait_for_fence(&mut self, fence: &Fence) -> Result<(), Error>
 method	metal2vulkan-runtime::ComputePipelineDescriptor::lowering_inputs	pub fn lowering_inputs(&self) -> LoweringInputs
 method	metal2vulkan-runtime::ComputePipelineDescriptor::new	pub fn new(kernel: StageSource) -> ComputePipelineDescriptor
@@ -6586,9 +6601,11 @@ method	metal2vulkan-runtime::RenderCommandEncoder::set_vertex_texture	pub fn set
 method	metal2vulkan-runtime::RenderCommandEncoder::set_viewport	pub fn set_viewport(&mut self, viewport: Viewport) -> Result<(), Error>
 method	metal2vulkan-runtime::RenderCommandEncoder::set_viewports	pub fn set_viewports(&mut self, viewports: &[Viewport]) -> Result<(), Error>
 method	metal2vulkan-runtime::RenderCommandEncoder::set_visibility_result_mode	pub fn set_visibility_result_mode(&mut self, mode: VisibilityResultMode, offset: u64) -> Result<(), Error>
+method	metal2vulkan-runtime::RenderCommandEncoder::stores_before_rasterizer	pub fn stores_before_rasterizer(&self) -> bool
 method	metal2vulkan-runtime::RenderCommandEncoder::update_fence	pub fn update_fence(&mut self, fence: &Fence) -> Result<(), Error>
 method	metal2vulkan-runtime::RenderCommandEncoder::use_heap	pub fn use_heap(&mut self, heap: BlockId) -> Result<(), Error>
 method	metal2vulkan-runtime::RenderCommandEncoder::use_resource	pub fn use_resource(&mut self, resource: Resource<'_>, usage: ResourceUsage) -> Result<(), Error>
+method	metal2vulkan-runtime::RenderCommandEncoder::uses_invalid_resource	pub fn uses_invalid_resource(&self) -> bool
 method	metal2vulkan-runtime::RenderCommandEncoder::wait_for_fence	pub fn wait_for_fence(&mut self, fence: &Fence) -> Result<(), Error>
 method	metal2vulkan-runtime::RenderPassDescriptor::precision_notes	pub fn precision_notes(&self) -> PassNotes
 method	metal2vulkan-runtime::RenderPipelineDescriptor::fragment_writes_depth_unattached	pub fn fragment_writes_depth_unattached(&self, budget: &crate::Budget, entries: &StageEntries) -> Result<bool, Error>
@@ -7508,6 +7525,7 @@ struct	metal2vulkan::pipeline::CompileReport	#[derive(Clone, Copy, Debug, Defaul
 struct	metal2vulkan::pipeline::ComputePipeline	#[derive(Clone, Debug, PartialEq, Eq)] #[non_exhaustive] pub struct ComputePipeline
 struct	metal2vulkan::pipeline::ComputePipelineDescriptor	#[derive(Clone, Debug, PartialEq, Eq)] #[non_exhaustive] pub struct ComputePipelineDescriptor
 struct	metal2vulkan::pipeline::ComputePipelineMetalInfo	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] #[non_exhaustive] pub struct ComputePipelineMetalInfo
+struct	metal2vulkan::pipeline::CountSums	#[derive(Clone, Copy, Debug)] pub struct CountSums
 struct	metal2vulkan::pipeline::DescriptorBinding	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Debug, PartialEq, Eq, Hash)] #[non_exhaustive] pub struct DescriptorBinding
 struct	metal2vulkan::pipeline::DescriptorSetLayout	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)] #[non_exhaustive] pub struct DescriptorSetLayout
 struct	metal2vulkan::pipeline::DynamicLibraries	#[derive(Clone, Debug, Default, PartialEq, Eq)] #[non_exhaustive] pub struct DynamicLibraries
@@ -8914,7 +8932,6 @@ variant	metal2vulkan-runtime::DrawKind::StencilOutput	StencilOutput
 variant	metal2vulkan-runtime::DrawKind::VertexStride	VertexStride
 variant	metal2vulkan-runtime::DrawKind::Viewport	Viewport
 variant	metal2vulkan-runtime::DrawKind::Viewports	Viewports
-variant	metal2vulkan-runtime::DrawKind::VisibilityResultInterrupt	VisibilityResultInterrupt
 variant	metal2vulkan-runtime::Error::BelowFloor	BelowFloor(BelowFloor)
 variant	metal2vulkan-runtime::Error::CompilerRefused	CompilerRefused { call: &'static str, reason: Box<str> }
 variant	metal2vulkan-runtime::Error::Fd	Fd(io::Error)
@@ -9248,7 +9265,6 @@ variant	metal2vulkan-runtime::Refusal::ThreadgroupSize	ThreadgroupSize { size: [
 variant	metal2vulkan-runtime::Refusal::VertexBufferOffset	VertexBufferOffset { index: u32, offset: u64, length: u64 }
 variant	metal2vulkan-runtime::Refusal::ViewportNotFinite	ViewportNotFinite
 variant	metal2vulkan-runtime::Refusal::VisibilityResultOffset	VisibilityResultOffset { offset: u64, length: u64 }
-variant	metal2vulkan-runtime::Refusal::VisibilityResultOffsetTaken	VisibilityResultOffsetTaken { offset: u64 }
 variant	metal2vulkan-runtime::Refusal::WaitOnOwnThread	WaitOnOwnThread
 variant	metal2vulkan-runtime::Refusal::ZeroRangePastBlock	ZeroRangePastBlock { offset: u64, length: u64, block_len: u64 }
 variant	metal2vulkan-runtime::Refusal::ZeroRangeShared	ZeroRangeShared { block: BlockId }
@@ -10542,6 +10558,7 @@ variant	metal2vulkan::pipeline::Mechanism::Variant	Variant
 variant	metal2vulkan::pipeline::NumberedSampler::Constexpr	Constexpr([u64; 2])
 variant	metal2vulkan::pipeline::NumberedSampler::Read	Read
 variant	metal2vulkan::pipeline::NumberedSampler::Write	Write
+variant	metal2vulkan::pipeline::OwnKernel::CountSums	CountSums
 variant	metal2vulkan::pipeline::OwnKernel::ExecutionCounts	ExecutionCounts
 variant	metal2vulkan::pipeline::OwnKernel::SamplesToBytes	SamplesToBytes { aspect: SampleAspect, arrayed: bool }
 variant	metal2vulkan::pipeline::PatchDomain::Quad	Quad

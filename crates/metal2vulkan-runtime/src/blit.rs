@@ -1552,6 +1552,15 @@ impl BlitCommandEncoder {
         Ok(())
     }
 
+    /// Whether a command of its command buffer so far used a texture of `Memoryless` storage where plain
+    /// Metal fails the command buffer for it, which then ends with
+    /// [`CommandBufferError::InvalidResource`](crate::CommandBufferError::InvalidResource). Metal
+    /// names the encoder at fault (`MTLCommandEncoderErrorState`, `Faulted`): it is the first one
+    /// that answers true before it ends.
+    pub fn uses_invalid_resource(&self) -> bool {
+        (self.building.as_ref()).is_some_and(|building| building.uses_invalid_resource())
+    }
+
     /// `endEncoding`. Each copy ordered itself, so the encoder owes no barrier but a release's.
     pub fn end_encoding(mut self) {
         self.end();

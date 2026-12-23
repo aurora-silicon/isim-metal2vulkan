@@ -16,7 +16,7 @@ use crate::fence::Fences;
 use crate::handed::Handed;
 use crate::hazard::{Access, Hazards};
 use crate::kept::{Handle, Lent, Objects};
-use crate::memory::{Block, BlockId};
+use crate::memory::{Block, BlockId, Mapping};
 use crate::over::{self, Overs, Reached};
 use crate::pipeline::{Compiled, ComputePipelineState, Listed, PUSH_STAGES};
 use crate::queue::QueueInner;
@@ -2078,6 +2078,11 @@ impl Building {
         self.gpu.invalid_resource = true;
     }
 
+    /// Whether a command so far used such a texture ([`Building::invalid_resource`]).
+    pub(crate) fn uses_invalid_resource(&self) -> bool {
+        self.gpu.invalid_resource
+    }
+
     /// A command recorded may reach a resource past what the command buffer keeps, by `cause`
     /// ([`Unbound`]): every release from its commit waits for it to retire. The first cause is
     /// kept.
@@ -2094,6 +2099,13 @@ impl Building {
     pub(crate) fn write_ring_placed(&mut self, bytes: &[u8]) -> Result<Placed, Error> {
         self.tally.count(Metric::RingWrites);
         self.gpu.ring.write(self.device.core(), bytes)
+    }
+
+    /// Room for `len` bytes in the parameter ring, for the caller to write
+    /// ([`crate::ring::Writes::reserve`]).
+    pub(crate) fn reserve_ring(&mut self, len: u32) -> Result<(Placed, Mapping), Error> {
+        self.tally.count(Metric::RingWrites);
+        self.gpu.ring.reserve(self.device.core(), u64::from(len))
     }
 
     /// Copies `bytes`, a compute encoder's `set_bytes` copy, into the parameter ring

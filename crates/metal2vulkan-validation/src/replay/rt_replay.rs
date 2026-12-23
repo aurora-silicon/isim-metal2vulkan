@@ -1678,9 +1678,9 @@ const UNWRITTEN: u64 = 0xaaaa_aaaa_aaaa_aaaa;
 /// three words, made as `0xaa` bytes) is of `visibilityResultType` `kind` (0 `Reset`, 1
 /// `Accumulate`): `Counting` at offset 0 (call 18) and a draw of the whole target (call 19), then
 /// `Boolean` at offset 8 (call 20) and the draw again (call 21), and, with `revisit`, `Counting` at
-/// offset 0 again (call 22), which Metal's validation stops; no mode takes offset 16. Once the
-/// command buffer completes, the stream checks the buffer as `words`, then presents, which ends
-/// the frame.
+/// offset 0 again (call 22), which Metal's validation stops, and the draw once more (call 23); no
+/// mode takes offset 16. Once the command buffer completes, the stream checks the buffer as
+/// `words`, then presents, which ends the frame.
 fn visibility_results(dir: &ScratchDir, kind: u64, revisit: bool, words: [u64; 3]) -> PathBuf {
     written(dir, |w| {
         let library = w.blob(&render_library(dir))?;
@@ -1759,6 +1759,7 @@ fn visibility_results(dir: &ScratchDir, kind: u64, revisit: bool, words: [u64; 3
         }
         if revisit {
             w.call(mode, 13, 0, &[Value::Uint(2), Value::Uint(0)], &[])?;
+            w.call("drawPrimitives:vertexStart:vertexCount:", 13, 0, &draw, &[])?;
         }
         w.call("endEncoding", 13, 0, &[], &[])?;
         w.call("commit", 12, 0, &[], &[])?;
@@ -1813,29 +1814,28 @@ fn a_pass_s_visibility_results_play_on_the_new_runtime() {
     assert_eq!(report.first_skip, None);
 }
 
-/// A mode at an offset the encoder took before (call 22) is the runtime's refusal, Metal's own:
-/// skipped and counted by its kind, with its frame and call, and the play goes on, the words those
-/// of the modes before it.
+/// A mode at an offset the encoder took before (call 22), and a draw after it (call 23), play as
+/// Metal's encoder takes them without its validation: the draw's 16 samples are added to the word,
+/// nothing skipped.
 #[test]
-fn a_visibility_result_mode_the_runtime_refuses_is_counted_by_its_kind() {
+fn a_visibility_result_mode_at_an_offset_taken_before_plays() {
     let dir = ScratchDir::new("rt-replay-visibility-revisit").unwrap();
-    let path = visibility_results(&dir, 0, true, [16, 16, UNWRITTEN]);
-    let (report, lines) = play("visibility-revisit", &path);
+    let path = visibility_results(&dir, 0, true, [32, 16, UNWRITTEN]);
+    let (report, _) = play("visibility-revisit", &path);
     assert_eq!(Some(report.checks[0].sha256), report.checks[0].recorded);
-    assert_eq!(report.total.executed["skipped_render_commands"], 1);
-    assert_eq!(report.first_skip, Some((0, 22)));
-    let line =
-        "skipped render commands Refused(VisibilityResultOffsetTaken) 1, the first at frame 0, \
-                call 22";
-    assert!(lines.iter().any(|l| l == line), "{lines:?}");
+    let executed = &report.total.executed;
+    assert_eq!(executed["skipped_render_commands"], 0, "{executed:?}");
+    assert_eq!(executed["skipped_draws"], 0, "{executed:?}");
+    assert_eq!(report.first_skip, None);
 }
 
-/// In an `Accumulate` pass, `Counting` (call 18) and `Boolean` (call 20) play as in a `Reset`
-/// pass: each writes its draw's 16 samples into its word, nothing skipped.
+/// In an `Accumulate` pass, `Counting` (call 18) adds its draw's 16 samples to its word and
+/// `Boolean` (call 20) ORs 1 into its own, nothing skipped.
 #[test]
-fn an_accumulate_pass_s_visibility_results_play_as_a_reset_pass_s() {
+fn an_accumulate_pass_s_visibility_results_add_to_their_words() {
     let dir = ScratchDir::new("rt-replay-visibility-accumulate").unwrap();
-    let path = visibility_results(&dir, 1, false, [16, 16, UNWRITTEN]);
+    let words = [UNWRITTEN + 16, UNWRITTEN | 1, UNWRITTEN];
+    let path = visibility_results(&dir, 1, false, words);
     let (report, _) = play("visibility-accumulate", &path);
     assert_eq!(Some(report.checks[0].sha256), report.checks[0].recorded);
     let executed = &report.total.executed;

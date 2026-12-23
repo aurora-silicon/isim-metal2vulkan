@@ -8,6 +8,12 @@
 
 #![warn(missing_docs)]
 
+// A line of the log leaves in one write: std's `eprintln!` makes a write of each piece of it, and
+// a line another thread or stream prints into the same file lands in between.
+macro_rules! eprintln {
+    ($($line:tt)*) => { std::eprint!("{}", format!($($line)*) + "\n") };
+}
+
 mod accel;
 // The native AGX path (this live compiler, `render::agx`, `pipeline::agx`) talks to its private
 // ICD through `dlopen` and to its compiler over a unix socket, so it is unix-only. Off unix each

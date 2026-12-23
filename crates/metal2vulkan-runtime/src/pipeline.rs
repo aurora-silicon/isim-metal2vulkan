@@ -66,8 +66,8 @@ pub(crate) use agx::address_range as native_address_range;
 pub(crate) use agx::dispatch_threads as native_dispatch_threads;
 pub(crate) use agx::metal_heaps as native_metal_heaps;
 #[cfg(unix)]
-pub(crate) use agx::{tile_kernel, KernelReply};
-pub(crate) use agx::{icb_table, ICB_TABLE_SLOT, NATIVE_IMAGEBLOCK_SIDE};
+pub(crate) use agx::{ria3 as native_ria3, tile_kernel, KernelReply};
+pub(crate) use agx::{icb_table, ICB_TABLE_BYTES, ICB_TABLE_SLOT, NATIVE_IMAGEBLOCK_SIDE};
 pub use agx::set_icb_table;
 pub use agx::accept_text as native_accept;
 pub use agx::compute_ahead as native_compute_ahead;

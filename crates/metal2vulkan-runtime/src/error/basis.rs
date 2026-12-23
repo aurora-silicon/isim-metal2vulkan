@@ -108,7 +108,6 @@ impl Refusal {
             Refusal::StencilAttachment => RefusalBasis::MetalMeasured,
             Refusal::NoVisibilityResultBuffer => RefusalBasis::MetalDocumented,
             Refusal::VisibilityResultOffset { .. } => RefusalBasis::MetalDocumented,
-            Refusal::VisibilityResultOffsetTaken { .. } => RefusalBasis::MetalDocumented,
         }
     }
 }

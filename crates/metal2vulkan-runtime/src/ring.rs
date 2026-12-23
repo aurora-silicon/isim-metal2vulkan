@@ -634,6 +634,13 @@ impl Writes {
         self.write_at(core, bytes, core.ring.align, 0)
     }
 
+    /// Room for `len` bytes in the ring, as [`write`](Self::write) places them, for the caller to
+    /// write through the host address returned with where it lies, before the command buffer is
+    /// submitted; the bytes are undefined until then.
+    pub(crate) fn reserve(&mut self, core: &Core, len: u64) -> Result<(Placed, Mapping), Error> {
+        self.place(core, len, core.ring.align)
+    }
+
     /// Copies `bytes`, a `set_bytes` copy of a compute encoder, into the ring as [`write`]
     /// does, and on a device whose kernels read constant-space arguments through uniform buffers
     /// ([`Core::constant_views`]) at a multiple of
@@ -666,36 +673,42 @@ impl Writes {
         tail: u64,
     ) -> Result<Placed, Error> {
         let len = bytes.len() as u64;
-        debug_assert!(len + tail <= CHUNK);
+        let (placed, host) = self.place(core, len + tail, align)?;
+        // SAFETY: the `len + tail` bytes from `host` lie in a chunk that this command buffer
+        // alone writes until it retires, and that no pending work reads: its last command buffer
+        // retired.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), host.at(0).as_ptr(), bytes.len());
+            std::ptr::write_bytes(host.at(len).as_ptr(), 0, tail as usize);
+        };
+        Ok(placed)
+    }
+
+    /// The next `len` bytes, at most a chunk, at a device address that is a multiple of `align` (a
+    /// power of two, at most the ring's chunk alignment), of the last chunk where it has room, else
+    /// of one taken now: where they lie, and their host address.
+    fn place(&mut self, core: &Core, len: u64, align: u64) -> Result<(Placed, Mapping), Error> {
+        debug_assert!(len <= CHUNK);
         let start = self.used.next_multiple_of(align);
         let (chunk, offset) = match self.chunks.last() {
-            Some(chunk) if start + len + tail <= CHUNK => {
-                self.used = start + len + tail;
+            Some(chunk) if start + len <= CHUNK => {
+                self.used = start + len;
                 (*chunk, start)
             }
             _ => {
                 let chunk = core.ring.take(core)?;
                 self.chunks.push(chunk);
-                self.used = len + tail;
+                self.used = len;
                 (chunk, 0)
             }
         };
-        // SAFETY: `offset..offset + len + tail` lies in the chunk, which this command buffer
-        // alone writes until it retires, and which no pending work reads: its last command
-        // buffer retired.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                bytes.as_ptr(),
-                chunk.host.at(offset).as_ptr(),
-                bytes.len(),
-            );
-            std::ptr::write_bytes(chunk.host.at(offset + len).as_ptr(), 0, tail as usize);
-        };
-        Ok(Placed {
+        let placed = Placed {
             address: chunk.address + offset,
             buffer: chunk.buffer,
             offset: chunk.offset + offset,
-        })
+        };
+        // SAFETY: `offset..offset + len` lies in the chunk's mapping.
+        Ok((placed, Mapping::new(unsafe { chunk.host.at(offset) })))
     }
 
     /// Gives the chunks back once the command buffer retired or never ran.

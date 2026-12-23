@@ -370,7 +370,9 @@ impl Overs {
     /// After a command that reached `reached`: a texture it wrote is to go back to its buffer,
     /// and every other such texture whose bytes meet its is to take them in again; a buffer it
     /// wrote (a texture in place over one writes it) is to go into every texture whose bytes meet
-    /// the buffer's, all where it wrote through an address outside its resources (`unbound`).
+    /// the buffer's, all where it wrote through an address outside its resources (`unbound`), but
+    /// not into one whose image the command itself wrote, which holds what its buffer does not yet:
+    /// [`before`](Self::before) took every image that was ahead by then back.
     pub(crate) fn after<'a>(
         &mut self,
         reached: impl IntoIterator<Item = (Reached<'a>, Access)>,
@@ -386,6 +388,7 @@ impl Overs {
                     if texture.copied_shared() {
                         if let Some(at) = self.used.iter().rposition(|used| used.texture == id) {
                             let memory = self.used[at].copy.memory;
+                            self.used[at].image_stale = false;
                             if !self.used[at].buffer_stale {
                                 self.used[at].buffer_stale = true;
                                 self.ahead += 1;
@@ -418,9 +421,15 @@ impl Overs {
         }
         if unbound {
             self.unbound = true;
-            for used in &mut self.used {
-                used.image_stale = true;
-            }
+            self.addressed();
+        }
+    }
+
+    /// A write through an address outside the command's resources, which may be to the bytes of any
+    /// texture used: each image that is not ahead of its buffer is stale.
+    fn addressed(&mut self) {
+        for used in self.used.iter_mut().filter(|used| !used.buffer_stale) {
+            used.image_stale = true;
         }
     }
 
@@ -1080,5 +1089,78 @@ impl ManagedOvers {
         };
         self.backs(Some(range), backs);
         Some(copy)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::texture::CopyUnit;
+    use crate::{OverCause, OverCopyKind, PixelFormat, TextureUsage};
+
+    fn used(texture: u32, start: u64) -> Used {
+        let aspects = vk::ImageAspectFlags::COLOR;
+        let copy = OverCopy {
+            image: vk::Image::null(),
+            home: vk::ImageLayout::GENERAL,
+            aspects,
+            buffer: vk::Buffer::null(),
+            region: vk::BufferImageCopy::default(),
+            unit: CopyUnit {
+                aspect: aspects,
+                bytes: 4,
+                block: [1, 1],
+            },
+            range: (start, start + 64),
+            memory: Span {
+                block: BlockId(1),
+                start,
+                end: start + 64,
+            },
+            bytes: 64,
+            shared: true,
+            class: None,
+            imported: false,
+            on_events: false,
+            kind: OverCopyKind {
+                cause: OverCause::HostMemoryRestore,
+                pixel_format: PixelFormat::RGBA8Unorm,
+                width: 4,
+                height: 4,
+                usage: TextureUsage::SHADER_READ,
+            },
+        };
+        Used {
+            texture,
+            copy,
+            leans: true,
+            image_stale: false,
+            buffer_stale: false,
+        }
+    }
+
+    /// A command that stores through an address, as each native function's stores are taken: every
+    /// image a texture used takes its buffer's bytes in again, but the one the command wrote
+    /// itself, whose texels its buffer does not have yet.
+    #[test]
+    fn a_store_through_an_address_leaves_the_commands_own_image() {
+        let mut overs = Overs::default();
+        overs.used = vec![used(1, 0), used(2, 256)];
+        let nothing = || std::iter::empty::<(Reached<'_>, Access)>();
+        overs.after(nothing(), false);
+        assert!(!overs.unbound && overs.used.iter().all(|used| !used.image_stale));
+        // The command wrote texture 2's image.
+        (overs.used[1].buffer_stale, overs.ahead) = (true, 1);
+        overs.after(nothing(), true);
+        let stale: Vec<bool> = overs.used.iter().map(|used| used.image_stale).collect();
+        assert_eq!((overs.unbound, stale), (true, vec![true, false]));
+        // The next one's copies take it back first, and its stores may be to those bytes.
+        let copies = overs.before(nothing(), true);
+        assert_eq!(
+            (copies.back.len(), copies.into.len(), overs.ahead),
+            (1, 0, 0)
+        );
+        overs.after(nothing(), true);
+        assert!(overs.used.iter().all(|used| used.image_stale));
     }
 }

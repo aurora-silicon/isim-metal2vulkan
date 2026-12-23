@@ -1,6 +1,7 @@
 // Private direct-AGX mesh render pipelines: an Apple-compiled mesh function and its fragment
-// function, imported by the private ICD (`isim_import_mesh`, hk_isim_mesh.h), and on M5 an object
-// function with them (`isim_import_object_mesh`), as the driver's native task stage. The mesh and
+// function, imported by the private ICD (`isim_import_mesh`, hk_isim_mesh.h), and an object
+// function with them (`isim_import_object_mesh`): the driver's native task stage on M5, and on gen1
+// a compute kernel the driver runs ahead of the render (hk_isim_object_kernel.h). The mesh and
 // object threadgroup sizes are baked into the driver's stages, so each content is made for one
 // `threadsPerMeshThreadgroup` and `threadsPerObjectThreadgroup` (`MeshThreads::required`); the
 // caller keeps one per pair. The object function's buffers are the object table's (slot table 2).
@@ -219,13 +220,16 @@ pub(in crate::render) fn load(
     let StageSource::Function(m) = &d.mesh else {
         return no("mesh stage without a Metal function");
     };
-    let Some(StageSource::Function(f)) = &d.fragment else {
-        return no("mesh pipeline without a fragment function");
+    // None: a depth-only pass, which draws with the driver's empty fragment.
+    let f = match &d.fragment {
+        Some(StageSource::Function(f)) => Some(f),
+        Some(_) => return no("fragment stage without a Metal function"),
+        None => None,
     };
     let total = threadgroup("mesh", threads, 1)?;
     let mut data = dynamic::compile(request).ok_or(Unmade::NoReply)?;
     let object_memory = object_memory(&mut data.driver, memory)?;
-    if data.fs.is_empty() || data.vs.is_empty() || data.tile.is_some() {
+    if data.fs.is_empty() != f.is_none() || data.vs.is_empty() || data.tile.is_some() {
         return no("the compiler's reply holds other stages than the pipeline");
     }
     if data.imageblock != 0 {
@@ -306,10 +310,13 @@ pub(in crate::render) fn load(
         handle_float_images: false,
         planes: false,
         inputs: false,
-        writes_unbound: false,
+        writes_unbound: data.writes_memory,
         unbound_storage: false,
         reaches_unbound: false,
         writes_memory: false,
+        // The driver takes each object function for one that stores.
+        native_writes: data.writes_memory || object_total.is_some(),
+        geometry_writes: data.geometry_writes,
         push_len: 0,
         fields: vec![],
         offsets: None,
@@ -317,12 +324,13 @@ pub(in crate::render) fn load(
         first_instance_zero: false,
         patches: false,
         control_point_index_type: TessellationControlPointIndexType::None,
-        selects_viewport: false,
+        selects_viewport: dynamic::selects_viewport(&data.driver),
         stencil_bit: None,
         split_reads: SplitReads::default(),
     };
     let window = core.translator.profile().push_window();
-    if resources::bind(&mut draws, data.masks, pushed, window, MESH).is_none() {
+    let written = data.writes_textures;
+    if resources::bind(&mut draws, data.masks, written, pushed, window, MESH).is_none() {
         return no(format!("more resources than its {window} push bytes name"));
     }
     let mut stages = [vk::ShaderEXT::null(); 3];
@@ -339,11 +347,25 @@ pub(in crate::render) fn load(
         };
         let create = libc::dlsym(handle, c"isim_create_graphics_pipeline".as_ptr());
         let release = libc::dlsym(handle, c"isim_destroy_render".as_ptr());
-        let grid = libc::dlsym(handle, c"isim_mesh_grid_ok".as_ptr());
+        // The checks a driver may have, the best first. One before isim_object_draw_ok does not
+        // count an object function's payloads; one before isim_object_grid_ok has only the mesh
+        // grid's check, which says nothing of an indirect object grid.
+        let checks = [
+            c"isim_object_draw_ok",
+            c"isim_object_grid_ok",
+            c"isim_mesh_grid_ok",
+        ];
+        let first = if object_total.is_some() { 0 } else { 2 };
+        let grid = (checks.iter().enumerate().skip(first))
+            .map(|(k, name)| (k, libc::dlsym(handle, name.as_ptr())))
+            .find(|(_, check)| !check.is_null());
         libc::dlclose(handle);
-        if import.is_null() || create.is_null() || release.is_null() || grid.is_null() {
+        let (Some(grid), false) = (
+            grid,
+            import.is_null() || create.is_null() || release.is_null(),
+        ) else {
             return no("the private driver has no mesh import");
-        }
+        };
         let imported = match object_total {
             // stages: the task, mesh and fragment stages.
             Some(_) => std::mem::transmute::<*mut libc::c_void, ObjectMeshImport>(import)(
@@ -377,7 +399,16 @@ pub(in crate::render) fn load(
         (
             std::mem::transmute::<*mut libc::c_void, Create>(create),
             std::mem::transmute::<*mut libc::c_void, Release>(release),
-            std::mem::transmute::<*mut libc::c_void, GridOk>(grid),
+            match grid {
+                (0, check) => GridCheck::Object(std::mem::transmute::<
+                    *mut libc::c_void,
+                    ObjectDrawOk,
+                >(check)),
+                (k, check) => GridCheck::Grid(
+                    std::mem::transmute::<*mut libc::c_void, GridOk>(check),
+                    k == 1 || object_total.is_none(),
+                ),
+            },
         )
     };
     let mut digest = [0u8; 32];
@@ -398,6 +429,7 @@ pub(in crate::render) fn load(
     let compiled = RenderCompiled {
         core: Arc::clone(core),
         tile_kernel: None,
+        tile_arguments: data.tile_arguments.take(),
         native: Some(Native {
             stages,
             create,
@@ -450,7 +482,7 @@ pub(in crate::render) fn load(
     eprintln!(
         "mtlvk: direct AGX mesh {}/{} {:?}{}",
         m.function.info().name,
-        f.function.info().name,
+        f.map_or("-", |f| &f.function.info().name),
         threads,
         match object_total {
             Some(_) => format!(" object {object:?}"),
@@ -551,6 +583,38 @@ mod tests {
             assert!(
                 matches!(made(own, first, second), Err(Unmade::Refused(why)) if why.ends_with("32768 at most"))
             );
+        }
+    }
+
+    #[test]
+    fn the_grid_check_gets_the_object_stage_and_the_empty_grid() {
+        use ash::vk::Handle;
+        unsafe extern "C" fn grid(_: vk::Device, x: u32, y: u32, z: u32) -> bool {
+            x * y * z <= 8
+        }
+        // As the driver's: 64 bytes for each object threadgroup, 512 in all.
+        unsafe extern "C" fn draw(
+            _: vk::Device,
+            stage: vk::ShaderEXT,
+            x: u32,
+            y: u32,
+            z: u32,
+        ) -> bool {
+            u64::from(x * y * z) * stage.as_raw() <= 512
+        }
+        let ok = |check: GridCheck, payload, groups| {
+            check.ok(vk::Device::null(), vk::ShaderEXT::from_raw(payload), groups)
+        };
+        for (check, payload, want) in [
+            (GridCheck::Grid(grid, true), 0, [true, true, false]),
+            // A driver that does not answer for an indirect draw is not asked.
+            (GridCheck::Grid(grid, false), 0, [false, true, false]),
+            (GridCheck::Object(draw), 64, [true, true, false]),
+            (GridCheck::Object(draw), 65, [true, false, false]),
+            (GridCheck::Object(draw), 16, [true, true, true]),
+        ] {
+            let got = [[0; 3], [2, 2, 2], [3, 3, 1]].map(|groups| ok(check, payload, groups));
+            assert_eq!(got, want, "{payload}");
         }
     }
 

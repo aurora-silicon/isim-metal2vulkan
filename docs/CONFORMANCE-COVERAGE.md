@@ -43,7 +43,7 @@ Its limits, measured rather than asserted:
 | committed recordings | 1436 |
 | distinct SDK items the Metal leg reaches, of any status | 814 |
 | of those, reached only where this cannot name the family | 3 |
-| ledger rows (a case whose gap is recorded) | 9387 |
+| ledger rows (a case whose gap is recorded) | 9377 |
 | declared crossings of the option space (pairs put to Metal at once) | 26 |
 | declared crossings that are no pair of it (a boolean or numeric field, or one type in two slots) | 30 |
 
@@ -10232,16 +10232,6 @@ A case whose difference from Metal is recorded rather than compared away. The le
 | `two-plane-heap-blits` | The device's layout of the heap's bytes, as the case's llvmpipe rows record (docs/API.md, accepted differences); the runs and digests are this device's. |
 | `two-plane-heap-blits` | The device's layout of the heap's bytes, as the case's llvmpipe rows record (docs/API.md, accepted differences); the runs and digests are this device's. |
 | `two-plane-heap-blits` | The device's layout of the heap's bytes, as the case's llvmpipe rows record (docs/API.md, accepted differences); the runs and digests are this device's. |
-| `visibility-boolean-accumulate` | Not built: Accumulate's documented sum. Metal on the M3 Max adds a Counting result into the word's low 32 bits and ORs a Boolean one; the runtime writes each re… |
-| `visibility-boolean-accumulate` | Not built: Accumulate's documented sum. Metal on the M3 Max adds a Counting result into the word's low 32 bits and ORs a Boolean one; the runtime writes each re… |
-| `visibility-boolean-revisit-after-covering` | Metal's own refusal (Refusal::VisibilityResultOffsetTaken): Apple's page for setVisibilityResultMode(_:offset:) says "You can set a specific offset value only o… |
-| `visibility-boolean-revisit-after-nothing` | Metal's own refusal (Refusal::VisibilityResultOffsetTaken): Apple's page for setVisibilityResultMode(_:offset:) says "You can set a specific offset value only o… |
-| `visibility-counting-accumulate` | Not built: Accumulate's documented sum. Metal on the M3 Max adds a Counting result into the word's low 32 bits and ORs a Boolean one; the runtime writes each re… |
-| `visibility-counting-accumulate` | Not built: Accumulate's documented sum. Metal on the M3 Max adds a Counting result into the word's low 32 bits and ORs a Boolean one; the runtime writes each re… |
-| `visibility-counting-accumulate-one-command-buffer` | Not built: Accumulate's documented sum. Metal on the M3 Max adds a Counting result into the word's low 32 bits and ORs a Boolean one; the runtime writes each re… |
-| `visibility-counting-accumulate-revisit` | Metal's own refusal (Refusal::VisibilityResultOffsetTaken): Apple's page for setVisibilityResultMode(_:offset:) says "You can set a specific offset value only o… |
-| `visibility-counting-revisit` | Metal's own refusal (Refusal::VisibilityResultOffsetTaken): Apple's page for setVisibilityResultMode(_:offset:) says "You can set a specific offset value only o… |
-| `visibility-counting-revisit-after-disabled` | Metal's own refusal (Refusal::VisibilityResultOffsetTaken): Apple's page for setVisibilityResultMode(_:offset:) says "You can set a specific offset value only o… |
 | `visible-tables-stage-fragment` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no visible function table). rt refuses it (a ren… |
 | `visible-tables-stage-mesh` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no visible function table). rt refuses it (a ren… |
 | `visible-tables-stage-object` | refused: no stream uses it yet (full selector census 11-19, m3-max-53207-53208, 53213, 53217-53221: 26 streams, no visible function table). rt refuses it (a ren… |

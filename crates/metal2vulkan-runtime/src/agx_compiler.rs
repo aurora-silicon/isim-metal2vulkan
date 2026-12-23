@@ -266,6 +266,40 @@ pub(crate) fn takes(form: &str) -> bool {
     accepted().is_some_and(|forms| forms.split(|&b| b == b' ').any(|f| f == form.as_bytes()))
 }
 
+/// The longest list of recipe forms a driver may state, in bytes. iSim's worker and its server
+/// take as much (`ACCEPT_LIMIT` in `tests/metal/native/worker.py`).
+pub(crate) const ACCEPT_LIMIT: usize = 1024;
+
+/// What is wrong with a driver's list of recipe forms, if anything is.
+pub(crate) fn complaint(forms: &[u8]) -> Option<String> {
+    let formats: [&[u8]; 3] = [b"ISR1", b"ISR2", b"ISC1"];
+    match forms.len() {
+        0 => Some("is empty".into()),
+        n if n > ACCEPT_LIMIT => Some(format!(
+            "has {n} bytes and may have {ACCEPT_LIMIT}, so it is left out"
+        )),
+        _ if forms.split(|&b| b == b' ').all(|f| formats.contains(&f)) => {
+            Some("names formats and no feature".into())
+        }
+        _ => None,
+    }
+}
+
+/// A driver's list of recipe forms, as a request may carry it. Without the list a request means a
+/// driver that takes ISR1 alone, and most pipelines are refused, so the log says once what is
+/// wrong with a list.
+pub(crate) fn usable(forms: Vec<u8>) -> Option<Vec<u8>> {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if let Some(why) = complaint(&forms) {
+        SAID.call_once(|| {
+            eprintln!(
+                "mtlvk: the driver's list of native forms {why}: expect native pipelines to be refused"
+            );
+        });
+    }
+    (1..=ACCEPT_LIMIT).contains(&forms.len()).then_some(forms)
+}
+
 /// The recipe forms the selected driver takes (`isim_recipe_accept`), read once.
 /// A driver without the symbol takes ISR1 alone, which a request without the
 /// record means.
@@ -291,7 +325,7 @@ pub(crate) fn accepted() -> Option<&'static [u8]> {
                     })
                     .flatten();
                 libc::dlclose(handle);
-                text.filter(|t| (1..=256).contains(&t.len()))
+                text.and_then(usable)
             }
         })
         .as_deref()

@@ -105,11 +105,11 @@ pub enum VisibilityResultType {
     #[default]
     Reset,
     /// `MTLVisibilityResultTypeAccumulate`, which Metal documents as accumulating the results
-    /// across render passes: written as `Reset` is, on every device, each offset a mode takes its
-    /// result in place of its word (docs/API.md, accepted differences). Metal on a Radeon Pro 5300M
-    /// and a UHD Graphics 630 (macOS 26.7.1) writes it so; on an Apple M3 Max (macOS 27.0.1) it adds
-    /// a `Counting` result to the word's low 32 bits and ORs a `Boolean` one into it, which no form
-    /// here builds.
+    /// across render passes: a `Counting` result is added to the low 32 bits of the word at its
+    /// offset, wrapping there, and a `Boolean` one ORs 1 into it where a sample passed, on every
+    /// device, as Metal's do on an Apple M3 Max (macOS 27.0.1). A mode with no draw leaves its word.
+    /// Metal on a Radeon Pro 5300M and a UHD Graphics 630 (macOS 26.7.1) writes the results as
+    /// `Reset` does.
     Accumulate,
 }
 
@@ -451,6 +451,13 @@ pub struct RenderPassDescriptor {
     pub visibility_result_buffer: Option<Buffer>,
     /// `visibilityResultType`: [`VisibilityResultType::Reset`] by default.
     pub visibility_result_type: VisibilityResultType,
+    /// No Metal counterpart: the offsets of the visibility result buffer that modes of earlier
+    /// encoders of the pass took, empty by default. Metal's parallel render command encoder makes
+    /// several encoders of one pass, which a consumer opens here one after another, each a pass of
+    /// its own; an offset one of them took keeps its result as the next begins, so a mode set there
+    /// adds to it, as one set twice in one encoder does
+    /// ([`RenderCommandEncoder::set_visibility_result_mode`](crate::RenderCommandEncoder::set_visibility_result_mode)).
+    pub visibility_offsets_taken: Vec<u64>,
     /// `setSamplePositions:count:` and `getSamplePositions:count:`: where the pass's samples lie
     /// in each pixel, sample `i` at position `i`, or empty, Metal's default, for the device's own
     /// positions. The pass rasterizes at them, each coordinate taken to the nearest sixteenth of
@@ -945,9 +952,9 @@ pub(crate) struct NativeBegin {
     /// A native pass that reserves threadgroup memory in each tile, or whose imageblock is more
     /// than a word. `imageblock` may be set too, and this begins the pass in its place.
     pub(crate) tile: Option<(IsimTilePass, BeginTile)>,
-    /// The pass's tile, this many pixels square, and its `threadgroupMemoryLength`, where the app
-    /// set them: what a tile function's kernel runs with (`render_encoder::tile`).
-    pub(crate) size: Option<(u32, u32)>,
+    /// The pass's tile, its width and height in pixels, and its `threadgroupMemoryLength`, where
+    /// the app set them: what a tile function's kernel runs with (`render_encoder::tile`).
+    pub(crate) size: Option<([u32; 2], u32)>,
     /// The memory of the pass's tile functions that run as kernels.
     #[cfg(unix)]
     pub(crate) memory: crate::render_encoder::tile::Memory,
@@ -1021,11 +1028,17 @@ impl Pass {
         self.native.as_ref().map_or(0, |native| native.block)
     }
 
-    /// The side of the pass's square tiles and the threadgroup memory it reserves in each: Metal's
-    /// 32 by 32 pixels and none where the app set neither.
+    /// The size of the pass's tiles and the threadgroup memory it reserves in each. Where the app
+    /// set neither: Metal's 32 by 32 pixels, less with four samples a pixel or more, of which a
+    /// tile holds 2048, and none.
     #[cfg_attr(not(unix), allow(dead_code))]
-    pub(crate) fn tile(&self) -> (u32, u32) {
-        (self.native.as_ref()).and_then(|native| native.size).unwrap_or((32, 0))
+    pub(crate) fn tile(&self) -> ([u32; 2], u32) {
+        let open = || match self.samples.as_raw() {
+            0..=2 => [32, 32],
+            4 => [32, 16],
+            _ => [16, 16],
+        };
+        (self.native.as_ref()).and_then(|native| native.size).unwrap_or_else(|| (open(), 0))
     }
 
     /// Every attachment's image once, colors first: the stencil attachment's only where there is

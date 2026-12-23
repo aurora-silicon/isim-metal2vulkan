@@ -54,8 +54,36 @@ type Release = unsafe extern "C" fn(vk::Device, *const vk::ShaderEXT);
 /// imported fragment shader, in the order its request named them.
 type Functions = unsafe extern "C" fn(vk::ShaderEXT, u32, *mut u64) -> vk::Result;
 /// `isim_mesh_grid_ok`: whether a mesh grid runs as the one launch Apple's program reads; the
-/// empty grid asks about an indirect draw's.
+/// empty grid asks about an indirect draw's. `isim_object_grid_ok`: the same of the object grid of
+/// a draw with an object function.
 type GridOk = unsafe extern "C" fn(vk::Device, u32, u32, u32) -> bool;
+/// `isim_object_draw_ok`: `isim_object_grid_ok` of a draw with this task stage, whose payloads
+/// must have room too.
+type ObjectDrawOk = unsafe extern "C" fn(vk::Device, vk::ShaderEXT, u32, u32, u32) -> bool;
+
+/// The driver's check of the grids a mesh content draws (hk_isim_mesh.h).
+#[derive(Clone, Copy)]
+enum GridCheck {
+    /// Of the grid alone, and whether it answers for an indirect draw's.
+    Grid(GridOk, bool),
+    /// Of the grid and the object function.
+    Object(ObjectDrawOk),
+}
+
+impl GridCheck {
+    /// Whether `groups` is drawn exactly, the empty grid for an indirect draw's. `stage` is the
+    /// content's first stage, the task stage where it has an object function.
+    fn ok(self, device: vk::Device, stage: vk::ShaderEXT, groups: [u32; 3]) -> bool {
+        let [x, y, z] = groups;
+        // SAFETY: pure checks of the device's chip, a stage the content holds and the three counts.
+        match self {
+            Self::Grid(ok, indirect) => {
+                (indirect || groups != [0; 3]) && unsafe { ok(device, x, y, z) }
+            }
+            Self::Object(ok) => unsafe { ok(device, stage, x, y, z) },
+        }
+    }
+}
 
 pub(super) struct Native {
     /// The vertex or mesh stage and the fragment stage; an object pipeline's task (object), mesh
@@ -68,8 +96,8 @@ pub(super) struct Native {
     /// fragment visible function table holds to call it. Empty for a pipeline
     /// whose fragment function links none.
     functions: Box<[u64]>,
-    /// A mesh content's grid check (hk_isim_mesh.h); `None` for a vertex function's.
-    grid: Option<GridOk>,
+    /// A mesh content's grid check; `None` for a vertex function's.
+    grid: Option<GridCheck>,
     /// A post-tessellation vertex function's tessellation state and patch draw; `None` for any
     /// other content.
     patches: Option<Patches>,
@@ -273,10 +301,10 @@ impl Native {
             .map(|_| vec![out])
             .map_err(|e| (vec![], e))
     }
-    /// Whether this mesh content draws `groups` exactly; `None` for a vertex function's content.
-    pub(super) fn grid_ok(&self, device: vk::Device, [x, y, z]: [u32; 3]) -> Option<bool> {
-        // SAFETY: a pure check of the device's chip and the three counts.
-        self.grid.map(|ok| unsafe { ok(device, x, y, z) })
+    /// Whether this mesh content draws `groups` exactly, the empty grid for an indirect draw's;
+    /// `None` for a vertex function's content.
+    pub(super) fn grid_ok(&self, device: vk::Device, groups: [u32; 3]) -> Option<bool> {
+        (self.grid).map(|check| check.ok(device, self.stages[0], groups))
     }
     /// Whether the content holds threadgroup memory of `lengths` for its object function's
     /// arguments; true for a content without any.
@@ -422,16 +450,24 @@ fn stage_code(
 }
 
 /// Whether an answered pair rasterizes point lists, from whether Apple's vertex
-/// function writes `[[point_size]]` (the flag of the pair's linkage) and the
-/// descriptor's input primitive topology class. A pair that writes none draws
-/// its point lists behind an empty scissor, as Metal draws no point of such a
-/// function. `None` for a pair Metal makes no pipeline of, one that writes a
-/// point size under the line or the triangle class, and for one that writes
-/// none under the point class, whose native point size is undefined.
-fn native_points(point_size: bool, class: PrimitiveTopologyClass) -> Option<bool> {
+/// function writes `[[point_size]]` (the flag of the pair's linkage), the
+/// descriptor's input primitive topology class and whether it rasterizes. A
+/// pair that writes none draws its point lists behind an empty scissor, as
+/// Metal draws no point of such a function; one without rasterization discards
+/// them itself, and needs neither the scissor nor a size. `None` for a pair
+/// Metal makes no pipeline of, one that writes a point size under the line or
+/// the triangle class, and for one that writes none under the point class,
+/// whose native point size is undefined.
+fn native_points(
+    point_size: bool,
+    class: PrimitiveTopologyClass,
+    rasterizes: bool,
+) -> Option<bool> {
     use PrimitiveTopologyClass::{Line, Point, Triangle};
     match (point_size, class) {
-        (true, Line | Triangle) | (false, Point) => None,
+        (true, Line | Triangle) => None,
+        _ if !rasterizes => Some(true),
+        (false, Point) => None,
         _ => Some(point_size),
     }
 }
@@ -442,7 +478,26 @@ pub(super) fn load(
     digest: Hash256,
     request: Option<&[u8]>,
 ) -> Result<RenderCompiled, Unmade> {
-    load_with(core, d, digest, request, request.and_then(dynamic::compile))
+    let answered = request.and_then(dynamic::compile);
+    if (answered.as_ref()).is_some_and(|data| {
+        tile_request(request) && runs_twice(data.tile.is_some(), d.raster_sample_count)
+    }) {
+        return no(
+            "a tile function without a threadgroup barrier or threadgroup memory in a pass with \
+             several samples a pixel: some of its threads would run twice",
+        );
+    }
+    load_with(core, d, digest, request, answered)
+}
+
+/// Whether the driver would run some threads of a tile function twice. It draws one that does not
+/// wait for its tile as a triangle larger than the pass, a fragment a thread, and the hardware cuts
+/// a triangle this large into pieces: on G15S along two lines through the pass. With one sample a
+/// pixel belongs to one piece. With several, a pixel on a line has samples in two pieces and gets a
+/// fragment of each. One that waits runs as a kernel; its save and restore programs, drawn the same
+/// way, leave the same values the second time.
+fn runs_twice(waits: bool, samples: u32) -> bool {
+    !waits && samples > 1
 }
 
 /// The kernel and the restore program of a tile function that waits for its whole tile, `name`, of
@@ -532,6 +587,7 @@ fn load_with(
     if tiled && extra.is_none() {
         return Err(unanswered());
     }
+    let tile_arguments = extra.as_mut().and_then(|data| data.tile_arguments.take());
     let tile_kernel = match extra.as_mut().and_then(|data| data.tile.take()) {
         None => None,
         Some(_) if !tiled => return no("the compiler's reply is a tile function's"),
@@ -543,7 +599,8 @@ fn load_with(
         None => false,
         Some(data) => {
             let class = d.input_primitive_topology;
-            let Some(points) = native_points(data.point_size, class) else {
+            let Some(points) = native_points(data.point_size, class, d.rasterization_enabled)
+            else {
                 let size = if data.point_size {
                     "written"
                 } else {
@@ -636,6 +693,9 @@ fn load_with(
         compiled::setup(bound, d, core.translator.profile(), &mut fixed, &mut bindings)
             .ok_or_else(|| Unmade::Refused("attachment state without a Vulkan form".into()))?;
         fixed.stores_memory = data.stores_memory;
+        fixed.unnamed_stores = data.unnamed_stores;
+        // Its vertex function runs, for what it stores, and nothing reaches the attachments.
+        fixed.discard = !d.rasterization_enabled;
         if data.imageblock != 0 {
             let slots = crate::pass::block_slots(data.imageblock);
             if !core.feedback_loop
@@ -736,10 +796,12 @@ fn load_with(
         handle_float_images: false,
         planes: false,
         inputs: false,
-        writes_unbound: false,
+        writes_unbound: extra.as_ref().is_some_and(|data| data.writes_memory),
         unbound_storage: false,
         reaches_unbound: false,
         writes_memory: false,
+        native_writes: extra.as_ref().is_some_and(|data| data.writes_memory),
+        geometry_writes: extra.as_ref().is_some_and(|data| data.geometry_writes),
         push_len: 0,
         fields: vec![],
         offsets: None,
@@ -747,16 +809,19 @@ fn load_with(
         first_instance_zero: false,
         patches: false,
         control_point_index_type: TessellationControlPointIndexType::None,
-        selects_viewport: false,
+        selects_viewport: extra
+            .as_ref()
+            .is_some_and(|data| dynamic::selects_viewport(&data.driver)),
         stencil_bit: None,
         split_reads: SplitReads::default(),
     };
     let window = core.translator.profile().push_window();
     if let Some(r) = recipe {
-        resources::bind(&mut draws, r.masks, &[], window, VERTEX)
+        resources::bind(&mut draws, r.masks, 0, &[], window, VERTEX)
             .ok_or_else(|| Unmade::Refused("buffers past the push range".into()))?;
     } else if let Some(ref data) = extra {
-        resources::bind(&mut draws, data.masks, pushed, window, VERTEX)
+        let written = data.writes_textures;
+        resources::bind(&mut draws, data.masks, written, pushed, window, VERTEX)
             .ok_or_else(|| Unmade::Refused("buffers past the push range".into()))?;
     }
     if post_tessellation {
@@ -880,6 +945,7 @@ fn load_with(
     let compiled = RenderCompiled {
         core: Arc::clone(core),
         tile_kernel,
+        tile_arguments,
         native: Some(Native {
             stages: [stages[0], stages[1], vk::ShaderEXT::null()],
             create,
@@ -996,6 +1062,24 @@ mod stage_code_tests {
 }
 
 #[cfg(test)]
+mod tile_tests {
+    use super::{runs_twice, tile_request};
+
+    #[test]
+    fn only_a_drawn_tile_function_with_several_samples_runs_twice() {
+        for samples in [2, 4, 8] {
+            assert!(runs_twice(false, samples));
+            assert!(!runs_twice(true, samples));
+        }
+        assert!(!runs_twice(false, 1) && !runs_twice(true, 1));
+        // A fragment function's request with several samples is no tile function's.
+        assert!(tile_request(Some(b"\x04\0\0\0tile colors [] samples 4 matches 1")));
+        assert!(!tile_request(Some(b"\x04\0\0\0colors [] depth 0 stencil 0 samples 4")));
+        assert!(!tile_request(None));
+    }
+}
+
+#[cfg(test)]
 mod native_points_tests {
     use super::native_points;
     use super::PrimitiveTopologyClass::{Line, Point, Triangle, Unspecified};
@@ -1004,15 +1088,21 @@ mod native_points_tests {
     fn point_lists_rasterize_when_apples_vertex_writes_point_size() {
         // suite raster_points and raster_points_class: `[[point_size]]` under the
         // unspecified and the point class draws its points.
-        assert_eq!(native_points(true, Unspecified), Some(true));
-        assert_eq!(native_points(true, Point), Some(true));
+        assert_eq!(native_points(true, Unspecified, true), Some(true));
+        assert_eq!(native_points(true, Point, true), Some(true));
         // Without one, point lists draw behind an empty scissor.
-        assert_eq!(native_points(false, Unspecified), Some(false));
-        assert_eq!(native_points(false, Triangle), Some(false));
-        assert_eq!(native_points(false, Line), Some(false));
+        assert_eq!(native_points(false, Unspecified, true), Some(false));
+        assert_eq!(native_points(false, Triangle, true), Some(false));
+        assert_eq!(native_points(false, Line, true), Some(false));
         // Pairs Metal makes no pipeline of, or whose point size is undefined.
-        assert_eq!(native_points(true, Triangle), None);
-        assert_eq!(native_points(true, Line), None);
-        assert_eq!(native_points(false, Point), None);
+        assert_eq!(native_points(true, Triangle, true), None);
+        assert_eq!(native_points(true, Line, true), None);
+        assert_eq!(native_points(false, Point, true), None);
+        // Without rasterization no point needs a size or a scissor that hides it.
+        for class in [Unspecified, Point, Line, Triangle] {
+            assert_eq!(native_points(false, class, false), Some(true));
+        }
+        assert_eq!(native_points(true, Point, false), Some(true));
+        assert_eq!(native_points(true, Triangle, false), None);
     }
 }

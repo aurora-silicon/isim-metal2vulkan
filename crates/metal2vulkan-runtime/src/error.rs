@@ -1377,18 +1377,6 @@ pub enum Refusal {
         /// The visibility result buffer's length.
         length: u64,
     },
-    /// A visibility result mode but `Disabled` at an offset a mode of the encoder took before,
-    /// `Disabled` between them or not.
-    ///
-    /// Basis: metal-documented (Apple's page for `setVisibilityResultMode(_:offset:)`: "You can
-    /// set a specific offset value only once per render pass"; Metal's validation stops it, "using
-    /// the same offset (0) in the visibility buffer twice in the same command encoder is not
-    /// allowed", an Apple M3 Max, macOS 27.0.1, the conformance case
-    /// `visibility-counting-revisit`, where plain Metal adds the later draws to the result).
-    VisibilityResultOffsetTaken {
-        /// The offset asked for.
-        offset: u64,
-    },
 }
 
 /// A Metal feature the runtime does not build yet, with what it was asked. Each is refused until a
@@ -2301,29 +2289,12 @@ pub enum DrawKind {
     /// draw from base instance 0 runs; an indirect draw through such a state, whose base instance
     /// the GPU reads, is refused alike.
     DividedBaseInstance,
-    /// A command that ends the pass's rendering to record between, while a `Boolean` or
-    /// `Counting` visibility result's query counts the draws (from the first draw after its
-    /// `setVisibilityResultMode:offset:` to the next mode set): a memory barrier after draws that
-    /// wrote memory, a draw that moves an attachment to the feedback layout, pays a barrier owed
-    /// before an attachment read or copies what it reads into an attachment's shadow, and a draw
-    /// that binds or declares a texture over a buffer in an image of its own, that draws while
-    /// such a texture the segment used has its image ahead of its buffer, or that reaches a Managed
-    /// buffer with textures over its device copy, whether or not it owes a copy. Vulkan's query
-    /// begins and ends inside one render pass instance, and a query's count carried across one
-    /// into the next is not built: its answer adds the counts of the queries on either side of
-    /// the end into the word, the same add a sum of `Accumulate`'s results takes, which is not
-    /// built either ([`VisibilityResultType::Accumulate`](crate::VisibilityResultType::Accumulate)).
-    /// Counted in
-    /// [`Metrics::visibility_interrupts_refused`](crate::Metrics::visibility_interrupts_refused).
-    VisibilityResultInterrupt,
     /// On a device without `VK_EXT_shader_stencil_export`, a draw through a pipeline state whose
     /// fragment function writes `[[stencil]]`, which the runtime draws once and then once per
     /// stencil bit the depth-stencil state can replace (`Metrics::stencil_bit_draws`), where
     /// those draws do not give Metal's answer: under a stencil test whose compare function is
     /// other than `Always` and `Never` on a face, as the fragment's output is that test's
-    /// reference; and, where the state replaces a bit, inside a `Counting` visibility result's
-    /// segment, whose count each draw would add to. Metal tests and writes the stencil against the
-    /// output in one draw.
+    /// reference. Metal tests and writes the stencil against the output in one draw.
     StencilOutput,
     /// A draw in a pass of custom sample positions
     /// ([`RenderPassDescriptor::sample_positions`](crate::RenderPassDescriptor::sample_positions))
@@ -3725,10 +3696,6 @@ impl fmt::Display for Refusal {
             Refusal::VisibilityResultOffset { offset, length } => write!(
                 f,
                 "a visibility result at offset {offset} of a {length}-byte buffer is misaligned or past its end"
-            ),
-            Refusal::VisibilityResultOffsetTaken { offset } => write!(
-                f,
-                "the visibility result offset {offset} is taken a second time in one encoder"
             ),
         }
     }

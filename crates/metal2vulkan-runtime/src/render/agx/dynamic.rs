@@ -3,7 +3,7 @@
 //! without a compiler; a previously unseen descriptor is compiled synchronously
 //! by the live compiler the operator selects ([`crate::agx_compiler`]). Only framed data crosses either
 //! boundary, and every reply names the digest of the exact request it answers.
-use super::TileLayout;
+use super::{TileLayout, FRAGMENT, TILE_MEMORY_SLOT};
 use crate::agx_compiler::{accepted, Answer};
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -22,34 +22,66 @@ pub(super) struct Pair {
     pub bytes: u32,
     /// Bytes a pixel of the explicit imageblock, as its private attachments hold it, or 0.
     pub imageblock: u32,
-    /// Whether the fragment or tile function stores to memory.
+    /// Whether the fragment or tile function stores to memory, but not what `unnamed_stores` says.
     pub stores_memory: bool,
+    /// Whether it is a tile function that stores to memory only where its code alone shows it, as
+    /// through a pointer in an argument buffer: none of the buffers it names is written.
+    pub unnamed_stores: bool,
+    /// Whether a function of the pair stores to memory, on every chip.
+    pub writes_memory: bool,
+    /// Whether one before the rasterizer does: the vertex, mesh or object function.
+    pub geometry_writes: bool,
+    /// The fragment function's texture slots that it writes, one bit each.
+    pub writes_textures: u32,
     pub driver: Vec<u8>,
     pub vs: Vec<u8>,
     pub fs: Vec<u8>,
     /// Whether Apple's vertex function writes `[[point_size]]`, from its linkage.
     pub point_size: bool,
     pub tile: Option<TileParts>,
+    /// The threadgroup arguments of a fragment function that has some (tests/metal/native/tile_draw.py), in
+    /// the order its constant buffer, `TILE_MEMORY_SLOT` of `buffers`, holds their addresses.
+    pub tile_arguments: Option<Box<[u32]>>,
 }
 
-/// The point size flag of the linkage that follows the recipe in the driver
-/// data (`chip[4] | u32 n | recipe[n] | linkage`). Linkage versions 1 and 2
-/// both keep it in bit 0 of their flags byte; refuse any other version.
-fn writes_point_size(driver: &[u8]) -> Option<bool> {
+/// The version and the flags of the linkage that follows the recipe in the
+/// driver data (`chip[4] | u32 n | recipe[n] | linkage`).
+fn linkage(driver: &[u8]) -> Option<(u8, u8)> {
     let n = u32::from_le_bytes(driver.get(4..8)?.try_into().ok()?) as usize;
     match driver.get(8usize.checked_add(n)?..)? {
-        [1 | 2, flags, ..] => Some(flags & 1 != 0),
+        [version, flags, ..] => Some((*version, *flags)),
         _ => None,
     }
+}
+
+/// The point size flag of the driver data's linkage. Versions 1 and 2 both
+/// keep it in bit 0 of their flags byte; refuse any other version.
+fn writes_point_size(driver: &[u8]) -> Option<bool> {
+    match linkage(driver)? {
+        (1 | 2, flags) => Some(flags & 1 != 0),
+        _ => None,
+    }
+}
+
+/// Whether the program's primitives may reach a viewport past the first: bit 2
+/// of a version 2 linkage's flags, version 1 being for programs without one. A
+/// vertex program with it writes `[[viewport_array_index]]`; a mesh program's
+/// vertices have the layer/viewport word, and the flag does not say which of
+/// the two the function writes.
+pub(super) fn selects_viewport(driver: &[u8]) -> bool {
+    matches!(linkage(driver), Some((2, flags)) if flags & 4 != 0)
 }
 
 /// Record 15's bytes a pixel, 0 without one, and whether record 12 has the flag of a fragment that
 /// stores to memory (`ISIM_RECIPE_WRITES_MEMORY`); `None` where the driver data is not whole.
 fn block_record(driver: &[u8]) -> Option<(u32, bool)> {
-    // The chips whose driver honours record 15; all but G15S only with one that also accepts form TQ3.
-    let Some((b"g15s" | b"g16g" | b"g17p" | b"g17s", mut bytes)) = driver.split_first_chunk() else {
+    // Every target a driver of ours takes; all but G15S only with one that also accepts form TQ3.
+    let Some((target, mut bytes)) = driver.split_first_chunk::<4>() else {
         return Some((0, false));
     };
+    if crate::pipeline::native_ria3(target).is_none() {
+        return Some((0, false));
+    }
     let n = word(&mut bytes)?;
     let Some(recipe) = bytes.get(..n as usize)?.strip_prefix(b"ISR2") else {
         return Some((0, false));
@@ -73,6 +105,57 @@ fn block_record(driver: &[u8]) -> Option<(u32, bool)> {
         rest = tail;
     }
     rest.is_empty().then_some((found, stores))
+}
+
+/// `ISIM_RECIPE_WRITES_MEMORY` in record PIXEL: the fragment or tile function stores to memory.
+const FRAGMENT_WRITES: u32 = 1 << 8;
+/// `ISIM_RECIPE_VERTEX_WRITES_MEMORY`: the vertex, mesh or object function does.
+const VERTEX_WRITES: u32 = 1 << 11;
+
+/// Record `tag` of the recipe of the driver data (`chip[4] | u32 n | recipe[n]`), of any chip:
+/// `Some(None)` where the recipe has none, `None` where it is not whole.
+fn record(driver: &[u8], tag: u8) -> Option<Option<&[u8]>> {
+    let mut bytes = driver.get(4..)?;
+    let n = word(&mut bytes)?;
+    let Some(recipe) = bytes.get(..n as usize)?.strip_prefix(b"ISR2") else {
+        return Some(None);
+    };
+    let (&count, mut rest) = recipe.split_first()?;
+    for _ in 0..count {
+        let [at, lo, hi, payload @ ..] = rest else { return None };
+        let size = u16::from_le_bytes([*lo, *hi]) as usize;
+        let (body, tail) = payload.split_at_checked(size)?;
+        if *at == tag {
+            return Some(Some(body));
+        }
+        rest = tail;
+    }
+    Some(None)
+}
+
+/// Whether the recipe has one of `which` flags in record PIXEL. One that is not whole may.
+fn flagged(driver: &[u8], which: u32) -> bool {
+    const PIXEL: u8 = 0x12;
+    let flags = || match record(driver, PIXEL)? {
+        Some(body) => word(&mut body.get(4..)?),
+        None => Some(0),
+    };
+    flags().is_none_or(|flags| flags & which != 0)
+}
+
+/// The texture slots the fragment function writes: record IMAGES, `u8 version | u32 slots`, and
+/// behind them, from version 2, their types. All of them where the recipe does not say.
+fn written_textures(driver: &[u8]) -> u32 {
+    const IMAGES: u8 = 0x32;
+    let slots = || match record(driver, IMAGES)? {
+        Some([1 | 2, body @ ..]) => {
+            let mut body = body;
+            word(&mut body)
+        }
+        Some(_) => None,
+        None => Some(0),
+    };
+    slots().unwrap_or(u32::MAX)
 }
 
 fn word(input: &mut &[u8]) -> Option<u32> {
@@ -207,6 +290,23 @@ fn tile_parts(request: &[u8], input: &mut &[u8]) -> Option<TileParts> {
     Some(TileParts { layout, kernel, restore })
 }
 
+/// `TMEM`'s part, u8 version, u8 buffer slot, u8 argument count and a u8 slot per argument: the
+/// arguments, that slot of the fragment function's in `buffers` having become [`TILE_MEMORY_SLOT`].
+fn tile_arguments(part: &[u8], buffers: &mut [(usize, u32)]) -> Option<Box<[u32]>> {
+    let &[1, slot, count, ref arguments @ ..] = part.strip_prefix(b"TMEM")? else {
+        return None;
+    };
+    let seen = arguments.iter().try_fold(0u32, |seen, &a| {
+        (a < 31 && seen >> a & 1 == 0).then(|| seen | 1 << a)
+    })?;
+    if seen == 0 || arguments.len() != usize::from(count) {
+        return None;
+    }
+    let own = buffers.iter_mut().find(|own| **own == (FRAGMENT, u32::from(slot)))?;
+    own.1 = TILE_MEMORY_SLOT;
+    Some(arguments.iter().map(|&a| a.into()).collect())
+}
+
 fn parse(request: &[u8], result: &[u8]) -> Option<Pair> {
     if result.len() > 4 << 20 {
         return None;
@@ -228,6 +328,8 @@ fn parse(request: &[u8], result: &[u8]) -> Option<Pair> {
     // Older runtimes refuse lengths above 128. 0x84 requires the matching
     // driver record and the private imageblock pass, never a normal MRT.
     let block = bytes == 0x84;
+    // Bit 7 is for `unnamed_stores`. Older runtimes refuse it.
+    let (count, unnamed_stores) = (count & 0x7f, count & 0x80 != 0);
     if count > 62 || (bytes > 128 && !block) {
         return None;
     }
@@ -259,10 +361,12 @@ fn parse(request: &[u8], result: &[u8]) -> Option<Pair> {
     };
     // A pass without colour attachments has no colour bytes in its tile,
     // whether or not the pair has a fragment (a depth-only pass).
-    let tile = match input.is_empty() {
-        true => None,
-        false => Some(tile_parts(request, &mut input)?),
-    };
+    let (mut tile, mut arguments) = (None, None);
+    if input.get(4..).is_some_and(|part| part.starts_with(b"TMEM")) {
+        arguments = Some(tile_arguments(&part(&mut input)?, &mut buffers)?);
+    } else if !input.is_empty() {
+        tile = Some(tile_parts(request, &mut input)?);
+    }
     if !input.is_empty() {
         return None;
     }
@@ -277,12 +381,17 @@ fn parse(request: &[u8], result: &[u8]) -> Option<Pair> {
             size => 8 + size,
         },
         imageblock,
-        stores_memory,
+        stores_memory: stores_memory && !unnamed_stores,
+        unnamed_stores,
+        writes_memory: flagged(&driver, FRAGMENT_WRITES | VERTEX_WRITES),
+        geometry_writes: flagged(&driver, VERTEX_WRITES),
+        writes_textures: written_textures(&driver),
         point_size: writes_point_size(&driver)?,
         driver,
         vs,
         fs,
         tile,
+        tile_arguments: arguments,
     })
 }
 
@@ -390,6 +499,8 @@ mod tests {
         assert!(tile.restore.is_none());
         let edges = |flags| parse(request, &whole(&[&layout(flags), &code, &back])).unwrap().tile.unwrap().layout.edges;
         assert!(edges(23) && !edges(7));
+        let layered = |flags| parse(request, &whole(&[&layout(flags), &code, &back])).unwrap().tile.unwrap().layout.layered;
+        assert!(layered(39) && !layered(23));
         let nested = whole(&[&layout(5), &code, b""]);
         for bad in [
             &[&layout(7)[..], &code, b""][..], // no restore program where the flag says one
@@ -400,12 +511,40 @@ mod tests {
             &[&layout(7), &code, &reply(b"other", 4, b"back")],
             &[&layout(7), &code, &nested],
             &[&layout(7)[..12], &code, &back],
-            &[&layout(39), &code, &back],
+            &[&layout(71), &code, &back],
             &[b"", &code, &back],
         ] {
             assert!(parse(request, &whole(bad)).is_none());
         }
         assert!(parse(request, &reply(request, 4, b"fs")).unwrap().tile.is_none());
+    }
+
+    #[test]
+    fn a_fragment_functions_threadgroup_arguments_follow_its_pair() {
+        let request = b"x";
+        let slots = reply_slots(request, &[(0, 30), (1, 0), (1, 30)]);
+        // The reply ends with the length of the fragment program it has none of.
+        let vertex_only = slots.strip_suffix(&[0; 4]).unwrap();
+        let with = |part: &[u8]| parse(request, &[vertex_only, &records(&[b"fs", part])].concat());
+        let good = b"TMEM\x01\x1e\x02\x05\x02";
+        let pair = with(good).unwrap();
+        assert_eq!(pair.fs, b"fs");
+        assert_eq!(pair.buffers, [(0, 30), (1, 0), (1, TILE_MEMORY_SLOT)]);
+        assert_eq!(pair.tile_arguments.as_deref(), Some(&[5, 2][..]));
+        assert!(pair.tile.is_none());
+        for part in [
+            &b"TMEM\x02\x1e\x01\x05"[..], // a later version
+            b"TMEM\x01\x1d\x01\x05",      // a slot the function does not have
+            b"TMEM\x01\x1e\x02\x05",      // fewer than it counts
+            b"TMEM\x01\x1e\x02\x05\x05",
+            b"TMEM\x01\x1e\x01\x1f",
+            b"TMEM\x01\x1e\x00",
+        ] {
+            assert!(with(part).is_none(), "{part:?}");
+        }
+        // The arguments are a fragment function's, so its program is there too.
+        assert!(parse(request, &[&slots[..], &records(&[good])].concat()).is_none());
+        assert!(parse(request, &slots).unwrap().tile_arguments.is_none());
     }
 
     fn driver(link: &[u8]) -> Vec<u8> {
@@ -430,7 +569,7 @@ mod tests {
             out
         };
         let word = [1, 0x15, 1, 0, 4];
-        for chip in [b"g15s", b"g16g", b"g17p", b"g17s"] {
+        for chip in [b"g15g", b"g15s", b"g16g", b"g17p", b"g17g", b"g17s"] {
             let p = parse(b"r", &build(chip, 0x84, &word)).unwrap();
             assert_eq!((p.imageblock, p.bytes), (4, 4));
             let p = parse(b"r", &build(chip, 0x84, &[1, 0x15, 1, 0, 24])).unwrap();
@@ -439,7 +578,41 @@ mod tests {
                 let pixel = [1, 0x12, 8, 0, 1, 1, 0, 0, 0, flag, 0, 0];
                 assert_eq!(parse(b"r", &build(chip, 4, &pixel)).unwrap().stores_memory, stores);
             }
+            // Stores that no buffer of a tile function shows are told apart, and no fewer are waited for.
+            let mut reply = build(chip, 4, &[1, 0x12, 8, 0, 1, 1, 0, 0, 0, 1, 0, 0]);
+            let all = |p: Pair| (p.stores_memory, p.unnamed_stores, p.writes_memory, p.buffers.len());
+            assert_eq!(all(parse(b"r", &reply).unwrap()), (true, false, true, 0));
+            reply[53] = 0x80;
+            assert_eq!(all(parse(b"r", &reply).unwrap()), (false, true, true, 0));
             assert!(parse(b"r", &build(chip, 4, &word)).is_none());
+        }
+        // The fragment's flag and the vertex function's, beside others, on each chip.
+        for chip in [b"g15s", b"g16g", b"g17p", b"g17s"] {
+            let writes = |recipe: &[u8]| {
+                let pair = parse(b"r", &build(chip, 4, recipe)).unwrap();
+                (pair.writes_memory, pair.geometry_writes)
+            };
+            for (flags, stores) in [
+                (0, (false, false)),
+                (1, (true, false)),
+                (8, (true, true)),
+                (9, (true, true)),
+                (2 | 4 | 16, (false, false)),
+            ] {
+                let pixel = [2, 0x21, 1, 0, 7, 0x12, 8, 0, 1, 1, 0, 0, 0xff, flags, 0, 0];
+                assert_eq!(writes(&pixel), stores);
+            }
+            assert_eq!(writes(&[0]), (false, false));
+            // The textures it writes, without and with their types; a version of its own names none.
+            let textures = |recipe: &[u8]| parse(b"r", &build(chip, 4, recipe)).unwrap().writes_textures;
+            assert_eq!(textures(&[0]), 0);
+            assert_eq!(textures(&[2, 0x21, 1, 0, 7, 0x32, 5, 0, 1, 0b1010, 0, 0, 0x80]), 0x8000_000a);
+            let mut typed = vec![1, 0x32, 17, 0, 2, 4, 0, 0, 0, 4];
+            typed.extend([0; 11]);
+            assert_eq!(textures(&typed), 4);
+            typed[4] = 3;
+            assert_eq!(textures(&typed), u32::MAX);
+            assert_eq!(textures(&[1, 0x32, 3, 0, 1, 4, 0]), u32::MAX);
         }
         assert!(parse(b"r", &build(b"g18x", 0x84, &word)).is_none());
         for bad in [
@@ -452,7 +625,7 @@ mod tests {
             &[2, 0x15, 1, 0, 4, 0x15, 1, 0, 4],
             &[1, 0x15, 255, 255, 4],
         ] {
-            for chip in [b"g15s", b"g16g", b"g17p", b"g17s"] {
+            for chip in [b"g15g", b"g15s", b"g16g", b"g17p", b"g17g", b"g17s"] {
                 assert!(parse(b"r", &build(chip, 0x84, bad)).is_none());
             }
         }
@@ -465,6 +638,8 @@ mod tests {
         let v2 = |flags| driver(&[2, flags, 5, 0, 0, 0, 0]);
         assert_eq!(writes_point_size(&v2(5)), Some(true));
         assert_eq!(writes_point_size(&v2(4)), Some(false));
+        assert!(selects_viewport(&v2(4)) && selects_viewport(&v2(5)));
+        assert!(!selects_viewport(&v2(1)) && !selects_viewport(&v2(0b11011)));
     }
 
     /// A vertex-only reply with `slots` dense (stage, Metal index) buffers.
@@ -503,6 +678,7 @@ mod tests {
     #[test]
     fn malformed_linkage_is_refused() {
         assert_eq!(writes_point_size(&driver(&[3, 1, 5, 0, 0])), None);
+        assert!(!selects_viewport(&driver(&[3, 4, 5, 0, 0])) && !selects_viewport(b"g17s"));
         assert_eq!(writes_point_size(&driver(&[1])), None);
         assert_eq!(writes_point_size(&driver(&[])), None);
         assert_eq!(writes_point_size(b"g17s"), None);

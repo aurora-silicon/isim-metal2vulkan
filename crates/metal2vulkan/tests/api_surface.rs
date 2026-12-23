@@ -329,6 +329,7 @@ surface! {
         fn specialize;
         const COMPILED_STAGE_WEIGHT;
         fn own_kernel;
+        struct CountSums E;
         struct ExecutionCounts E;
         enum OwnKernel N;
         fn own_draw;

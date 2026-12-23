@@ -15,14 +15,16 @@
 //!   take one pool again and again: the pools read 1 after the 100th and the 200th, and 0 once
 //!   the device drops.
 //! - What Metal refuses is refused, the encoder's mode unchanged: a mode with no visibility result
-//!   buffer, at an offset off a multiple of 8 or past the buffer, at an offset the encoder took
-//!   before, and at a byte of the buffer's allocation off a multiple of 8.
-//! - An `Accumulate` pass writes what a `Reset` pass writes: each mode's count in place of its
-//!   word (docs/API.md, accepted differences).
-//! - While a mode's query counts the draws, a memory barrier after a draw that wrote memory, and a
-//!   draw that reads its pass's attachment through a texture, which would end the rendering, are
-//!   `DrawKind::VisibilityResultInterrupt`, counted; the same commands after a mode set and
-//!   before its first draw run.
+//!   buffer, at an offset off a multiple of 8 or past the buffer, and at a byte of the buffer's
+//!   allocation off a multiple of 8.
+//! - An `Accumulate` pass adds each `Counting` result to its word's low 32 bits and ORs a `Boolean`
+//!   one, as an Apple M3 Max and an M4 do (the conformance cases `visibility-*-accumulate*`).
+//! - A mode at an offset the encoder took before, or an encoder it goes on from took, adds to what
+//!   the word holds.
+//! - A command that ends the rendering while a mode's query counts the draws, a memory barrier
+//!   after a draw that wrote memory and a draw that reads its pass's attachment through a texture,
+//!   loses no draw's samples: the mode's word is the sum of the draws on both sides, and the query
+//!   that ended early is counted.
 //!
 //! `llvm-as` assembles the fixtures; without it a device test skips visibly.
 
@@ -35,9 +37,9 @@ mod on_device {
     use crate::tests::labels::Label;
     use crate::texture::TextureObject;
     use crate::{
-        Buffer, ColorAttachmentDescriptor, DrawKind, Error, FunctionDescriptor, Gap, IndexClass,
-        PixelFormat, PrimitiveType, Refusal, RenderCommandEncoder, RenderPipelineDescriptor,
-        StageSource, TextureUsage, VisibilityResultMode, VisibilityResultType,
+        Buffer, ColorAttachmentDescriptor, Error, FunctionDescriptor, IndexClass, PixelFormat,
+        PrimitiveType, Refusal, RenderCommandEncoder, RenderPipelineDescriptor, StageSource,
+        TextureUsage, VisibilityResultMode, VisibilityResultType,
     };
     use metal2vulkan_devtools::engine_dir;
 
@@ -82,11 +84,6 @@ mod on_device {
     /// A refusal of `refusal`, as text.
     fn refused(refusal: Refusal) -> String {
         text(Err(Error::Refused(refusal)))
-    }
-
-    /// A gap of `kind`, as text.
-    fn gap(kind: DrawKind) -> String {
-        text(Err(Error::Unsupported(Gap::Draw { kind })))
     }
 
     /// `Counting` and `Boolean` count the samples their draws pass; `Disabled` counts none; an
@@ -329,7 +326,7 @@ mod on_device {
             );
             e.end_encoding();
             run(name, &command_buffer);
-            // Offsets off 8, past the buffer and taken again.
+            // Offsets off 8 and past the buffer.
             let command_buffer = queue.command_buffer().expect("a command buffer");
             let mut d = pass(&color, None);
             d.visibility_result_buffer = Some(visibility.clone());
@@ -347,12 +344,6 @@ mod on_device {
             }
             ok(e.set_visibility_result_mode(counting, 0));
             ok(e.draw_primitives(PrimitiveType::Triangle, WHOLE, 3, 1, 0));
-            ok(e.set_visibility_result_mode(VisibilityResultMode::Disabled, 0));
-            assert_eq!(
-                text(e.set_visibility_result_mode(VisibilityResultMode::Boolean, 0)),
-                refused(Refusal::VisibilityResultOffsetTaken { offset: 0 }),
-                "{name}: offset 0 again"
-            );
             ok(e.set_visibility_result_mode(counting, 8));
             ok(e.draw_primitives(PrimitiveType::Triangle, TOP, 3, 1, 0));
             e.end_encoding();
@@ -362,12 +353,14 @@ mod on_device {
         });
     }
 
-    /// An `Accumulate` pass writes what a `Reset` pass of the same modes and draws writes, on
-    /// every device, each mode taken: `Counting` and `Boolean` write the samples their draws pass
-    /// in place of the word, a mode with no draw writes 0, and an offset no mode took keeps its
-    /// bytes.
+    /// Two `Accumulate` passes of one command buffer over words that hold values: a `Counting`
+    /// result adds to its word's low 32 bits, which wrap, its high 32 bits kept; a `Boolean` one ORs
+    /// 1 into it where a sample passed; a mode whose draws pass none, or that has none, and an
+    /// offset no mode took, keep the word. The words of the recordings of the conformance cases
+    /// `visibility-counting-accumulate`, `visibility-counting-accumulate-one-command-buffer` and
+    /// `visibility-boolean-accumulate`, at this target's 64 samples.
     #[test]
-    fn every_device_writes_an_accumulate_pass_s_results_as_a_reset_pass_writes_them() {
+    fn every_device_adds_an_accumulate_pass_s_results_to_its_words() {
         let Some(library) = examples() else {
             return;
         };
@@ -376,13 +369,10 @@ mod on_device {
             let state = state(name, &device, &d);
             let mut buffers = Buffers::new(&device);
             let (positions, colors) = triangles(&device, &mut buffers);
-            let kinds = [
-                VisibilityResultType::Reset,
-                VisibilityResultType::Accumulate,
-            ];
-            let results: Vec<Buffer> = (kinds.iter())
-                .map(|_| buffers.of(&device, &[0xaa; 32]))
-                .collect();
+            const HIGH: u64 = 5 << 32;
+            let start = [100, 5, 7, HIGH | 0xffff_fff8, 0, 2, 3, 0, 9, UNWRITTEN];
+            let bytes: Vec<u8> = start.iter().flat_map(|w: &u64| w.to_le_bytes()).collect();
+            let visibility = buffers.of(&device, &bytes);
             let color = target(
                 &device,
                 PixelFormat::RGBA8Unorm,
@@ -391,56 +381,175 @@ mod on_device {
             let queue = device.new_command_queue(4).expect("a queue");
             let ok = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
             let command_buffer = queue.command_buffer().expect("a command buffer");
-            for (kind, visibility) in kinds.iter().zip(&results) {
+            let (counting, boolean) = (
+                VisibilityResultMode::Counting,
+                VisibilityResultMode::Boolean,
+            );
+            let first = [
+                (counting, 0, Some(WHOLE)),
+                (counting, 8, Some(NONE)),
+                (counting, 16, None),
+                (counting, 24, Some(WHOLE)),
+                (boolean, 32, Some(TOP)),
+                (boolean, 40, Some(TOP)),
+                (boolean, 48, Some(TOP)),
+                (boolean, 56, Some(NONE)),
+                (boolean, 64, None),
+            ];
+            let second = [
+                (counting, 0, Some(TOP)),
+                (counting, 8, None),
+                (boolean, 56, Some(WHOLE)),
+            ];
+            for modes in [&first[..], &second[..]] {
                 let mut d = pass(&color, None);
                 d.visibility_result_buffer = Some(visibility.clone());
-                d.visibility_result_type = *kind;
+                d.visibility_result_type = VisibilityResultType::Accumulate;
                 let mut e = (command_buffer.render_command_encoder(&d))
                     .unwrap_or_else(|error| panic!("{name}: {error}"));
                 ok(e.set_render_pipeline_state(&state));
                 ok(e.set_vertex_buffer(Some(&positions), 0, 0));
                 ok(e.set_vertex_buffer(Some(&colors), 0, 1));
-                ok(e.set_visibility_result_mode(VisibilityResultMode::Counting, 0));
-                ok(e.draw_primitives(PrimitiveType::Triangle, WHOLE, 3, 1, 0));
-                ok(e.set_visibility_result_mode(VisibilityResultMode::Boolean, 8));
-                ok(e.draw_primitives(PrimitiveType::Triangle, TOP, 3, 1, 0));
-                ok(e.set_visibility_result_mode(VisibilityResultMode::Counting, 16));
+                for &(mode, offset, triangle) in modes {
+                    ok(e.set_visibility_result_mode(mode, offset));
+                    if let Some(first) = triangle {
+                        ok(e.draw_primitives(PrimitiveType::Triangle, first, 3, 1, 0));
+                    }
+                }
                 ok(e.set_visibility_result_mode(VisibilityResultMode::Disabled, 0));
                 ok(e.draw_primitives(PrimitiveType::Triangle, WHOLE, 3, 1, 0));
                 e.end_encoding();
             }
             run(name, &command_buffer);
-            let reset = words(&results[0], 4);
-            assert_eq!(
-                reset,
-                [64, 32, 0, UNWRITTEN],
-                "{name}: the Reset pass's words"
-            );
-            assert_eq!(
-                words(&results[1], 4),
-                reset,
-                "{name}: the Accumulate pass's words"
-            );
-            println!("{name}: an Accumulate pass wrote {reset:x?}, as a Reset pass");
+            let want = [196, 5, 7, HIGH | 56, 1, 3, 3, 1, 9, UNWRITTEN];
+            assert_eq!(words(&visibility, 10), want, "{name}: the words");
+            println!("{name}: two Accumulate passes left {want:x?}");
         });
     }
 
-    /// While a mode's query counts the draws, a memory barrier after a draw that wrote memory is
-    /// refused and counted, the encoder as it was; after the next mode set, before its first
-    /// draw, the same barrier runs. The draws store and rasterize nothing, so both words are 0.
+    /// More counts to add than one of the kernel's blocks holds, in one encoder: 150 `Counting`
+    /// modes of an `Accumulate` pass, the k-th of k % 3 draws, over words that hold k. Then a
+    /// `Reset` pass whose modes take offsets again: the word is the sum of its draws, `Disabled`
+    /// between or another offset, or the same mode set twice; and one that goes on from an encoder
+    /// that took offset 8, whose word keeps that encoder's count and adds its own, while offset 0 is
+    /// written anew.
     #[test]
-    fn every_device_refuses_a_memory_barrier_while_a_mode_counts() {
-        let Some(engine) = library(&engine_dir().join("rvc_draw_bases.ll")) else {
+    fn every_device_adds_a_mode_s_count_at_an_offset_taken_before() {
+        const MODES: u64 = 150;
+        let Some(library) = examples() else {
             return;
         };
+        let d = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+        each_device(Label::VisibilityRevisit, |name, _, device| {
+            let state = state(name, &device, &d);
+            let mut buffers = Buffers::new(&device);
+            let (positions, colors) = triangles(&device, &mut buffers);
+            let bytes: Vec<u8> = (0..MODES).flat_map(u64::to_le_bytes).collect();
+            let many = buffers.of(&device, &bytes);
+            let visibility = buffers.of(&device, &[0xaa; 24]);
+            let color = target(
+                &device,
+                PixelFormat::RGBA8Unorm,
+                TextureUsage::RENDER_TARGET,
+            );
+            let queue = device.new_command_queue(4).expect("a queue");
+            let ok = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let encoder = |results: &Buffer, kind, taken: &[u64]| {
+                let mut d = pass(&color, None);
+                d.visibility_result_buffer = Some(results.clone());
+                d.visibility_result_type = kind;
+                d.visibility_offsets_taken = taken.to_vec();
+                let mut encoder = (command_buffer.render_command_encoder(&d))
+                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+                ok(encoder.set_render_pipeline_state(&state));
+                ok(encoder.set_vertex_buffer(Some(&positions), 0, 0));
+                ok(encoder.set_vertex_buffer(Some(&colors), 0, 1));
+                encoder
+            };
+            let draw = |encoder: &mut RenderCommandEncoder, first: u32| {
+                ok(encoder.draw_primitives(PrimitiveType::Triangle, first, 3, 1, 0))
+            };
+            let counting = VisibilityResultMode::Counting;
+            let (reset, accumulate) = (
+                VisibilityResultType::Reset,
+                VisibilityResultType::Accumulate,
+            );
+            let mut e = encoder(&many, accumulate, &[]);
+            for k in 0..MODES {
+                ok(e.set_visibility_result_mode(counting, 8 * k));
+                for _ in 0..k % 3 {
+                    draw(&mut e, TOP);
+                }
+            }
+            e.end_encoding();
+            let mut e = encoder(&visibility, reset, &[]);
+            ok(e.set_visibility_result_mode(counting, 0));
+            draw(&mut e, WHOLE);
+            ok(e.set_visibility_result_mode(VisibilityResultMode::Disabled, 0));
+            draw(&mut e, WHOLE);
+            ok(e.set_visibility_result_mode(counting, 0));
+            draw(&mut e, TOP);
+            ok(e.set_visibility_result_mode(counting, 0));
+            draw(&mut e, TOP);
+            ok(e.set_visibility_result_mode(counting, 8));
+            draw(&mut e, WHOLE);
+            ok(e.set_visibility_result_mode(counting, 0));
+            draw(&mut e, WHOLE);
+            ok(e.set_visibility_result_mode(counting, 8));
+            e.end_encoding();
+            run(name, &command_buffer);
+            let sums: Vec<u64> = (0..MODES).map(|k| k + 32 * (k % 3)).collect();
+            assert_eq!(words(&many, MODES as usize), sums, "{name}: 150 sums");
+            let first = [64 + 32 + 32 + 64, 64, UNWRITTEN];
+            assert_eq!(words(&visibility, 3), first, "{name}: offsets taken again");
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut d = pass(&color, None);
+            d.visibility_result_buffer = Some(visibility.clone());
+            d.visibility_offsets_taken = vec![8];
+            let mut e = (command_buffer.render_command_encoder(&d))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            ok(e.set_render_pipeline_state(&state));
+            ok(e.set_vertex_buffer(Some(&positions), 0, 0));
+            ok(e.set_vertex_buffer(Some(&colors), 0, 1));
+            ok(e.set_visibility_result_mode(counting, 0));
+            draw(&mut e, TOP);
+            ok(e.set_visibility_result_mode(counting, 8));
+            draw(&mut e, TOP);
+            e.end_encoding();
+            run(name, &command_buffer);
+            let second = [32, 64 + 32, UNWRITTEN];
+            assert_eq!(
+                words(&visibility, 3),
+                second,
+                "{name}: going on from an encoder"
+            );
+            println!("{name}: offsets taken again hold {first:x?}, then {second:x?}");
+        });
+    }
+
+    /// A memory barrier after a draw that wrote memory, which ends the rendering, between two draws a
+    /// mode counts: the mode's word is the sum of both, the query that ended early counted. The same
+    /// barrier after a mode set and before its first draw splits no query. The draws that write
+    /// memory rasterize nothing.
+    #[test]
+    fn every_device_counts_a_mode_s_draws_on_both_sides_of_a_memory_barrier() {
+        let (Some(library), Some(engine)) =
+            (examples(), library(&engine_dir().join("rvc_draw_bases.ll")))
+        else {
+            return;
+        };
+        let colored = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
         let mut d = RenderPipelineDescriptor::new(StageSource::Function(FunctionDescriptor::new(
             (engine.function("draw_bases_in_a_vertex_function")).expect("the function"),
         )));
         d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
         d.rasterization_enabled = false;
         each_device(Label::VisibilityBarrier, |name, _, device| {
-            let state = state(name, &device, &d);
+            let writes = state(name, &device, &d);
+            let colored = state(name, &device, &colored);
             let mut buffers = Buffers::new(&device);
+            let (positions, colors) = triangles(&device, &mut buffers);
             let out = buffers.of(&device, &[0u8; 32 * 16]);
             let visibility = buffers.of(&device, &[0xaa; 16]);
             let color = target(
@@ -458,40 +567,46 @@ mod on_device {
             d.visibility_result_buffer = Some(visibility.clone());
             let mut e = (command_buffer.render_command_encoder(&d))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
-            ok(e.set_render_pipeline_state(&state));
-            ok(e.set_vertex_buffer(Some(&out), 0, 0));
+            let write = |e: &mut RenderCommandEncoder| {
+                ok(e.set_render_pipeline_state(&writes));
+                ok(e.set_vertex_buffer(Some(&out), 0, 0));
+                ok(e.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+            };
+            let draw = |e: &mut RenderCommandEncoder, first: u32| {
+                ok(e.set_render_pipeline_state(&colored));
+                ok(e.set_vertex_buffer(Some(&positions), 0, 0));
+                ok(e.set_vertex_buffer(Some(&colors), 0, 1));
+                ok(e.draw_primitives(PrimitiveType::Triangle, first, 3, 1, 0));
+            };
             ok(e.set_visibility_result_mode(counting, 0));
-            ok(e.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
-            assert_eq!(
-                text(e.memory_barrier()),
-                gap(DrawKind::VisibilityResultInterrupt),
-                "{name}: a barrier while the query counts"
-            );
-            ok(e.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+            draw(&mut e, WHOLE);
+            write(&mut e);
+            ok(e.memory_barrier());
+            draw(&mut e, TOP);
+            write(&mut e);
             ok(e.set_visibility_result_mode(counting, 8));
             ok(e.memory_barrier());
-            ok(e.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+            draw(&mut e, WHOLE);
             e.end_encoding();
             run(name, &command_buffer);
             let after = counters.metrics();
+            assert_eq!(words(&visibility, 2), [64 + 32, 64], "{name}: the words");
             assert_eq!(
-                after.visibility_interrupts_refused - before.visibility_interrupts_refused,
+                after.visibility_query_splits - before.visibility_query_splits,
                 1,
-                "{name}: the refusal counted"
+                "{name}: the query that ended early"
             );
-            assert_eq!(words(&visibility, 2), [0, 0], "{name}: the words");
-            println!("{name}: a memory barrier refused while a mode counted, run before one");
+            println!("{name}: a mode counted 96 samples across a memory barrier");
         });
     }
 
-    /// While a mode's query counts the draws, a draw that reads its pass's attachment through a
-    /// texture, which ends the rendering first (a move to the feedback layout, or a copy into the
-    /// attachment's shadow), is refused and counted; after the next mode set it draws, ending the
-    /// rendering before its query begins. A read in place, on a device without the loop whose
-    /// target takes the input usage, ends nothing, so it draws while the query counts, and its
-    /// samples count in that query's word.
+    /// A draw that reads its pass's attachment through a texture, which ends the rendering first (a
+    /// move to the feedback layout, or a copy into the attachment's shadow), after a draw a mode
+    /// counts: the mode's word is the sum of both, the query that ended early counted; as a mode's
+    /// first draw it splits none. A read in place, on a device without the loop whose target takes
+    /// the input usage, ends nothing.
     #[test]
-    fn every_device_refuses_an_attachment_read_while_a_mode_counts() {
+    fn every_device_counts_a_mode_s_draws_on_both_sides_of_an_attachment_read() {
         let Some(library) = examples() else {
             return;
         };
@@ -509,7 +624,7 @@ mod on_device {
             let in_place = !device.core().feedback_loop && color.takes_input();
             let queue = device.new_command_queue(4).expect("a queue");
             let counters = device.counters();
-            let before = counters.metrics().visibility_interrupts_refused;
+            let before = counters.metrics().visibility_query_splits;
             let ok = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
             let counting = VisibilityResultMode::Counting;
             let command_buffer = queue.command_buffer().expect("a command buffer");
@@ -524,35 +639,19 @@ mod on_device {
             ok(e.set_visibility_result_mode(counting, 0));
             ok(e.draw_primitives(PrimitiveType::Triangle, WHOLE, 3, 1, 0));
             ok(e.set_render_pipeline_state(&own));
-            let read = |e: &mut RenderCommandEncoder| {
-                text(e.draw_primitives(PrimitiveType::Triangle, WHOLE, 3, 1, 0))
-            };
-            let want = match in_place {
-                true => text(Ok(())),
-                false => gap(DrawKind::VisibilityResultInterrupt),
-            };
-            assert_eq!(read(&mut e), want, "{name}: a read while the query counts");
+            ok(e.draw_primitives(PrimitiveType::Triangle, TOP, 3, 1, 0));
             ok(e.set_visibility_result_mode(counting, 8));
-            assert_eq!(
-                read(&mut e),
-                text(Ok(())),
-                "{name}: a read before the query begins"
-            );
+            ok(e.draw_primitives(PrimitiveType::Triangle, WHOLE, 3, 1, 0));
             e.end_encoding();
             run(name, &command_buffer);
-            let refusals = counters.metrics().visibility_interrupts_refused - before;
-            let (count, words_want) = match in_place {
-                true => (0, [128, 64]),
-                false => (1, [64, 64]),
-            };
-            assert_eq!(refusals, count, "{name}: the refusals counted");
-            assert_eq!(words(&visibility, 2), words_want, "{name}: the words");
-            match in_place {
-                true => println!("{name}: an attachment read in place while a mode counted"),
-                false => println!(
-                    "{name}: an attachment read refused while a mode counted, run before one"
-                ),
-            }
+            let splits = counters.metrics().visibility_query_splits - before;
+            assert_eq!(words(&visibility, 2), [64 + 32, 64], "{name}: the words");
+            assert_eq!(
+                splits,
+                u64::from(!in_place),
+                "{name}: the queries that ended early"
+            );
+            println!("{name}: a mode counted 96 samples across an attachment read, {splits} split");
         });
     }
 }

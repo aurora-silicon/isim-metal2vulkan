@@ -1,8 +1,8 @@
 //! The live AGX compiler's transports (`crate::agx_compiler`): a server's socket, then a process;
 //! and its table of compiles: deferred, waited for, or started ahead, each request asked once.
 use crate::agx_compiler::{
-    ahead, ahead_places, answer, ask_with, asking, deferred, deferring, prefetch_message,
-    prefetch_to, ready, refusal, Answer, Waker,
+    ahead, ahead_places, answer, ask_with, asking, complaint, deferred, deferring,
+    prefetch_message, prefetch_to, ready, refusal, usable, Answer, Waker, ACCEPT_LIMIT,
 };
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
@@ -133,6 +133,26 @@ fn a_prefetch_names_the_library_and_the_driver_s_forms() {
     // no server: nothing happens
     prefetch_to(&dir.join("gone.sock"), None, library);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_long_list_of_forms_is_kept_and_a_bad_one_is_named() {
+    // more than 256 bytes, which was once the limit: the list of a driver of December 2026
+    let long = [&b"ISR1 ISR2"[..], &b" MP512".repeat(60)].concat();
+    assert!(long.len() > 256 && long.len() <= ACCEPT_LIMIT);
+    assert_eq!(complaint(&long), None);
+    assert_eq!(usable(long.clone()), Some(long.clone()));
+    let message = prefetch_message(Some(&long), &[]);
+    assert_eq!(message[8..12], (long.len() as u32).to_le_bytes());
+    assert_eq!(message[12..], long[..]);
+    // too long, empty, or without a feature: each is named, and only the last one is sent
+    let over = vec![b'A'; ACCEPT_LIMIT + 1];
+    assert!(complaint(&over).unwrap().contains("1025 bytes"));
+    assert_eq!(usable(over), None);
+    assert!(complaint(b"").is_some());
+    assert_eq!(usable(Vec::new()), None);
+    assert!(complaint(b"ISR1 ISR2").is_some());
+    assert_eq!(usable(b"ISR1 ISR2".to_vec()), Some(b"ISR1 ISR2".to_vec()));
 }
 
 fn take(request: &[u8], reply: &[u8]) -> bool {

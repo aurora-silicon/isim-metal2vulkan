@@ -4,7 +4,7 @@
 //!
 //! One dispatch is, in order: the save program's draw, where the function reads the imageblock; the
 //! rendering's end, which stores every attachment, the private imageblock word's too; a barrier;
-//! the kernel, one threadgroup for each tile of the pass; a barrier; the rendering again, which
+//! the kernel, one threadgroup for each tile in each layer of the pass; a barrier; the rendering again, which
 //! loads them; and the restore program's draw, where the function writes the imageblock. The
 //! barriers order all commands, so the second rendering's vertex work waits for the first's
 //! fragments.
@@ -21,10 +21,10 @@ pub(crate) struct Memory {
     /// The frames of the last two dispatches. A dispatch takes the older one, whose restore
     /// program ran in a rendering before the current one.
     frames: [Option<Arc<memory::Block>>; 2],
-    /// Each tile's threadgroup memory, which lasts for the pass, from the first dispatch of a
-    /// function with some.
+    /// Each tile's threadgroup memory, which lasts for the pass, from the first dispatch or draw of
+    /// a function with some.
     threadgroup: Option<Arc<memory::Block>>,
-    /// A dispatch stored into it.
+    /// It holds what the pass's tiles do: a dispatch stored into it, or a draw had it cleared.
     stored: bool,
     /// The rendering ended and began again where past the pass's edge its tiles then hold something
     /// else ([`edge_lost`]).
@@ -36,90 +36,83 @@ pub(crate) struct Memory {
 struct Grid {
     /// The parameter words (tile_air.py's `TILE_W` and on).
     words: Vec<u32>,
-    tiles: [u32; 2],
-    /// The bytes of the frame, and of every tile's threadgroup memory.
+    /// The threadgroups of the kernel's dispatch: the tiles across and down, and the layers.
+    tiles: [u32; 3],
+    /// The bytes of the frame, and of every tile's threadgroup memory, of all layers.
     frame: u32,
     threadgroup: u32,
 }
 
 /// Whether a pass of `area` has partial tiles.
-fn partial(area: [u32; 2], side: u32) -> bool {
-    area.iter().any(|&n| n % side != 0)
+fn partial(area: [u32; 2], tile: [u32; 2]) -> bool {
+    area.iter().zip(tile).any(|(&n, side)| n % side != 0)
 }
 
 /// Whether past the edge of a pass of `area` its tiles read otherwise once its rendering has ended
 /// and begun again, which loads every attachment: zero is what a colour reads there then where
 /// every attachment ends with the pass, and before it `start`. What it reads beside a `larger`
 /// attachment is not known.
-fn edge_lost(area: [u32; 2], side: u32, start: &[u32; 32], larger: bool) -> bool {
-    partial(area, side) && (larger || *start != [0; 32])
+fn edge_lost(area: [u32; 2], tile: [u32; 2], start: &[u32; 32], larger: bool) -> bool {
+    partial(area, tile) && (larger || *start != [0; 32])
 }
 
 /// Whether what tiles of a rendering of `reach` ([`Pass::reach`]) hold past its edge is not known:
 /// the last of them are partial, and an attachment, one of `extents`, goes on there.
-fn edge_unknown(reach: [u32; 2], side: u32, extents: impl IntoIterator<Item = [u32; 2]>) -> bool {
-    partial(reach, side) && extents.into_iter().any(|extent| extent != reach)
+fn edge_unknown(reach: [u32; 2], tile: [u32; 2], extents: impl IntoIterator<Item = [u32; 2]>) -> bool {
+    partial(reach, tile) && extents.into_iter().any(|extent| extent != reach)
+}
+
+/// How many tiles of size `tile` a pass of `area` has across and down.
+fn tiles(area: [u32; 2], tile: [u32; 2]) -> [u32; 2] {
+    [area[0].div_ceil(tile[0]), area[1].div_ceil(tile[1])]
 }
 
 /// Where words 8 and 9 (`MEMORY` and `LOAD`) are.
 const LOAD: usize = 9;
 
 impl Grid {
-    /// The dispatch of `threads` over a pass of `area` pixels in tiles of `side` that reserve
-    /// `reserved` bytes of threadgroup memory, with the encoder's threadgroup `arguments`.
+    /// The dispatch of `threads` over a pass of `area` pixels and `layers` in tiles of size `tile`
+    /// that reserve `reserved` bytes of threadgroup memory, with the encoder's threadgroup
+    /// `arguments`.
     ///
     /// Err: why it does not run.
     fn of(
         layout: &TileLayout,
-        area: [u32; 2],
-        (side, reserved): (u32, u32),
+        (area, layers): ([u32; 2], u32),
+        (tile, reserved): ([u32; 2], u32),
         threads: [u32; 2],
         arguments: Option<&TileArguments>,
     ) -> Result<Grid, &'static str> {
-        if layout.matches && threads != [side; 2] {
+        if layout.matches && threads != tile {
             return Err("dispatchThreadsPerTile: threadsPerTile is not the pass's tile size, \
                         which the state's threadgroupSizeMatchesTileSize asks for");
         }
-        if threads.iter().any(|&n| n == 0 || n > side) {
+        if threads.iter().zip(tile).any(|(&n, side)| n == 0 || n > side) {
             return Err("dispatchThreadsPerTile: threadsPerTile is empty or past the pass's tile size");
         }
-        // A tile has one threadgroup whatever its size, so threads stand `side` apart from tile to
-        // tile; what Metal then counts as the grid's threads is not known.
-        if layout.counts_threads && threads != [side; 2] {
+        // A tile has one threadgroup whatever its size, so threads stand a tile's side apart from
+        // tile to tile; what Metal then counts as the grid's threads is not known.
+        if layout.counts_threads && threads != tile {
             return Err("dispatchThreadsPerTile: a tile function with a threadgroup barrier and a \
                         threads_per_grid argument, and threadsPerTile below the pass's tile size");
         }
-        let tiles = area.map(|n| n.div_ceil(side));
-        let mut words = vec![side, side, tiles[0], tiles[1], area[0], area[1], threads[0], threads[1]];
+        let [across, down] = tiles(area, tile);
+        let mut words = [tile, [across, down], area, threads].concat();
         words.extend([reserved, 0]);
-        let mut taken: Vec<[u32; 2]> = Vec::new();
-        for &slot in &layout.arguments {
-            let [length, offset] = arguments.map_or([0; 2], |a| a[slot as usize]);
-            if length == 0 {
-                return Err("dispatchThreadsPerTile: a threadgroup argument has no memory \
-                            (setThreadgroupMemoryLength:offset:atIndex:)");
-            }
-            let end = offset.checked_add(length).filter(|&end| end <= reserved);
-            let Some(end) = end.filter(|_| (length | offset) % 16 == 0) else {
-                return Err("dispatchThreadsPerTile: a threadgroup argument is outside the pass's \
-                            threadgroupMemoryLength or not in steps of 16 bytes");
-            };
-            if taken.iter().any(|&[from, to]| offset < to && from < end) {
-                return Err("dispatchThreadsPerTile: two threadgroup arguments share memory");
-            }
-            taken.push([offset, end]);
-            words.extend([length, offset]);
-        }
-        let count = u64::from(tiles[0]) * u64::from(tiles[1]);
-        let bytes = |each: u64| u32::try_from(count * each).ok().filter(|&n| n <= 1 << 31);
-        let pixel = u64::from(side) * u64::from(side) * u64::from(layout.pixel_bytes);
-        let each = if layout.arguments.is_empty() { 0 } else { reserved };
-        let (Some(frame), Some(threadgroup)) = (bytes(pixel), bytes(u64::from(each))) else {
+        words.extend(places(&layout.arguments, reserved, arguments)?.into_iter().flatten());
+        let count = u64::from(across) * u64::from(down) * u64::from(layers);
+        let bytes = |each: u64| (count.checked_mul(each)).and_then(|n| u32::try_from(n).ok()).filter(|&n| n <= 1 << 31);
+        let pixels = u64::from(tile[0]) * u64::from(tile[1]) * u64::from(layout.pixel_bytes);
+        let threadgroup = match layout.arguments.is_empty() {
+            true => 0,
+            false => bytes(u64::from(reserved)).ok_or(MEMORY_LIMIT)?,
+        };
+        let Some(frame) = bytes(pixels) else {
             return Err("dispatchThreadsPerTile: a tile function's memory for this pass passes 2 GiB");
         };
         Ok(Grid {
             words,
-            tiles,
+            tiles: [across, down, layers],
             frame,
             threadgroup,
         })
@@ -128,6 +121,57 @@ impl Grid {
     fn bytes(&self) -> Vec<u8> {
         self.words.iter().flat_map(|word| word.to_le_bytes()).collect()
     }
+}
+
+/// The length and offset of each of a function's threadgroup `slots` in the `reserved` bytes a tile
+/// has, as the encoder's `arguments` place them.
+///
+/// Err: why the function does not run with them.
+fn places(
+    slots: &[u32],
+    reserved: u32,
+    arguments: Option<&TileArguments>,
+) -> Result<Vec<[u32; 2]>, &'static str> {
+    let mut taken: Vec<[u32; 2]> = Vec::new();
+    for &slot in slots {
+        let [length, offset] = arguments.map_or([0; 2], |a| a[slot as usize]);
+        if length == 0 {
+            return Err("a threadgroup argument has no memory (setThreadgroupMemoryLength:offset:atIndex:)");
+        }
+        let end = offset.checked_add(length).filter(|&end| end <= reserved);
+        let Some(end) = end.filter(|_| (length | offset) % 16 == 0) else {
+            return Err("a threadgroup argument is outside the pass's threadgroupMemoryLength or not in \
+                        steps of 16 bytes");
+        };
+        if taken.iter().any(|&[from, length]| offset < from + length && from < end) {
+            return Err("two threadgroup arguments share memory");
+        }
+        taken.push([offset, length]);
+    }
+    Ok(taken.into_iter().map(|[offset, length]| [length, offset]).collect())
+}
+
+const MEMORY_LIMIT: &str = "the threadgroup memory of the pass's tiles passes 2 GiB";
+
+/// The bytes of the threadgroup memory of all `tiles` of a pass that reserves `reserved` in each.
+fn memory_bytes(tiles: [u32; 2], reserved: u32) -> Result<u32, &'static str> {
+    let bytes = u64::from(tiles[0]) * u64::from(tiles[1]) * u64::from(reserved);
+    (u32::try_from(bytes).ok().filter(|&n| n <= 1 << 31))
+        .ok_or(MEMORY_LIMIT)
+}
+
+/// The constant buffer of a fragment function with threadgroup arguments (tile_draw.py's `SHIFT_X`
+/// and on): log2 of the tile's width, the tiles across the pass, the bytes of one tile's memory,
+/// log2 of its height, then the address of each argument's place in the first tile's, which starts
+/// at `address`.
+fn memory_words(
+    (tile, across, reserved): ([u32; 2], u32, u32),
+    address: u64,
+    places: &[[u32; 2]],
+) -> Vec<u8> {
+    let head = [tile[0].ilog2(), across, reserved, tile[1].ilog2()].into_iter().flat_map(u32::to_le_bytes);
+    let addresses = places.iter().map(|&[_, offset]| address + u64::from(offset));
+    head.chain(addresses.flat_map(u64::to_le_bytes)).collect()
 }
 
 /// The start of `block`, bound as a buffer.
@@ -184,20 +228,30 @@ impl RenderCommandEncoder {
 
     /// Err: the state set is a tile function that runs as a draw and writes memory, where what the
     /// threads past the pass's edge read is not known, or no longer what the pass started with.
+    ///
+    /// One that writes memory where only its code shows it runs there, and the log says so once:
+    /// most of an application's passes have partial tiles, and whether it stores anything that
+    /// depends on what those threads read is not known (suite `tile_edges_argument`).
     pub(super) fn tile_start_kept(&self) -> Result<(), Error> {
-        if !self.base.as_ref().is_some_and(|state| state.native_stores()) {
+        let state = self.base.as_ref();
+        let named = state.is_some_and(|state| state.native_stores());
+        if !named && !state.is_some_and(|state| state.native_unnamed_stores()) {
             return Ok(());
         }
-        if edge_unknown(self.pass.reach, self.pass.tile().0, self.extents()) {
-            return Err(refused(
-                "dispatchThreadsPerTile: a tile function without a threadgroup barrier that writes memory, in a pass whose last tiles are partial, where an attachment goes on past them",
-            ));
+        let call = if edge_unknown(self.pass.reach, self.pass.tile().0, self.extents()) {
+            "dispatchThreadsPerTile: a tile function without a threadgroup barrier that writes memory, in a pass whose last tiles are partial, where an attachment goes on past them"
+        } else if self.pass.native.as_ref().is_some_and(|native| native.memory.edge_lost) {
+            "dispatchThreadsPerTile: a tile function without a threadgroup barrier that writes memory, after one with a barrier or another interruption of the pass, with partial tiles and a clear colour other than zero or an attachment larger than the pass"
+        } else {
+            return Ok(());
+        };
+        if named {
+            return Err(refused(call));
         }
-        if self.pass.native.as_ref().is_some_and(|native| native.memory.edge_lost) {
-            return Err(refused(
-                "dispatchThreadsPerTile: a tile function without a threadgroup barrier that writes memory, after one with a barrier or another interruption of the pass, with partial tiles and a clear colour other than zero or an attachment larger than the pass",
-            ));
-        }
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            eprintln!("mtlvk: runs, though what it reads past the pass's edge is not known: {call} through an argument buffer");
+        });
         Ok(())
     }
 
@@ -214,17 +268,14 @@ impl RenderCommandEncoder {
         if let Some(kind) = self.refused {
             return Err(Error::Unsupported(Gap::Draw { kind }));
         }
-        if self.results.counting() {
-            return Err(self.interrupt_refused());
-        }
-        if self.pass.layers > 1 || self.pass.samples != vk::SampleCountFlags::TYPE_1 {
+        if self.pass.layers > 1 && !tile.layout.layered {
             return Err(refused(
-                "dispatchThreadsPerTile: a tile function with a threadgroup barrier in a layered or multisampled pass",
+                "dispatchThreadsPerTile: a tile function with a threadgroup barrier, compiled for one layer, in a layered pass",
             ));
         }
         // The threads past the pass's edge read imageblock memory too, which the kernel has to know.
-        let side = self.pass.tile().0;
-        if tile.layout.reads && partial(self.pass.area, side) {
+        let size = self.pass.tile().0;
+        if tile.layout.reads && partial(self.pass.area, size) {
             if !tile.layout.edges {
                 return Err(refused(
                     "dispatchThreadsPerTile: a tile function with a threadgroup barrier that reads the imageblock in a pass whose last tiles are partial, where it may read what it wrote or a colour format whose clear value is not known",
@@ -250,8 +301,8 @@ impl RenderCommandEncoder {
         }
         let memory = self.threadgroup_memory.as_deref();
         let arguments = memory.and_then(|memory| memory.tile.as_ref());
-        let mut grid = Grid::of(&tile.layout, self.pass.area, self.pass.tile(), threads, arguments)
-            .map_err(refused)?;
+        let area = (self.pass.area, self.pass.layers.max(1));
+        let mut grid = Grid::of(&tile.layout, area, self.pass.tile(), threads, arguments).map_err(refused)?;
         // Every allocation is made before anything is recorded.
         let frame = self.tile_frame(grid.frame)?;
         let threadgroup = match grid.threadgroup {
@@ -273,10 +324,11 @@ impl RenderCommandEncoder {
         let held = (placed(&frame), grid.frame);
 
         // The app's visibility result counts no pixel of these draws.
+        self.results_paused()?;
         let counted = self.results.hold();
         self.rendering();
         let drawn = match tile.layout.reads {
-            true => self.draw_helper(side, words, held),
+            true => self.draw_helper(size, words, held),
             false => Ok(()),
         };
         let ran = drawn.and_then(|()| {
@@ -287,12 +339,74 @@ impl RenderCommandEncoder {
             // SAFETY: the encoder's state holds the borrow until the app's is back below.
             let lent = unsafe { self.building().lend_render_pipeline(restore) };
             self.set_base(lent);
-            let drawn = self.draw_helper(side, words, held);
+            let drawn = self.draw_helper(size, words, held);
             self.set_base(state.clone());
             drawn
         });
         self.results.resume(counted);
         ran
+    }
+
+    /// Before a draw of `call` under a state or threadgroup arguments no draw took yet: where the
+    /// state's fragment function has threadgroup arguments, binds what it finds its tile's memory
+    /// through ([`TILE_MEMORY_SLOT`]). That memory is the one the pass's tile functions fill, and
+    /// starts as zero: a draw that reads it before any of them ends the rendering to clear it.
+    ///
+    /// Err: [`Error::Vulkan`] of `draw` naming what does not run. The draw is not recorded.
+    pub(super) fn set_tile_memory(&mut self, call: Call<'_>) -> Result<(), Error> {
+        let state = self.base.as_ref().filter(|state| state.inner.compiled.tile_arguments.is_some());
+        let Some(compiled) = state.map(|state| Arc::clone(&state.inner.compiled)) else {
+            self.tile_memory_set = true;
+            return Ok(());
+        };
+        let slots = compiled.tile_arguments.as_deref().unwrap_or_default();
+        if matches!(call, Call::Commands { .. }) {
+            return Err(refused(
+                "draw: an indirect command buffer with a fragment function that has threadgroup arguments",
+            ));
+        }
+        if self.pass.layers > 1 {
+            return Err(refused(
+                "draw: a fragment function with threadgroup arguments in a layered pass",
+            ));
+        }
+        let (tile, reserved) = self.pass.tile();
+        let arguments = self.threadgroup_memory.as_deref().and_then(|memory| memory.tile.as_ref());
+        let places = places(slots, reserved, arguments).map_err(refused)?;
+        let tiles = tiles(self.pass.area, tile);
+        let bytes = memory_bytes(tiles, reserved).map_err(refused)?;
+        let held = self.tile_memory().threadgroup.clone();
+        let block = match (held, self.tile_memory().stored) {
+            (Some(block), true) => block,
+            (held, _) => {
+                let block = match held {
+                    Some(block) => block,
+                    None => self.tile_block(bytes)?,
+                };
+                let (command, (buffer, offset)) = (self.command, block.memory.range(0));
+                self.interrupt(false, |building, core| {
+                    // SAFETY: the command buffer records outside any rendering and keeps the block,
+                    // of `bytes`, a multiple of 16, at least, which no command stored into yet.
+                    unsafe {
+                        core.device.cmd_fill_buffer(command, buffer, offset, u64::from(bytes), 0)
+                    };
+                    let command = building.ordered_command()?;
+                    building.barrier(command, Reach::Commands, Metric::OtherBarriers);
+                    Ok(())
+                })?;
+                let memory = self.tile_memory();
+                (memory.threadgroup, memory.stored) = (Some(Arc::clone(&block)), true);
+                self.changed();
+                block
+            }
+        };
+        let words = memory_words((tile, tiles[0], reserved), block.memory.address, &places);
+        let placed = self.building().write_ring_constant(&words)?;
+        self.tables[FRAGMENT].buffers[TILE_MEMORY_SLOT as usize] =
+            Bound::Bytes(placed, words.len() as u32, 0);
+        self.rebound(crate::lane::VB);
+        self.tile_memory_set = true;
+        Ok(())
     }
 
     fn tile_memory(&mut self) -> &mut Memory {
@@ -325,7 +439,7 @@ impl RenderCommandEncoder {
     /// the parameter words and the frame.
     fn draw_helper(
         &mut self,
-        side: u32,
+        size: [u32; 2],
         words: (Placed, u32),
         frame: (Placed, u32),
     ) -> Result<(), Error> {
@@ -334,7 +448,7 @@ impl RenderCommandEncoder {
         own.buffers[1] = Bound::Bytes(frame.0, frame.1, 0);
         let app = self.tile.replace(own);
         let memory = self.threadgroup_memory.take();
-        let drawn = self.with_tile(|e| e.draw_tiles([side; 2]));
+        let drawn = self.with_tile(|e| e.draw_tiles(size));
         self.threadgroup_memory = memory;
         self.tile = app;
         drawn
@@ -408,7 +522,7 @@ impl RenderCommandEncoder {
                     encoder.set_threadgroup_memory_length(argument[0], index)?;
                 }
                 encoder.set_compute_pipeline_state(&tile.kernel)?;
-                encoder.dispatch_threadgroups([grid.tiles[0], grid.tiles[1], 1], [width, height, 1])
+                encoder.dispatch_threadgroups(grid.tiles, [width, height, 1])
             })();
         }
         building = encoder.release();
@@ -443,6 +557,7 @@ mod tests {
             arguments: arguments.to_vec(),
             pixel_bytes: 9,
             edges: false,
+            layered: true,
         }
     }
 
@@ -457,9 +572,10 @@ mod tests {
             ([64, 49], &clear, false, true),
             ([47, 32], &zero, true, true),
         ] {
-            assert_eq!(edge_lost(area, 32, start, larger), lost, "{area:?}");
+            assert_eq!(edge_lost(area, [32, 32], start, larger), lost, "{area:?}");
         }
-        assert!(partial([48, 32], 32) && !partial([48, 32], 16));
+        assert!(partial([48, 32], [32, 32]) && !partial([48, 32], [16, 16]));
+        assert!(!partial([64, 48], [32, 16]) && partial([48, 32], [32, 16]) && partial([64, 40], [32, 16]));
     }
 
     #[test]
@@ -473,25 +589,63 @@ mod tests {
             (whole, vec![whole, [128, 128]], false), // renderTargetWidth: 47, 49 of one size
             (whole, vec![whole], false),
         ] {
-            assert_eq!(edge_unknown(reach, 32, extents.clone()), unknown, "{reach:?} {extents:?}");
+            assert_eq!(edge_unknown(reach, [32, 32], extents.clone()), unknown, "{reach:?} {extents:?}");
         }
     }
 
     #[test]
     fn a_grid_covers_the_pass_in_whole_tiles() {
-        let grid = Grid::of(&layout(true, &[]), [70, 48], (32, 0), [32, 32], None).unwrap();
+        let grid = Grid::of(&layout(true, &[]), ([70, 48], 1), ([32, 32], 0), [32, 32], None).unwrap();
         assert_eq!(grid.words, [32, 32, 3, 2, 70, 48, 32, 32, 0, 0]);
-        assert_eq!((grid.tiles, grid.frame, grid.threadgroup), ([3, 2], 6 * 1024 * 9, 0));
+        assert_eq!((grid.tiles, grid.frame, grid.threadgroup), ([3, 2, 1], 6 * 1024 * 9, 0));
         // threadsPerTile below the tile: the same tiles and frame.
-        let part = Grid::of(&layout(false, &[]), [70, 48], (32, 0), [8, 4], None).unwrap();
-        assert_eq!((part.words[6], part.words[7], part.tiles), (8, 4, [3, 2]));
+        let part = Grid::of(&layout(false, &[]), ([70, 48], 1), ([32, 32], 0), [8, 4], None).unwrap();
+        assert_eq!((part.words[6], part.words[7], part.tiles), (8, 4, [3, 2, 1]));
         let counts = TileLayout { counts_threads: true, ..layout(false, &[]) };
-        assert!(Grid::of(&counts, [70, 48], (32, 0), [8, 4], None).is_err());
-        assert!(Grid::of(&counts, [70, 48], (32, 0), [32, 32], None).is_ok());
+        assert!(Grid::of(&counts, ([70, 48], 1), ([32, 32], 0), [8, 4], None).is_err());
+        assert!(Grid::of(&counts, ([70, 48], 1), ([32, 32], 0), [32, 32], None).is_ok());
         for (matches, threads) in [(true, [16, 32]), (false, [33, 1]), (false, [0, 4])] {
-            assert!(Grid::of(&layout(matches, &[]), [70, 48], (32, 0), threads, None).is_err());
+            assert!(Grid::of(&layout(matches, &[]), ([70, 48], 1), ([32, 32], 0), threads, None).is_err());
         }
-        assert!(Grid::of(&layout(true, &[]), [16384, 16384], (32, 0), [32, 32], None).is_err());
+        assert!(Grid::of(&layout(true, &[]), ([16384, 16384], 1), ([32, 32], 0), [32, 32], None).is_err());
+        // A pass with four samples a pixel, whose layout counts the bytes of all of them.
+        let wide = Grid::of(&layout(true, &[]), ([70, 40], 1), ([32, 16], 0), [32, 16], None).unwrap();
+        assert_eq!(wide.words, [32, 16, 3, 3, 70, 40, 32, 16, 0, 0]);
+        assert_eq!((wide.tiles, wide.frame), ([3, 3, 1], 9 * 512 * 9));
+        for threads in [[16, 32], [32, 32], [16, 16]] {
+            assert!(Grid::of(&layout(true, &[]), ([70, 40], 1), ([32, 16], 0), threads, None).is_err());
+        }
+        assert!(Grid::of(&layout(false, &[]), ([70, 40], 1), ([32, 16], 0), [16, 32], None).is_err());
+        assert!(Grid::of(&layout(false, &[]), ([70, 40], 1), ([32, 16], 0), [32, 8], None).is_ok());
+    }
+
+    #[test]
+    fn every_layer_has_a_frame_and_memory_of_its_own() {
+        let mut arguments = [[0; 2]; 31];
+        arguments[0] = [256, 0];
+        let of = |area| Grid::of(&layout(true, &[0]), area, ([32, 32], 512), [32, 32], Some(&arguments));
+        let (one, six) = (of(([70, 48], 1)).unwrap(), of(([70, 48], 6)).unwrap());
+        assert_eq!((one.tiles, six.tiles), ([3, 2, 1], [3, 2, 6]));
+        assert_eq!((six.frame, six.threadgroup), (6 * one.frame, 6 * one.threadgroup));
+        // The programs count from their layer's own part: the same words.
+        assert_eq!(six.words, one.words);
+        assert!(of(([4096, 4096], 14)).is_ok() && of(([4096, 4096], 15)).is_err());
+    }
+
+    #[test]
+    fn a_fragment_function_finds_its_tiles_memory() {
+        let mut arguments = [[0; 2]; 31];
+        (arguments[5], arguments[2]) = ([16, 4096], [4096, 0]);
+        let held = places(&[5, 2], 8192, Some(&arguments)).unwrap();
+        assert_eq!(held, [[16, 4096], [4096, 0]]);
+        assert!(places(&[5, 2], 4096, Some(&arguments)).is_err());
+        assert!(places(&[5], 0, Some(&arguments)).is_err()); // a pass that reserves none
+        let words = memory_words(([32, 16], 3, 8192), 0x1_0000_0100, &held);
+        let (head, addresses) = words.split_at(16);
+        assert_eq!(head, [5u32, 3, 8192, 4].map(u32::to_le_bytes).as_flattened());
+        assert_eq!(addresses, [0x1_0000_1100u64, 0x1_0000_0100].map(u64::to_le_bytes).as_flattened());
+        assert_eq!(memory_bytes([3, 4], 8192), Ok(12 * 8192));
+        assert!(memory_bytes([1024, 1024], 32768).is_err());
     }
 
     #[test]
@@ -499,7 +653,7 @@ mod tests {
         let of = |first: [u32; 2], second: [u32; 2]| {
             let mut arguments = [[0; 2]; 31];
             (arguments[0], arguments[5]) = (first, second);
-            Grid::of(&layout(true, &[0, 5]), [32, 16], (16, 4096), [16, 16], Some(&arguments))
+            Grid::of(&layout(true, &[0, 5]), ([32, 16], 1), ([16, 16], 4096), [16, 16], Some(&arguments))
         };
         let grid = of([1024, 0], [3072, 1024]).unwrap();
         assert_eq!(grid.words[8..], [4096, 0, 1024, 0, 3072, 1024]);
@@ -514,7 +668,7 @@ mod tests {
         ] {
             assert!(of(first, second).is_err());
         }
-        let none = Grid::of(&layout(true, &[0]), [32, 16], (16, 4096), [16, 16], None);
+        let none = Grid::of(&layout(true, &[0]), ([32, 16], 1), ([16, 16], 4096), [16, 16], None);
         assert!(none.is_err());
     }
 }

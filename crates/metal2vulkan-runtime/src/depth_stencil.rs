@@ -201,6 +201,17 @@ impl BitDraws {
         self.len += 1;
     }
 
+    /// The one of [`draws`](Self::draws) whose samples that pass the tests are the draw's, which a
+    /// `Counting` visibility result counts: the last where it alone writes depth, as a fragment of
+    /// the draw is tested against the depth an earlier one of it wrote; else the first, which keeps
+    /// every fragment under the draw's tests.
+    pub(crate) fn counted(&self) -> usize {
+        match self.draws[self.len - 1].bit == EVERY_FRAGMENT {
+            true => self.len - 1,
+            false => 0,
+        }
+    }
+
     /// The draws, in order: at least one.
     pub(crate) fn draws(&self) -> &[BitDraw] {
         &self.draws[..self.len]

@@ -17,6 +17,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// The interface slot of Apple's indirect-command-buffer table (driver slot 49 of a kernel that encodes
 /// indirect command buffers, tests/metal/native/icb_layout.md): no Metal buffer slot, so nothing an app binds.
 pub(crate) const ICB_TABLE_SLOT: u32 = 49;
+/// The bytes of that table a kernel may read by itself: its head, two addresses. A recipe that preloads them
+/// into uniforms has the slot with [`BOUNDS`], and these are the bounds.
+pub(crate) const ICB_TABLE_BYTES: u64 = 16;
 /// The GPU address of the table the embedder keeps for those kernels (0: none yet).
 static ICB_TABLE: AtomicU64 = AtomicU64::new(0);
 
@@ -104,15 +107,25 @@ const MAX_IMAGEBLOCK_SAMPLE: u8 = 32;
 pub(crate) const NATIVE_IMAGEBLOCK_SIDE: u32 = 32;
 const HEADER: usize = 94;
 
+/// Whether the code of a target of Apple's compiler traces rays with RIA3, the runtime of the M5's
+/// encoding, or with RIA1. `None` for a target no driver of ours takes. A Max runs the Pro's.
+pub(crate) fn ria3(target: &[u8]) -> Option<bool> {
+    match target {
+        b"g17g" | b"g17s" => Some(true),
+        b"g15g" | b"g15s" | b"g16g" | b"g17p" => Some(false),
+        _ => None,
+    }
+}
+
 /// Whether the rays of a kernel for `chip` trace instance structures, by its SCS driver bytes per
 /// thread. The recipe does not carry the compiler's answer (GPU_LD_MD field 35), and the worker
 /// admits each size with one answer only (`inspect` in tests/metal/native/compute.py): RIA3's 40
 /// and 244 bytes and RIA1's 72 and 276 without instances, RIA3's 72 and RIA1's 92 with. `None`
 /// for any other.
 fn instancing(chip: &[u8], driver_bytes: u32) -> Option<bool> {
-    match (chip, driver_bytes) {
-        (b"g17s", 40 | 244) | (b"g15s" | b"g16g" | b"g17p", 72 | 276) => Some(false),
-        (b"g17s", 72) | (b"g15s" | b"g16g" | b"g17p", 92) => Some(true),
+    match (ria3(chip)?, driver_bytes) {
+        (true, 40 | 244) | (false, 72 | 276) => Some(false),
+        (true, 72) | (false, 92) => Some(true),
         _ => None,
     }
 }
@@ -233,7 +246,7 @@ impl Plan {
             let half = |at: usize| Some(usize::from(u16::from_le_bytes(leaf.get(at..at + 2)?.try_into().ok()?)));
             let (count, literal) = (half(10)?, half(12)?);
             // (RIA3, SCS driver bytes, class, functions). RIA3 packs 40/72 bytes, RIA1 72/92.
-            let launch = match (&header[4..8] == b"g17s", u16_at(82), leaf.get(14..16)?, functions) {
+            let launch = match (ria3(&header[4..8])?, u16_at(82), leaf.get(14..16)?, functions) {
                 (true, 40, [0, 0], 1 | 2) | (false, 72, [0, 0], 1 | 2) => Launch::Boxes,
                 (true, 72, [1, 0], 1) | (false, 92, [1, 0], 1) => Launch::Triangles,
                 (true, 72, [0, 0], 1..=MAX_INSTANCE_BOXES)
@@ -294,6 +307,7 @@ impl Plan {
         }
         for &(slot, access) in &self.buffers {
             if access & BOUNDS != 0 {
+                let slot = if Some(slot) == self.icb_table { ICB_TABLE_SLOT } else { slot };
                 fields.push(FieldValue::BufferBounds(slot));
             }
         }
@@ -632,7 +646,7 @@ fn accepted() -> Option<&'static [u8]> {
                 let p = f();
                 (!p.is_null()).then(|| CStr::from_ptr(p).to_bytes().to_vec())
             }
-            .filter(|t| (1..=256).contains(&t.len()))
+            .and_then(crate::agx_compiler::usable)
         })
         .as_deref()
 }
@@ -833,7 +847,7 @@ impl Native {
             .ok_or_else(|| refused_because("the compiler's recipe is not one this runtime takes"))?;
         if let Some(slot) = table {
             // The table slot is one read-only buffer of the recipe, nothing an app binds.
-            if !plan.buffers.contains(&(slot, READ)) {
+            if !plan.buffers.iter().any(|&(s, access)| s == slot && access & !BOUNDS == READ) {
                 return Err(refused_because("the recipe's indirect command table slot is not a read-only buffer"));
             }
             plan.icb_table = Some(slot);
@@ -1361,8 +1375,8 @@ mod tests {
             blob.extend_from_slice(&[64, 0, 0, 0, 32, 0, 2, 0, 4, 0, class, 0, 0, 30, 0, 0, 0, 0]);
             blob
         };
-        for chip in [b"g15s", b"g16g", b"g17p", b"g17s"] {
-            let ria3 = chip == b"g17s";
+        for chip in [b"g15g", b"g15s", b"g16g", b"g17p", b"g17g", b"g17s"] {
+            let ria3 = matches!(chip, b"g17g" | b"g17s");
             for bytes in [0, 40, 72, 88, 92, 244] {
                 for count in 1..=5 {
                     for class in 0..=2 {
@@ -1419,8 +1433,10 @@ mod tests {
                 92 => Some(Some(true)),
                 _ => None,
             };
-            assert_eq!(traces(b"g17s", bytes, FLAG_RAY_TRACING), ria3, "{bytes}");
-            for chip in [b"g15s", b"g16g", b"g17p"] {
+            for chip in [b"g17g", b"g17s"] {
+                assert_eq!(traces(chip, bytes, FLAG_RAY_TRACING), ria3, "{bytes}");
+            }
+            for chip in [b"g15g", b"g15s", b"g16g", b"g17p"] {
                 assert_eq!(traces(chip, bytes, FLAG_RAY_TRACING), ria1, "{bytes}");
             }
             // A chip whose sizes nobody has read, and a kernel that traces nothing.
@@ -1438,6 +1454,13 @@ mod tests {
         table.icb_table = Some(30);
         let with = table.interface();
         assert!(matches!(with.fields[2].value, FieldValue::BufferAddress { slot: ICB_TABLE_SLOT, mask: 0 }));
+        assert!(with.buffers.iter().all(|&(slot, _)| slot != 30 && slot != ICB_TABLE_SLOT));
+        // Its head preloaded into uniforms: the bounds are the table's too, not the free slot's.
+        table.buffers.last_mut().unwrap().1 |= BOUNDS;
+        let with = table.interface();
+        assert!(matches!(with.fields[2].value, FieldValue::BufferAddress { slot: ICB_TABLE_SLOT, mask: 0 }));
+        assert!(matches!(with.fields[3].value, FieldValue::BufferBounds(0)));
+        assert!(matches!(with.fields[4].value, FieldValue::BufferBounds(ICB_TABLE_SLOT)));
         assert!(with.buffers.iter().all(|&(slot, _)| slot != 30 && slot != ICB_TABLE_SLOT));
         plan.icb_table = None;
         let layout = plan.interface();
