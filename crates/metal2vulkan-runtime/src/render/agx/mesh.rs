@@ -4,6 +4,8 @@
 // object threadgroup sizes are baked into the driver's stages, so each content is made for one
 // `threadsPerMeshThreadgroup` and `threadsPerObjectThreadgroup` (`MeshThreads::required`); the
 // caller keeps one per pair. The object function's buffers are the object table's (slot table 2).
+// Its threadgroup memory arguments are baked in too: a content holds memory of the lengths it was
+// made for, and draws with any that are no longer (`object_memory`).
 use super::*;
 use crate::agx_compiler::takes;
 
@@ -49,6 +51,97 @@ pub(super) fn no<T>(why: impl Into<String>) -> Result<T, Unmade> {
 const OBJECT_THREADS: u32 = 3;
 /// Metal's most threads of an object or mesh threadgroup.
 const MOST_THREADS: u32 = 1024;
+/// Metal's most threadgroup memory of an object threadgroup.
+const MOST_MEMORY: u32 = 32768;
+/// The last of a driver blob with the places of an object function's threadgroup memory arguments
+/// (tests/metal/native/mesh.py `OBJECT_MEMORY_MAGIC`).
+const OBJECT_MEMORY_MAGIC: &[u8; 4] = b"OBJM";
+/// `struct isim_object` (hk_isim_mesh.h) at the end of an OBJ1 section, behind its magic.
+const OBJECT_MAGIC: &[u8; 4] = b"OBJ1";
+const OBJECT_WORDS: usize = 5;
+
+/// The length to make a content for where a draw asks for `length` bytes: 16 at least, and one of
+/// four steps to the next power of two, so that an encoder which sizes the memory anew for each
+/// draw leaves a few contents behind and not one for each length.
+fn step(length: u64) -> u64 {
+    length.next_multiple_of((length.next_power_of_two() / 8).max(16))
+}
+
+/// Gives the object function of `driver`, a reply's driver blob, its threadgroup memory arguments:
+/// `lengths` (`setObjectThreadgroupMemoryLength:atIndex:`, by index), one behind the other and
+/// behind the function's own memory. The compiler left their places behind the OBJ1 section, u32
+/// index and u32 distance back from the section's end to the four bytes of the offset, then their
+/// count and [`OBJECT_MEMORY_MAGIC`]; the driver gets the blob without them. The index of each and
+/// the length its memory has, which is the draw's or more ([`step`]): none for a function that
+/// takes none, whose blob stays as it is.
+fn object_memory(
+    driver: &mut Vec<u8>,
+    lengths: &ObjectMemory,
+) -> Result<Box<[(u32, u32)]>, Unmade> {
+    let word = |driver: &[u8], at: usize| {
+        let bytes = driver.get(at..at.checked_add(4)?)?;
+        Some(u32::from_le_bytes(bytes.try_into().ok()?))
+    };
+    if !driver.ends_with(OBJECT_MEMORY_MAGIC) {
+        return Ok(Box::new([]));
+    }
+    // (index, where its offset goes) of each, where the OBJ1 section ends, and its own memory.
+    let places = || {
+        let last = driver.len().checked_sub(8)?;
+        let count = word(driver, last)? as usize;
+        let end = last.checked_sub(count.checked_mul(8)?)?;
+        let words = end.checked_sub(4 * OBJECT_WORDS)?;
+        if count == 0 || driver.get(words.checked_sub(4)?..words)? != OBJECT_MAGIC {
+            return None;
+        }
+        let places = (0..count).map(|k| {
+            let (index, back) = (word(driver, end + 8 * k)?, word(driver, end + 8 * k + 4)?);
+            let at = end.checked_sub(back as usize)?;
+            let fits = (index as usize) < lengths.len() && at + 4 <= words - 4;
+            (fits && word(driver, at)? == 0).then_some((index, at))
+        });
+        Some((
+            places.collect::<Option<Vec<_>>>()?,
+            end,
+            word(driver, words + 8)?,
+        ))
+    };
+    let Some((places, end, own)) = places() else {
+        return no(
+            "the compiler's reply misplaces an object function's threadgroup memory arguments",
+        );
+    };
+    let (own, most) = (u64::from(own), u64::from(MOST_MEMORY));
+    let asked = |&(index, _): &(u32, usize)| u64::from(lengths[index as usize]);
+    let mut sizes: Vec<u64> = places.iter().map(|p| step(asked(p))).collect();
+    if own + sizes.iter().sum::<u64>() > most {
+        // No room for the steps: as asked, and what is left to the last.
+        sizes = places
+            .iter()
+            .map(|p| asked(p).next_multiple_of(16))
+            .collect();
+        let total = own + sizes.iter().sum::<u64>();
+        if total > most {
+            return no(format!(
+                "object threadgroup memory of {total} bytes, {own} of them the function's own: {most} at most"
+            ));
+        }
+        if let Some(last) = sizes.last_mut() {
+            *last += most - total;
+        }
+    }
+    let mut total = own as u32;
+    let mut made = vec![];
+    for (&(index, at), size) in places.iter().zip(sizes) {
+        driver[at..at + 4].copy_from_slice(&total.to_le_bytes());
+        total += size as u32;
+        made.push((index, size as u32));
+    }
+    let shared = end - 4 * OBJECT_WORDS + 8;
+    driver[shared..shared + 4].copy_from_slice(&total.to_le_bytes());
+    driver.truncate(end);
+    Ok(made.into())
+}
 
 /// The threads of one `stage` threadgroup of `size`, from `least` to [`MOST_THREADS`].
 fn threadgroup(stage: &str, size: [u32; 3], least: u32) -> Result<u32, Unmade> {
@@ -61,12 +154,59 @@ fn threadgroup(stage: &str, size: [u32; 3], least: u32) -> Result<u32, Unmade> {
     }
 }
 
+/// Compile and import a mesh pipeline when it is made, with the least threadgroups, and drop what
+/// that makes: whatever the compiler or the driver refuses of it is known now, as a kernel's
+/// (`pipeline::agx`'s `finish`), not at its first draw. Only a draw's own threadgroups are left for
+/// [`load`] to refuse there.
+pub(in crate::render) fn check(
+    core: &Arc<Core>,
+    d: &MeshPipelineDescriptor,
+    request: &[u8],
+) -> Result<(), Unmade> {
+    let object = if takes("OT1") { 1 } else { OBJECT_THREADS };
+    load(core, d, request, [1; 3], [object, 1, 1], &[0; 31]).map(drop)
+}
+
+/// [`crate::Device::native_object_functions`]: the driver's `isim_object_payload_limit`
+/// (hk_isim_object.h), the most payload bytes or a negative reason.
+pub(in crate::render) fn object_functions(core: &Core) -> NativeObjects {
+    type Limit = unsafe extern "C" fn(vk::Device) -> i32;
+    let Some(icd) = private_icd() else {
+        return NativeObjects::Unstated;
+    };
+    // SAFETY: as in `load`: NOLOAD finds the ICD the Vulkan instance holds, whose symbol has
+    // this signature and only reads the device.
+    let limit = unsafe {
+        let handle = libc::dlopen(icd.as_ptr(), libc::RTLD_NOW | libc::RTLD_NOLOAD);
+        if handle.is_null() {
+            return NativeObjects::Unstated;
+        }
+        let symbol = libc::dlsym(handle, c"isim_object_payload_limit".as_ptr());
+        libc::dlclose(handle);
+        (!symbol.is_null())
+            .then(|| std::mem::transmute::<*mut libc::c_void, Limit>(symbol)(core.device.handle()))
+    };
+    stated(limit)
+}
+
+/// The driver's answer, `None` from a driver without the question.
+fn stated(limit: Option<i32>) -> NativeObjects {
+    match limit {
+        None => NativeObjects::Unstated,
+        Some(-1) => NativeObjects::NoKernelStorage,
+        Some(limit) => {
+            u32::try_from(limit).map_or(NativeObjects::Unsupported, NativeObjects::Payload)
+        }
+    }
+}
+
 pub(in crate::render) fn load(
     core: &Arc<Core>,
     d: &MeshPipelineDescriptor,
     request: &[u8],
     threads: [u32; 3],
     object: [u32; 3],
+    memory: &ObjectMemory,
 ) -> Result<RenderCompiled, Unmade> {
     let object_total = match d.object {
         Some(StageSource::Function(_)) => {
@@ -83,7 +223,8 @@ pub(in crate::render) fn load(
         return no("mesh pipeline without a fragment function");
     };
     let total = threadgroup("mesh", threads, 1)?;
-    let data = dynamic::compile(request).ok_or(Unmade::NoReply)?;
+    let mut data = dynamic::compile(request).ok_or(Unmade::NoReply)?;
+    let object_memory = object_memory(&mut data.driver, memory)?;
     if data.fs.is_empty() || data.vs.is_empty() || data.tile.is_some() {
         return no("the compiler's reply holds other stages than the pipeline");
     }
@@ -248,6 +389,9 @@ pub(in crate::render) fn load(
         for t in threads.into_iter().chain(object) {
             h.update(t.to_le_bytes());
         }
+        for (_, length) in object_memory.iter() {
+            h.update(length.to_le_bytes());
+        }
         digest.copy_from_slice(&h.finalize());
     }
     core.counters.rise(Gauge::RenderContents);
@@ -262,6 +406,7 @@ pub(in crate::render) fn load(
             patches: None,
             tile: None,
             functions: Box::new([]),
+            object_memory,
         }),
         pass,
         stages: vec![],
@@ -318,6 +463,134 @@ pub(in crate::render) fn load(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A driver blob whose object program loads the offsets of `arguments` at bytes 4, 12, ... of
+    /// it, and has `own` bytes of threadgroup memory of its own.
+    fn blob(own: u32, arguments: &[u32]) -> Vec<u8> {
+        let words = |words: &[u32]| {
+            words
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect::<Vec<u8>>()
+        };
+        let mut blob = [
+            vec![0xaa; 4],
+            [vec![0; 4], vec![0xaa; 4]].concat().repeat(3),
+        ]
+        .concat();
+        blob.extend_from_slice(OBJECT_MAGIC);
+        blob.extend(words(&[16, 32, own, 7, 9]));
+        let end = blob.len() as u32;
+        for (k, &index) in (0u32..).zip(arguments) {
+            blob.extend(words(&[index, end - (4 + 8 * k)]));
+        }
+        blob.extend(words(&[arguments.len() as u32]));
+        blob.extend_from_slice(OBJECT_MEMORY_MAGIC);
+        blob
+    }
+
+    fn at(blob: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes(blob[at..at + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn object_arguments_follow_the_functions_own_memory() {
+        let mut lengths = [0; 31];
+        (lengths[0], lengths[2], lengths[5]) = (64, 100, 4096);
+        let mut driver = blob(48, &[2, 0]);
+        let end = driver.len() - 8 - 16;
+        let made = object_memory(&mut driver, &lengths).ok().unwrap();
+        assert_eq!(*made, [(2, 112), (0, 64)]);
+        assert_eq!(
+            (at(&driver, 4), at(&driver, 12), at(&driver, 20)),
+            (48, 160, 0)
+        );
+        // The section's threadgroup bytes, and no other of its words.
+        assert_eq!(driver.len(), end);
+        assert_eq!(
+            [20, 16, 12, 8, 4].map(|back| at(&driver, end - back)),
+            [16, 32, 224, 7, 9]
+        );
+        // An argument whose length no draw set has none; it still has its place.
+        let mut driver = blob(16, &[1]);
+        assert_eq!(
+            *object_memory(&mut driver, &lengths).ok().unwrap(),
+            [(1, 0)]
+        );
+        assert_eq!(at(&driver, 4), 16);
+        // A function without arguments keeps its blob.
+        let plain = driver.clone();
+        assert!(object_memory(&mut driver, &lengths)
+            .ok()
+            .unwrap()
+            .is_empty());
+        assert_eq!(driver, plain);
+    }
+
+    #[test]
+    fn object_memory_goes_up_in_steps_to_metals_most() {
+        assert_eq!(
+            [0, 1, 16, 17, 112, 129, 1025, 5000].map(step),
+            [0, 16, 16, 32, 112, 160, 1280, 5120]
+        );
+        let steps: std::collections::BTreeSet<u64> = (1..=32768).map(step).collect();
+        assert!(
+            steps.len() <= 48 && (1..=32768).all(|n| step(n) >= n && step(n) * 4 <= 5 * n.max(64))
+        );
+        let made = |own, first, second| {
+            let mut lengths = [0; 31];
+            (lengths[0], lengths[1]) = (first, second);
+            let mut driver = blob(own, &[0, 1]);
+            object_memory(&mut driver, &lengths).map(|made| (made[0].1, made[1].1, at(&driver, 12)))
+        };
+        // Without room for the steps the last takes what is left.
+        assert_eq!(made(16, 28672, 2100).ok(), Some((28672, 2560, 28688)));
+        assert_eq!(made(16, 16400, 16000).ok(), Some((16400, 16352, 16416)));
+        assert_eq!(made(0, 16384, 16384).ok(), Some((16384, 16384, 16384)));
+        for (own, first, second) in [(16, 16384, 16384), (0, 32769, 0), (0, u32::MAX, u32::MAX)] {
+            assert!(
+                matches!(made(own, first, second), Err(Unmade::Refused(why)) if why.ends_with("32768 at most"))
+            );
+        }
+    }
+
+    #[test]
+    fn misplaced_object_arguments_are_refused() {
+        let lengths = [16; 31];
+        let whole = blob(16, &[0, 1]);
+        let n = whole.len();
+        for (at, word) in [
+            (n - 8, 0), // no argument
+            (n - 8, 3), // one too many: the section is not where it should be
+            (n - 8, u32::MAX),
+            (n - 24, 31),       // an index past Metal's
+            (n - 20, 0),        // an offset behind the section
+            (n - 20, 24),       // in its trailer
+            (n - 20, u32::MAX), // before the blob
+            (n - 20, 52),       // on bytes the compiler did not leave for it
+        ] {
+            let mut driver = whole.clone();
+            driver[at..at + 4].copy_from_slice(&u32::to_le_bytes(word));
+            assert!(object_memory(&mut driver, &lengths).is_err(), "{at} {word}");
+        }
+        for cut in 1..n - 8 {
+            assert!(
+                object_memory(&mut whole[cut..].to_vec(), &lengths).is_err() || cut <= 4,
+                "{cut}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_negative_limit_is_no_object_function_and_no_answer_an_older_driver() {
+        assert_eq!(stated(None), NativeObjects::Unstated);
+        assert_eq!(stated(Some(-1)), NativeObjects::NoKernelStorage);
+        assert_eq!(stated(Some(-2)), NativeObjects::Unsupported);
+        assert_eq!(stated(Some(i32::MIN)), NativeObjects::Unsupported);
+        assert_eq!(stated(Some(0)), NativeObjects::Payload(0));
+        assert_eq!(stated(Some(1008)), NativeObjects::Payload(1008));
+        assert_eq!(stated(Some(16384)), NativeObjects::Payload(16384));
+    }
 
     #[test]
     fn a_refused_threadgroup_says_its_size_and_the_limits() {

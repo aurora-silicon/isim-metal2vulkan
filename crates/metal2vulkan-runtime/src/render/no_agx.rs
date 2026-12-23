@@ -21,6 +21,10 @@ impl Native {
         match *self {}
     }
 
+    pub(super) fn holds_object_memory(&self, _: &ObjectMemory) -> bool {
+        match *self {}
+    }
+
     pub(super) fn patches(&self) -> Option<Patches> {
         match *self {}
     }
@@ -40,6 +44,9 @@ pub(crate) enum Tile {}
 
 /// A tile function's threadgroup memory arguments, by Metal index: length and offset.
 pub(crate) type TileArguments = [[u32; 2]; 31];
+
+/// The lengths of the threadgroup memory arguments set for object functions, by Metal index.
+pub(crate) type ObjectMemory = [u32; 31];
 
 impl Tile {
     /// # Safety
@@ -115,6 +122,21 @@ pub(super) fn load_mesh(
     _: &[u8],
     _: [u32; 3],
     _: [u32; 3],
+    _: &ObjectMemory,
 ) -> Result<RenderCompiled, Unmade> {
     Err(Unmade::NoReply)
+}
+
+/// As [`load_mesh`].
+pub(super) fn check_mesh(
+    _: &Arc<Core>,
+    _: &MeshPipelineDescriptor,
+    _: &[u8],
+) -> Result<(), Unmade> {
+    Err(Unmade::NoReply)
+}
+
+/// No private driver off unix, so nothing answers for its object functions.
+pub(super) fn object_functions(_: &Core) -> NativeObjects {
+    NativeObjects::Unstated
 }

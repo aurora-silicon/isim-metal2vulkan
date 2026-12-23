@@ -232,12 +232,12 @@ impl Plan {
             }
             let half = |at: usize| Some(usize::from(u16::from_le_bytes(leaf.get(at..at + 2)?.try_into().ok()?)));
             let (count, literal) = (half(10)?, half(12)?);
-            // (RIA3, SCS driver bytes, class, functions). RIA3 packs 40/72 bytes, RIA1 72/92. No one has
-            // launched box functions behind an instance on RIA1.
+            // (RIA3, SCS driver bytes, class, functions). RIA3 packs 40/72 bytes, RIA1 72/92.
             let launch = match (&header[4..8] == b"g17s", u16_at(82), leaf.get(14..16)?, functions) {
                 (true, 40, [0, 0], 1 | 2) | (false, 72, [0, 0], 1 | 2) => Launch::Boxes,
                 (true, 72, [1, 0], 1) | (false, 92, [1, 0], 1) => Launch::Triangles,
-                (true, 72, [0, 0], 1..=MAX_INSTANCE_BOXES) => Launch::InstanceBoxes,
+                (true, 72, [0, 0], 1..=MAX_INSTANCE_BOXES)
+                | (false, 92, [0, 0], 1..=MAX_INSTANCE_BOXES) => Launch::InstanceBoxes,
                 _ => return None,
             };
             if count > 4 || !(4..=96).contains(&literal) || literal % 4 != 0 || leaf.len() != 16 + count + literal {
@@ -1361,8 +1361,8 @@ mod tests {
             blob.extend_from_slice(&[64, 0, 0, 0, 32, 0, 2, 0, 4, 0, class, 0, 0, 30, 0, 0, 0, 0]);
             blob
         };
-        for ria3 in [false, true] {
-            let chip = if ria3 { b"g17s" } else { b"g15s" };
+        for chip in [b"g15s", b"g16g", b"g17p", b"g17s"] {
+            let ria3 = chip == b"g17s";
             for bytes in [0, 40, 72, 88, 92, 244] {
                 for count in 1..=5 {
                     for class in 0..=2 {
@@ -1370,7 +1370,7 @@ mod tests {
                         let launch = match (ria3, bytes, count, class) {
                             (true, 40, 1 | 2, 0) | (false, 72, 1 | 2, 0) => Some(Launch::Boxes),
                             (true, 72, 1, 1) | (false, 92, 1, 1) => Some(Launch::Triangles),
-                            (true, 72, 1..=4, 0) => Some(Launch::InstanceBoxes),
+                            (true, 72, 1..=4, 0) | (false, 92, 1..=4, 0) => Some(Launch::InstanceBoxes),
                             _ => None,
                         };
                         let want = launch.map(|launch| Intersection { slot: 1, buffers: 1 | 1 << 30, launch });

@@ -2352,8 +2352,9 @@ pub enum DrawKind {
     /// function past Metal's limits is not one: Metal draws none of it, and neither does the
     /// draw.
     NativeMeshGrid,
-    /// A native AGX mesh draw whose `threadsPerMeshThreadgroup` is not the one its state was
-    /// made for (the caller keeps one state per size).
+    /// A native AGX mesh draw whose `threadsPerMeshThreadgroup` or `threadsPerObjectThreadgroup`
+    /// is not the one its state was made for, or whose object function's threadgroup memory is
+    /// longer than it (the caller keeps one state per size).
     NativeMeshThreadgroup,
     /// A draw through a pipeline state whose vertex descriptor's layout of
     /// `MTLBufferLayoutStrideDynamic` is fetched by fixed-function vertex input, at a stride its

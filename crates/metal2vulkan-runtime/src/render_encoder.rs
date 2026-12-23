@@ -1002,6 +1002,16 @@ struct Depths {
     uniform: bool,
 }
 
+/// The threadgroup memory arguments set for tile functions, each `[length, offset]`
+/// ([`set_tile_threadgroup_memory_length`](RenderCommandEncoder::set_tile_threadgroup_memory_length)),
+/// `None` before the first, and the lengths of those set for object functions
+/// ([`set_object_threadgroup_memory_length`](RenderCommandEncoder::set_object_threadgroup_memory_length)).
+#[derive(Default)]
+struct ThreadgroupMemory {
+    tile: Option<TileArguments>,
+    object: [u32; 31],
+}
+
 /// `MTLRenderCommandEncoder`: one dynamic rendering into its pass's attachments, begun as the
 /// encoder is made, with each attachment's load action, and ended by
 /// [`end_encoding`](Self::end_encoding), with each one's store action; its draws record into it.
@@ -1054,10 +1064,8 @@ pub struct RenderCommandEncoder {
     /// The thread grid of the tile dispatch being drawn
     /// ([`dispatch_threads_per_tile`](Self::dispatch_threads_per_tile)); `None` for any other draw.
     tile_threads: Option<[u32; 2]>,
-    /// The threadgroup memory arguments set for tile functions
-    /// ([`set_tile_threadgroup_memory_length`](Self::set_tile_threadgroup_memory_length)), made at
-    /// the first.
-    tile_arguments: Option<Box<TileArguments>>,
+    /// The threadgroup memory arguments set for tile and object functions, made at the first.
+    threadgroup_memory: Option<Box<ThreadgroupMemory>>,
     /// Whether any table's texture slot holds a texture of `Memoryless` storage
     /// ([`Tables`]'s `memoryless`): a draw tests it alone where none does.
     memoryless: bool,
@@ -1246,7 +1254,7 @@ impl CommandBuffer {
                     tables: std::array::from_fn(|_| Tables::new()),
                     tile: None,
                     tile_threads: None,
-                    tile_arguments: None,
+                    threadgroup_memory: None,
                     memoryless: false,
                     pipeline: None,
                     base: None,
@@ -2752,12 +2760,40 @@ impl RenderCommandEncoder {
         offset: u32,
         index: u32,
     ) -> Result<(), Error> {
-        let arguments = self.tile_arguments.get_or_insert_with(|| Box::new([[0; 2]; 31]));
-        match arguments.get_mut(index as usize) {
+        let memory = self.threadgroup_memory.get_or_insert_default();
+        match memory.tile.get_or_insert([[0; 2]; 31]).get_mut(index as usize) {
             Some(argument) => *argument = [length, offset],
             None => return Err(Error::Refused(Refusal::BufferIndex { index })),
         }
         Ok(())
+    }
+
+    /// `setObjectThreadgroupMemoryLength:atIndex:`: the bytes of the threadgroup memory argument
+    /// `index` of the object functions drawn after it. A native AGX mesh state has the lengths it
+    /// was made for ([`object_threadgroup_memory`](Self::object_threadgroup_memory)); a translated
+    /// one's object function takes no such argument
+    /// ([`Device::new_mesh_render_pipeline_state`](crate::Device::new_mesh_render_pipeline_state)
+    /// refuses it), so no draw reads the length.
+    ///
+    /// Err: [`Refusal::BufferIndex`] for an index of 31 or more.
+    pub fn set_object_threadgroup_memory_length(
+        &mut self,
+        length: u32,
+        index: u32,
+    ) -> Result<(), Error> {
+        let memory = self.threadgroup_memory.get_or_insert_default();
+        match memory.object.get_mut(index as usize) {
+            Some(argument) => *argument = length,
+            None => return Err(Error::Refused(Refusal::BufferIndex { index })),
+        }
+        Ok(())
+    }
+
+    /// The lengths [`set_object_threadgroup_memory_length`](Self::set_object_threadgroup_memory_length)
+    /// set, by index, 0 for one never set: what the native AGX mesh state of the next draw must hold
+    /// ([`RenderPipelineState::holds_object_threadgroup_memory`]).
+    pub fn object_threadgroup_memory(&self) -> &[u32; 31] {
+        self.threadgroup_memory.as_deref().map_or(&[0; 31], |memory| &memory.object)
     }
 
     /// `dispatchThreadsPerTile:` with a native tile render pipeline state
@@ -4312,6 +4348,7 @@ impl RenderCommandEncoder {
             let gap = |kind| Err(Error::Unsupported(Gap::Draw { kind }));
             if mesh != threads.required[1]
                 || (threads.object.is_some() && object != threads.required[0])
+                || !state.inner.compiled.holds_object_memory(self.object_threadgroup_memory())
             {
                 return gap(DrawKind::NativeMeshThreadgroup);
             }
@@ -5429,7 +5466,9 @@ impl RenderCommandEncoder {
                     // (`with_tile`).
                     (Call::Direct { .. }, _) if native_tile.is_some() => {
                         if let Some((tile, threads)) = &native_tile {
-                            match tile.record(command, *threads, self.tile_arguments.as_deref()) {
+                            let memory = self.threadgroup_memory.as_deref();
+                            let arguments = memory.and_then(|memory| memory.tile.as_ref());
+                            match tile.record(command, *threads, arguments) {
                                 vk::Result::SUCCESS => {}
                                 refused => tile_refused = Some(refused),
                             }

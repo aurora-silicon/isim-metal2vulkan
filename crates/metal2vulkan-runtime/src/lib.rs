@@ -196,7 +196,7 @@ pub use pipeline::{ComputePipelineState, DispatchVariant};
 pub use pixel_format_info::{PixelFormatInfo, TextureLevelInfo, TextureLevelQuery};
 pub use positions::SamplePosition;
 pub use queue::CommandQueue;
-pub use render::RenderPipelineState;
+pub use render::{NativeObjects, RenderPipelineState};
 pub use render_encoder::{
     IndexBuffer, PatchIndexBuffers, RenderCommandEncoder, ScissorRect, Viewport,
     VisibilityResultMode,

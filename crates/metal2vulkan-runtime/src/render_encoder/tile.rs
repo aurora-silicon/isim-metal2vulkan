@@ -248,7 +248,8 @@ impl RenderCommandEncoder {
                 ));
             }
         }
-        let arguments = self.tile_arguments.as_deref();
+        let memory = self.threadgroup_memory.as_deref();
+        let arguments = memory.and_then(|memory| memory.tile.as_ref());
         let mut grid = Grid::of(&tile.layout, self.pass.area, self.pass.tile(), threads, arguments)
             .map_err(refused)?;
         // Every allocation is made before anything is recorded.
@@ -332,9 +333,9 @@ impl RenderCommandEncoder {
         own.buffers[0] = Bound::Bytes(words.0, words.1, 0);
         own.buffers[1] = Bound::Bytes(frame.0, frame.1, 0);
         let app = self.tile.replace(own);
-        let arguments = self.tile_arguments.take();
+        let memory = self.threadgroup_memory.take();
         let drawn = self.with_tile(|e| e.draw_tiles([side; 2]));
-        self.tile_arguments = arguments;
+        self.threadgroup_memory = memory;
         self.tile = app;
         drawn
     }

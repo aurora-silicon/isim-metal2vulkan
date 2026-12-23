@@ -697,6 +697,7 @@ enum	metal2vulkan-runtime::LoadAction	#[derive(Clone, Copy, Debug, Default, Part
 enum	metal2vulkan-runtime::MemoryClass	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum MemoryClass
 enum	metal2vulkan-runtime::MultisampleDepthResolveFilter	#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)] #[non_exhaustive] pub enum MultisampleDepthResolveFilter
 enum	metal2vulkan-runtime::MultisampleStencilResolveFilter	#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)] #[non_exhaustive] pub enum MultisampleStencilResolveFilter
+enum	metal2vulkan-runtime::NativeObjects	#[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum NativeObjects
 enum	metal2vulkan-runtime::NumberedSampler	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)] #[non_exhaustive] pub enum NumberedSampler
 enum	metal2vulkan-runtime::OverCause	#[derive(Clone, Copy, Debug, PartialEq, Eq)] #[non_exhaustive] pub enum OverCause
 enum	metal2vulkan-runtime::PartialThreadgroupsCause	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] #[non_exhaustive] pub enum PartialThreadgroupsCause
@@ -6527,6 +6528,7 @@ method	metal2vulkan-runtime::RenderCommandEncoder::end_encoding	pub fn end_encod
 method	metal2vulkan-runtime::RenderCommandEncoder::execute_commands_in_buffer	pub fn execute_commands_in_buffer(&mut self, buffer: &IndirectCommandBuffer, range: std::ops::Range<u32>) -> Result<(), Error>
 method	metal2vulkan-runtime::RenderCommandEncoder::execute_commands_in_buffer_with_range	pub fn execute_commands_in_buffer_with_range(&mut self, buffer: &IndirectCommandBuffer, range_buffer: &Buffer, offset: u64) -> Result<(), Error>
 method	metal2vulkan-runtime::RenderCommandEncoder::memory_barrier	pub fn memory_barrier(&mut self) -> Result<(), Error>
+method	metal2vulkan-runtime::RenderCommandEncoder::object_threadgroup_memory	pub fn object_threadgroup_memory(&self) -> &[u32; 31]
 method	metal2vulkan-runtime::RenderCommandEncoder::set_alpha_test_reference_value	pub fn set_alpha_test_reference_value(&mut self, value: f32)
 method	metal2vulkan-runtime::RenderCommandEncoder::set_blend_color	pub fn set_blend_color(&mut self, red: f32, green: f32, blue: f32, alpha: f32)
 method	metal2vulkan-runtime::RenderCommandEncoder::set_color_store_action	pub fn set_color_store_action(&mut self, action: StoreAction, index: usize) -> Result<(), Error>
@@ -6555,6 +6557,7 @@ method	metal2vulkan-runtime::RenderCommandEncoder::set_object_bytes	pub fn set_o
 method	metal2vulkan-runtime::RenderCommandEncoder::set_object_sampler_state	pub fn set_object_sampler_state(&mut self, sampler: Option<&SamplerState>, index: u32) -> Result<(), Error>
 method	metal2vulkan-runtime::RenderCommandEncoder::set_object_sampler_state_with_lod_clamps	pub fn set_object_sampler_state_with_lod_clamps(&mut self, sampler: Option<&SamplerState>, lod_min_clamp: f32, lod_max_clamp: f32, index: u32) -> Result<(), Error>
 method	metal2vulkan-runtime::RenderCommandEncoder::set_object_texture	pub fn set_object_texture(&mut self, texture: Option<&Texture>, index: u32) -> Result<(), Error>
+method	metal2vulkan-runtime::RenderCommandEncoder::set_object_threadgroup_memory_length	pub fn set_object_threadgroup_memory_length(&mut self, length: u32, index: u32) -> Result<(), Error>
 method	metal2vulkan-runtime::RenderCommandEncoder::set_render_pipeline_state	pub fn set_render_pipeline_state(&mut self, state: &RenderPipelineState) -> Result<(), Error>
 method	metal2vulkan-runtime::RenderCommandEncoder::set_scissor_rect	pub fn set_scissor_rect(&mut self, rect: ScissorRect)
 method	metal2vulkan-runtime::RenderCommandEncoder::set_scissor_rects	pub fn set_scissor_rects(&mut self, rects: &[ScissorRect]) -> Result<(), Error>
@@ -6598,6 +6601,7 @@ method	metal2vulkan-runtime::RenderPipelineDescriptor::vertex_returns_value	pub 
 method	metal2vulkan-runtime::RenderPipelineState::allocated_size	pub fn allocated_size(&self) -> u64
 method	metal2vulkan-runtime::RenderPipelineState::content_digest	pub fn content_digest(&self) -> Hash256
 method	metal2vulkan-runtime::RenderPipelineState::finish_pipeline	pub fn finish_pipeline(&self) -> Result<(), Error>
+method	metal2vulkan-runtime::RenderPipelineState::holds_object_threadgroup_memory	pub fn holds_object_threadgroup_memory(&self, lengths: &[u32; 31]) -> bool
 method	metal2vulkan-runtime::RenderPipelineState::imageblock_memory_length_for_dimensions	pub fn imageblock_memory_length_for_dimensions(&self, dimensions: [u32; 3]) -> Result<u64, Error>
 method	metal2vulkan-runtime::RenderPipelineState::imageblock_sample_length	pub fn imageblock_sample_length(&self) -> Result<u32, Error>
 method	metal2vulkan-runtime::RenderPipelineState::max_total_threadgroups_per_mesh_grid	pub fn max_total_threadgroups_per_mesh_grid(&self) -> u32
@@ -9025,6 +9029,10 @@ variant	metal2vulkan-runtime::MultisampleDepthResolveFilter::Min	Min
 variant	metal2vulkan-runtime::MultisampleDepthResolveFilter::Sample0	Sample0
 variant	metal2vulkan-runtime::MultisampleStencilResolveFilter::DepthResolvedSample	DepthResolvedSample
 variant	metal2vulkan-runtime::MultisampleStencilResolveFilter::Sample0	Sample0
+variant	metal2vulkan-runtime::NativeObjects::NoKernelStorage	NoKernelStorage
+variant	metal2vulkan-runtime::NativeObjects::Payload	Payload(u32)
+variant	metal2vulkan-runtime::NativeObjects::Unstated	Unstated
+variant	metal2vulkan-runtime::NativeObjects::Unsupported	Unsupported
 variant	metal2vulkan-runtime::NumberedSampler::Constexpr	Constexpr([u64; 2])
 variant	metal2vulkan-runtime::NumberedSampler::Read	Read
 variant	metal2vulkan-runtime::NumberedSampler::Write	Write

@@ -121,6 +121,20 @@ pub(crate) fn not_native(reason: impl Into<Box<str>>) -> Error {
     }
 }
 
+/// [`Device::native_object_functions`](crate::Device::native_object_functions)' answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeObjects {
+    /// No private driver, or one from before the question: only an import tells.
+    Unstated,
+    /// No object function runs: the kernel lacks a feature the object stage needs, first of all
+    /// its task mesh storage.
+    NoKernelStorage,
+    /// No object function runs: the driver has no object stage for this GPU.
+    Unsupported,
+    /// Object functions run, with at most this many bytes of payload.
+    Payload(u32),
+}
+
 pub(crate) fn missing_native() -> Error {
     Error::Vulkan {
         call: NATIVE_CALL,
@@ -685,6 +699,12 @@ impl RenderCompiled {
     /// driver's object publishes unchanged); `None` for any other content.
     pub(crate) fn native_mesh_grid(&self, groups: [u32; 3]) -> Option<bool> {
         self.native.as_ref()?.grid_ok(self.core.device.handle(), groups)
+    }
+
+    /// Whether this content holds the threadgroup memory `lengths` for its object function's
+    /// arguments; true for any but a native AGX mesh content, which no other has.
+    pub(crate) fn holds_object_memory(&self, lengths: &[u32; 31]) -> bool {
+        (self.native.as_ref()).is_none_or(|native| native.holds_object_memory(lengths))
     }
 
     /// A native AGX post-tessellation content's tessellation state and patch draw
@@ -1484,21 +1504,50 @@ impl crate::Device {
             (0, 0, [0; 2], Chroma::default(), false), sampler_ids)
     }
 
+    /// What the private native driver runs of a mesh pipeline's object function, from its
+    /// kernel's features. It is the test the driver's import makes, which waits for the first
+    /// draw's threadgroup sizes; a consumer that asks here when the pipeline is made can refuse
+    /// it then, as Metal does, with an error the app can handle.
+    pub fn native_object_functions(&self) -> NativeObjects {
+        agx::object_functions(self.core())
+    }
+
+    /// Whether the compiler and the private ICD take a mesh pipeline, asked when it is made: they
+    /// refuse for the same reasons, and with the same errors, as
+    /// [`native_mesh_render_pipeline_state`](Self::native_mesh_render_pipeline_state), which a
+    /// consumer can only call once a draw names its threadgroups. Metal refuses such a pipeline
+    /// when it is made, with an error the app can handle; a draw can only fail its command buffer.
+    pub fn check_native_mesh_pipeline(
+        &self,
+        descriptor: &MeshPipelineDescriptor,
+        request: &[u8],
+    ) -> Result<(), Error> {
+        if !native_agx() {
+            return Err(missing_native());
+        }
+        agx::check_mesh(self.core(), descriptor, request).map_err(|why| unmade(why, Some(request)))
+    }
+
     /// A native AGX mesh render pipeline state for one `threadsPerMeshThreadgroup` (`threads`)
     /// and, with an object function, one `threadsPerObjectThreadgroup` (`object`, ignored
     /// without one): the private ICD bakes both into its stages, so the caller keeps one state
-    /// per pair and binds the one each draw names. `request` is the compiler request
+    /// per pair and binds the one each draw names. `memory` is the encoder's threadgroup memory for
+    /// object functions, by index
+    /// ([`RenderCommandEncoder::object_threadgroup_memory`](crate::RenderCommandEncoder::object_threadgroup_memory)),
+    /// baked in as well: the state draws with any that is no longer
+    /// ([`RenderPipelineState::holds_object_threadgroup_memory`]), and the caller makes another for
+    /// a draw with more. `request` is the compiler request
     /// (`mesh colors ...`). Err: [`Error::CompilerRefused`] where the compiler refused the
     /// request, [`Error::ImportRefused`] where the runtime or the ICD does not import the
     /// pipeline, or these threadgroups, exactly; both say why.
     pub fn native_mesh_render_pipeline_state(
         &self, descriptor: &MeshPipelineDescriptor, request: &[u8], threads: [u32; 3],
-        object: [u32; 3],
+        object: [u32; 3], memory: &[u32; 31],
         sampler_ids: impl FnOnce(&[NumberedSampler]) -> Result<Vec<u32>, Error>,
     ) -> Result<RenderPipelineState, Error> {
         if !native_agx() { return Err(missing_native()); }
         let core = self.core();
-        let made = agx::load_mesh(core, descriptor, request, threads, object);
+        let made = agx::load_mesh(core, descriptor, request, threads, object, memory);
         let compiled = Arc::new(made.map_err(|why| unmade(why, Some(request)))?);
         let numbered = number_samplers(
             core,
@@ -4001,6 +4050,15 @@ impl RenderPipelineState {
     /// it, zeros where it states none and for a vertex function's state.
     pub fn required_threads_per_object_threadgroup(&self) -> [u32; 3] {
         (self.inner.compiled.mesh).map_or([0; 3], |mesh| mesh.required[0])
+    }
+
+    /// Whether a draw with the threadgroup memory `lengths` for object functions, by index, can use
+    /// this state: a native AGX mesh state was made for lengths of its own
+    /// ([`Device::native_mesh_render_pipeline_state`](crate::Device::native_mesh_render_pipeline_state)),
+    /// and holds what is no longer. True for a state whose object function takes no such argument,
+    /// and for every other state.
+    pub fn holds_object_threadgroup_memory(&self, lengths: &[u32; 31]) -> bool {
+        self.inner.compiled.holds_object_memory(lengths)
     }
 
     /// `requiredThreadsPerMeshThreadgroup`: as

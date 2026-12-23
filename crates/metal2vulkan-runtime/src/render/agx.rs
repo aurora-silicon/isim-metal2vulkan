@@ -5,7 +5,7 @@ mod dynamic;
 mod mesh;
 pub(super) use dynamic::refusal;
 use mesh::no;
-pub(super) use mesh::{load as load_mesh, Unmade};
+pub(super) use mesh::{check as check_mesh, load as load_mesh, object_functions, Unmade};
 mod resources;
 use super::*;
 use metal2vulkan::metal::PixelFormat;
@@ -75,6 +75,9 @@ pub(super) struct Native {
     patches: Option<Patches>,
     /// A tile function's tile dispatch; `None` for any other content.
     tile: Option<Tile>,
+    /// The threadgroup memory arguments of a mesh content's object function: the index of each and
+    /// the bytes the content holds for it (`mesh::object_memory`).
+    object_memory: Box<[(u32, u32)]>,
 }
 
 /// `struct isim_tile_dispatch` (mesa src/aurora/vulkan/hk_isim_tile.h), field for field.
@@ -96,6 +99,9 @@ const ISIM_TILE_DISPATCH_LOCAL_VERSION: u32 = 2;
 /// A tile function's threadgroup memory arguments, by Metal index: length and offset. A length of
 /// 0 is an argument never set.
 pub(crate) type TileArguments = [[u32; 2]; 31];
+/// The lengths of the threadgroup memory arguments set for object functions, by Metal index: 0 for
+/// one never set.
+pub(crate) type ObjectMemory = [u32; 31];
 /// `isim_cmd_dispatch_tile` (hk_isim_tile.h): records one tile dispatch with the bound native
 /// tile pipeline inside the rendering; a refusal records nothing.
 type DispatchTile = unsafe extern "C" fn(vk::CommandBuffer, *const IsimTileDispatch) -> vk::Result;
@@ -271,6 +277,11 @@ impl Native {
     pub(super) fn grid_ok(&self, device: vk::Device, [x, y, z]: [u32; 3]) -> Option<bool> {
         // SAFETY: a pure check of the device's chip and the three counts.
         self.grid.map(|ok| unsafe { ok(device, x, y, z) })
+    }
+    /// Whether the content holds threadgroup memory of `lengths` for its object function's
+    /// arguments; true for a content without any.
+    pub(super) fn holds_object_memory(&self, lengths: &ObjectMemory) -> bool {
+        (self.object_memory.iter()).all(|&(index, held)| lengths[index as usize] <= held)
     }
     /// A post-tessellation content's tessellation state and patch draw.
     pub(super) fn patches(&self) -> Option<Patches> {
@@ -874,6 +885,7 @@ fn load_with(
             create,
             release,
             functions,
+            object_memory: Box::new([]),
             grid: None,
             patches,
             tile,

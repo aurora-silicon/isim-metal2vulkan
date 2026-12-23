@@ -46,9 +46,8 @@ fn writes_point_size(driver: &[u8]) -> Option<bool> {
 /// Record 15's bytes a pixel, 0 without one, and whether record 12 has the flag of a fragment that
 /// stores to memory (`ISIM_RECIPE_WRITES_MEMORY`); `None` where the driver data is not whole.
 fn block_record(driver: &[u8]) -> Option<(u32, bool)> {
-    // The chips whose driver honours record 15; on G17S only one that also accepts form TQ3.
-    let Some(mut bytes) = (driver.strip_prefix(b"g15s")).or_else(|| driver.strip_prefix(b"g17s"))
-    else {
+    // The chips whose driver honours record 15; all but G15S only with one that also accepts form TQ3.
+    let Some((b"g15s" | b"g16g" | b"g17p" | b"g17s", mut bytes)) = driver.split_first_chunk() else {
         return Some((0, false));
     };
     let n = word(&mut bytes)?;
@@ -315,6 +314,13 @@ mod tests {
              ValueError: a tile function reads a depth sample"
         );
         assert_eq!(crate::render::refused_native(None).to_string(), silent);
+        // A mesh pipeline's error is the same, and says why where the runtime or the driver refused.
+        use crate::render::{agx::Unmade, unmade};
+        assert_eq!(unmade(Unmade::NoReply, Some(&request)).to_string(), error());
+        assert_eq!(
+            unmade(Unmade::Refused("why".into()), Some(&request)).to_string(),
+            "isim_import_render (native AGX required) failed: not imported: why"
+        );
         // An answer since: the reason goes with the refusal.
         keep_reason(&sent, None);
         assert_eq!(error(), silent);
@@ -424,7 +430,7 @@ mod tests {
             out
         };
         let word = [1, 0x15, 1, 0, 4];
-        for chip in [b"g15s", b"g17s"] {
+        for chip in [b"g15s", b"g16g", b"g17p", b"g17s"] {
             let p = parse(b"r", &build(chip, 0x84, &word)).unwrap();
             assert_eq!((p.imageblock, p.bytes), (4, 4));
             let p = parse(b"r", &build(chip, 0x84, &[1, 0x15, 1, 0, 24])).unwrap();
@@ -435,7 +441,7 @@ mod tests {
             }
             assert!(parse(b"r", &build(chip, 4, &word)).is_none());
         }
-        assert!(parse(b"r", &build(b"g16g", 0x84, &word)).is_none());
+        assert!(parse(b"r", &build(b"g18x", 0x84, &word)).is_none());
         for bad in [
             &word[..4],
             &[1, 0x15, 1, 0, 12],
@@ -446,8 +452,9 @@ mod tests {
             &[2, 0x15, 1, 0, 4, 0x15, 1, 0, 4],
             &[1, 0x15, 255, 255, 4],
         ] {
-            assert!(parse(b"r", &build(b"g15s", 0x84, bad)).is_none());
-            assert!(parse(b"r", &build(b"g17s", 0x84, bad)).is_none());
+            for chip in [b"g15s", b"g16g", b"g17p", b"g17s"] {
+                assert!(parse(b"r", &build(chip, 0x84, bad)).is_none());
+            }
         }
     }
 
